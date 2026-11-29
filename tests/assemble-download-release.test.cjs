@@ -17,6 +17,11 @@ test('assembles manifest and hashes from current Ubuntu artifacts without publis
   assert.equal(manifest.releaseStatus, 'release-candidate-not-publicly-approved');
   assert.equal(manifest.distribution.kind, 'GitHub Release');
   assert.equal(manifest.artifacts.length, 3);
+  const runtimeArchive = path.join(root, 'dist/phase6-candidate/vista-lab-station-robotics-runtime-0.1.1.tar.gz');
+  const archiveListing = spawnSync('tar', ['-tzf', runtimeArchive], { encoding: 'utf8' });
+  assert.equal(archiveListing.status, 0, archiveListing.stderr);
+  assert.ok(archiveListing.stdout.split(/\r?\n/).includes('edge/serial_ownership.py'), 'Robotics runtime archive must include edge/serial_ownership.py');
+  assert.ok(archiveListing.stdout.split(/\r?\n/).includes('edge/policy_manager.py'), 'Robotics runtime archive must include edge/policy_manager.py');
   for (const artifact of manifest.artifacts) {
     assert.equal(artifact.downloadUrl, null);
     assert.equal(artifact.availability, 'local-verified-only');

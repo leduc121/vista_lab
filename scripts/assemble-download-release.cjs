@@ -24,7 +24,8 @@ const tarArgs = [
   '--sort=name', '--mtime=UTC 2026-11-29', '--owner=0', '--group=0', '--numeric-owner',
   '--exclude=__pycache__', '--exclude=*.pyc', '--exclude=.venv', '--exclude=build', '--exclude=dist',
   '-czf', runtimePath,
-  'edge/runtime.py', 'edge/calibration.py', 'edge/mqtt_transport.py', 'edge/safety_controller.py',
+  'edge/runtime.py', 'edge/calibration.py', 'edge/serial_ownership.py', 'edge/policy_manager.py',
+  'edge/mqtt_transport.py', 'edge/safety_controller.py',
   'edge/teleoperation.py', 'edge/mujoco_simulation.py', 'edge/checkik_kinematics',
   'edge/robot-runtime/pyproject.toml', 'edge/robot-runtime/uv.lock', 'models/so101'
 ];
