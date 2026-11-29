@@ -102,16 +102,23 @@ class LocalWF03Acceptance(unittest.TestCase):
             telemetry = telemetry_events[-1]["telemetry"]
 
             # Reuse Desktop's actual Node RecordingManager and manifest writer.
-            js = r'''const {RecordingManager}=require('./recording-manager');
+            js = r'''const {RecordingManager}=require('./recording-manager'), path=require('node:path');
 const root=process.argv[1], frame=JSON.parse(process.argv[2]);
 const manager=new RecordingManager(root);
 const episode=manager.start({experimentId:process.argv[3],robotId:process.argv[4],slot:'simulation',deviceId:'local-mujoco',runtimeKind:'SIMULATION'});
 const joints=Object.fromEntries(frame.measured.map((j)=>[j.name,j.position]));
 manager.append({measured:true,unit:'rad',timestamp:Date.now()/1000,joints});
 const stopped=manager.stop();
-process.stdout.write(JSON.stringify({episodeId:episode.episodeId,manifest:manager.get(episode.episodeId).manifest,sha256:stopped.sha256,artifact:require('node:fs').readFileSync(manager.directory(episode.episodeId)+'/trajectory.ndjson','utf8')}));'''
-            completed = subprocess.run(["node", "-e", js, str(Path(tmp) / "recordings"),
-                json.dumps(telemetry), EXPERIMENT, ROBOT], check=True, capture_output=True, text=True)
+process.stdout.write(JSON.stringify({episodeId:episode.episodeId,manifest:manager.get(episode.episodeId).manifest,sha256:stopped.sha256,artifact:require('node:fs').readFileSync(path.join(manager.directory(episode.episodeId),'trajectory.ndjson'),'utf8')}));'''
+            command = ["node", "-e", js, str(Path(tmp) / "recordings"),
+                json.dumps(telemetry), EXPERIMENT, ROBOT]
+            try:
+                completed = subprocess.run(command, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                self.fail("RecordingManager subprocess failed "
+                    f"(exit={error.returncode}, command={error.cmd!r})\n"
+                    f"stdout:\n{error.stdout or '<empty>'}\n"
+                    f"stderr:\n{error.stderr or '<empty>'}")
             recorded = json.loads(completed.stdout)
             self.assertEqual(recorded["manifest"]["experimentId"], EXPERIMENT)
             self.assertEqual(recorded["manifest"]["robotId"], ROBOT)

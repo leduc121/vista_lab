@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "appName": "VISTA Lab Station",
+  "version": "0.1.1",
+  "releaseDate": "2026-11-29",
+  "releaseStatus": "release-candidate-not-publicly-approved",
+  "signingStatus": "unsigned",
+  "buildSourceCommit": "12fd55b83b8540489a69cb7df7d8ff4a359064ef",
+  "supportedOS": [
+    "linux"
+  ],
+  "unavailableOS": [
+    "windows",
+    "macos"
+  ],
+  "minimumRequirements": {
+    "linux": {
+      "architecture": "x86_64",
+      "verifiedOn": "Ubuntu 26.04.1 x86_64",
+      "minimumDistribution": null,
+      "minimumMemoryGiB": null,
+      "minimumDiskGiB": null,
+      "debDependencies": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0"
+      ],
+      "roboticsProfile": {
+        "python": "3.12.14",
+        "lerobot": "0.6.1",
+        "torch": "2.7.1+cpu",
+        "torchvision": "0.22.1+cpu",
+        "numpy": "2.2.6",
+        "mujoco": "3.17.0",
+        "feetechServoSdk": "1.0.0",
+        "pyserial": "3.5"
+      }
+    }
+  },
+  "distribution": {
+    "kind": "GitHub Release",
+    "repository": "leduc121/vista_lab",
+    "tag": "v0.1.1",
+    "publicationStatus": "not-published",
+    "url": null
+  },
+  "artifacts": [
+    {
+      "id": "linux-appimage-x86_64",
+      "os": "linux",
+      "architecture": "x86_64",
+      "installerType": "appimage",
+      "relativePath": "VISTA-Lab-Station-0.1.1-x86_64.AppImage",
+      "fileName": "VISTA-Lab-Station-0.1.1-x86_64.AppImage",
+      "localFileName": "VISTA Lab Station-0.1.1-x86_64.AppImage",
+      "localBuildPath": "dist/phase6-candidate/VISTA Lab Station-0.1.1-x86_64.AppImage",
+      "sizeBytes": 199606972,
+      "sha256": "170670d517ffb72ff3da915bb35032309a7ac6039395bc4cf14c288913d6dfb1",
+      "minimumRequirements": "Linux x86_64; the minimum distribution, RAM, and disk space have not been established by a clean install.",
+      "signed": false,
+      "availability": "local-verified-only",
+      "downloadUrl": null
+    },
+    {
+      "id": "linux-deb-amd64",
+      "os": "linux",
+      "architecture": "amd64",
+      "installerType": "deb",
+      "relativePath": "vista-lab-station_0.1.1_amd64.deb",
+      "fileName": "vista-lab-station_0.1.1_amd64.deb",
+      "localFileName": "VISTA Lab Station-0.1.1-amd64.deb",
+      "localBuildPath": "dist/phase6-candidate/VISTA Lab Station-0.1.1-amd64.deb",
+      "sizeBytes": 148159408,
+      "sha256": "2355c39fc3971855f9e78c1dc896240ab3e0782e652664822255246a94e6dea2",
+      "minimumRequirements": "Ubuntu/Debian amd64 with the declared package dependencies; minimum distribution, RAM, and disk space remain unverified.",
+      "signed": false,
+      "availability": "local-verified-only",
+      "downloadUrl": null
+    },
+    {
+      "id": "linux-robotics-source-x86_64",
+      "os": "linux",
+      "architecture": "x86_64",
+      "installerType": "source-archive",
+      "relativePath": "vista-lab-station-robotics-runtime-0.1.1.tar.gz",
+      "fileName": "vista-lab-station-robotics-runtime-0.1.1.tar.gz",
+      "localFileName": "vista-lab-station-robotics-runtime-0.1.1.tar.gz",
+      "localBuildPath": "dist/phase6-candidate/vista-lab-station-robotics-runtime-0.1.1.tar.gz",
+      "sizeBytes": 7878779,
+      "sha256": "f5d539712827750c01472c57828ba6303eae4a8be9261e449475a288d99e2e6b",
+      "minimumRequirements": "Optional isolated Python 3.12.14 CPU profile; requires uv, HTTPS access to locked package indexes, and sufficient free storage.",
+      "signed": false,
+      "availability": "local-verified-only",
+      "downloadUrl": null
+    }
+  ]
+}
