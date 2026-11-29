@@ -28,7 +28,8 @@ printf '{"rememberedUsername":"keep-me"}\n' > "$TMP/appimage-root/.config/vista-
 bash "$SCRIPT" --test-mode --source-dir "$RELEASE" --install-root "$TMP/appimage-root" --appimage --yes --skip-demo-smoke
 APPIMAGE=$(find "$TMP/appimage-root" -type f -name 'VISTA-Lab-Station-0.1.1-x86_64.AppImage' -print -quit)
 [[ -x $APPIMAGE ]] || fail 'AppImage install is missing or not executable'
-printf '%s  %s\n' '170670d517ffb72ff3da915bb35032309a7ac6039395bc4cf14c288913d6dfb1' "$APPIMAGE" | sha256sum -c - >/dev/null || fail 'installed AppImage hash differs'
+APPIMAGE_SHA=$(node -e "const m=require(process.argv[1]); process.stdout.write(m.artifacts.find((a) => a.id === 'linux-appimage-x86_64').sha256)" "$ROOT/releases/v0.1.1/manifest.json")
+printf '%s  %s\n' "$APPIMAGE_SHA" "$APPIMAGE" | sha256sum -c - >/dev/null || fail 'installed AppImage hash differs'
 grep -q 'Exec=' "$TMP/appimage-root/.local/share/applications/vista-lab-station.desktop" || fail 'AppImage launcher is missing'
 grep -q 'keep-me' "$TMP/appimage-root/.config/vista-lab-station/config.json" || fail 'existing user configuration changed'
 grep -q 'older-release-kept' "$TMP/appimage-root/.local/share/vista-lab-station/releases/v0.1.0/previous.txt" || fail 'previous release data was removed during upgrade'
