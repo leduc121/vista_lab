@@ -19,6 +19,23 @@ run_fail bash "$SCRIPT" --test-mode --source-dir "$RELEASE" --install-root "$TMP
 
 mkdir -p "$TMP/bad-source"
 printf 'not an AppImage' > "$TMP/bad-source/VISTA Lab Station-0.1.1-x86_64.AppImage"
+mkdir -p "$TMP/low-space-bin"
+cat > "$TMP/low-space-bin/df" <<'DF'
+#!/usr/bin/env bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'testfs 1000000 999999 1 100%% /tmp\n'
+DF
+chmod +x "$TMP/low-space-bin/df"
+run_fail env PATH="$TMP/low-space-bin:$PATH" bash "$SCRIPT" --test-mode --source-dir "$TMP/bad-source" --install-root "$TMP/low-space-root" --appimage --yes --skip-demo-smoke | grep -qi 'dung lượng trống'
+[[ ! -e $TMP/low-space-root ]] || fail 'insufficient disk space created an install root'
+mkdir -p "$TMP/network-bin"
+cat > "$TMP/network-bin/curl" <<'CURL'
+#!/usr/bin/env bash
+exit 7
+CURL
+chmod +x "$TMP/network-bin/curl"
+run_fail env PATH="$TMP/network-bin:$PATH" bash "$SCRIPT" --test-mode --base-url https://artifact.invalid --install-root "$TMP/network-root" --appimage --yes --skip-demo-smoke | grep -qi 'Không tải được'
+[[ ! -e $TMP/network-root ]] || fail 'network failure created an install root'
 run_fail bash "$SCRIPT" --test-mode --source-dir "$TMP/bad-source" --install-root "$TMP/bad-install" --appimage --yes | grep -Eqi 'không khớp manifest|SHA-256 mismatch'
 [[ ! -e $TMP/bad-install ]] || fail 'checksum mismatch created an install root'
 
@@ -43,4 +60,4 @@ grep -q 'Exec=' "$TMP/deb-root/usr/share/applications/vista-lab-station.desktop"
 RERUN=$(bash "$SCRIPT" --test-mode --source-dir "$RELEASE" --install-root "$TMP/deb-root" --deb --yes --skip-demo-smoke)
 grep -qi 'already installed' <<<"$RERUN"
 
-printf 'PASS: unsupported targets, checksum gate, AppImage/DEB disposable installs, launcher, config preservation, and idempotent reruns.\n'
+printf 'PASS: unsupported targets, low disk, network and checksum failures, AppImage/DEB disposable installs, launcher, config preservation, and idempotent reruns.\n'

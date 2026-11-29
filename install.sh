@@ -58,7 +58,7 @@ if ((test_mode)); then
     [[ -n $install_root && $install_root == /* ]] || fail '--test-mode yêu cầu --install-root là đường dẫn tuyệt đối dưới /tmp.'
     install_root=$(realpath -m -- "$install_root")
     [[ $install_root == /tmp/* && $install_root != /tmp ]] || fail '--test-mode chỉ cho phép thư mục con thực sự nằm dưới /tmp.'
-    [[ -n $source_dir ]] || fail '--test-mode yêu cầu --source-dir.'
+    [[ -n $source_dir || -n $base_url ]] || fail '--test-mode yêu cầu --source-dir hoặc --base-url.'
   fi
 else
   [[ -z $install_root ]] || fail '--install-root chỉ dùng trong --test-mode.'
@@ -139,6 +139,15 @@ else
   if ((usb_serial)); then fail 'Không cho phép thay đổi nhóm người dùng trong chế độ --yes; chạy tương tác để xác nhận riêng.'; fi
 fi
 ((test_mode)) && ((usb_serial)) && fail 'USB serial không được thay đổi trong chế độ disposable.'
+# Reserve room for the downloaded package, the installed copy, and a small
+# working margin. Robotics sync needs additional room for its isolated venv.
+package_bytes=$APPIMAGE_SIZE
+((deb)) && package_bytes=$DEB_SIZE
+required_kib=$(( (package_bytes * 2 + 1023) / 1024 + 262144 ))
+((robotics)) && required_kib=$(( required_kib + (ROBOTICS_SIZE + 1023) / 1024 + 1048576 ))
+available_kib=$(df -Pk "$([[ -n $install_root ]] && printf /tmp || printf '%s' "$HOME")" 2>/dev/null | awk 'NR==2 {print $4}')
+[[ $available_kib =~ ^[0-9]+$ ]] || fail 'Không xác định được dung lượng trống; dừng trước khi cài đặt.'
+((available_kib >= required_kib)) || fail "Không đủ dung lượng trống: cần ít nhất ${required_kib} KiB, hiện có ${available_kib} KiB."
 if ((deb && test_mode == 0)); then say 'DEB sẽ dùng apt và có thể yêu cầu sudo sau xác nhận người dùng.'; fi
 if ((deb && !test_mode && !yes)); then sudo -v; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/vista-install.XXXXXX"); trap 'rm -rf "$work"' EXIT
