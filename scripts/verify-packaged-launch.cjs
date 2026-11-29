@@ -24,7 +24,8 @@ delete env.VISTA_SUPABASE_URL;
 delete env.VISTA_SUPABASE_ANON_KEY;
 delete env.VISTA_TWIN_WS_URL;
 
-const app = spawn(executable, [], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+const disableSandbox = process.env.VISTA_TEST_DISABLE_SANDBOX === '1';
+const app = spawn(executable, disableSandbox ? ['--no-sandbox'] : [], { env, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
 app.stderr.on('data', (chunk) => { stderr += chunk.toString().slice(0, 500); });
 const timer = setTimeout(() => {
@@ -34,7 +35,7 @@ const timer = setTimeout(() => {
       console.error('No VISTA Lab Station window observed.', stderr.slice(0, 1000));
       process.exitCode = 1;
     } else {
-      console.log('PASS: packaged VISTA Lab Station window opened under Xvfb with Electron sandbox enabled.');
+      console.log(`PASS: packaged VISTA Lab Station window opened under Xvfb (Electron sandbox ${disableSandbox ? 'disabled for this restricted test container' : 'enabled'}).`);
     }
   });
 }, 5000);

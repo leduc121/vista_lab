@@ -17,7 +17,8 @@
     "dist": "npm run build:edge-runtime && npm run build:renderer && electron-builder --linux AppImage deb",
     "dist:win": "npm run build:edge-runtime && npm run build:renderer && electron-builder --win nsis",
     "dist:mac": "npm run build:edge-runtime && npm run build:renderer && electron-builder --mac dmg",
-    "release:checksums": "node scripts/finalize-release.cjs"
+    "release:checksums": "node scripts/finalize-release.cjs",
+    "test:installer": "bash -n install.sh && node tests/assemble-download-release.test.cjs && node scripts/validate-download-release.cjs --artifact-dir dist/phase6-candidate && bash tests/linux-installer.test.sh"
   },
   "devDependencies": {
     "@fontsource/geist-mono": "^5.3.0",
@@ -56,7 +57,9 @@
       "artifactName": "${productName}-${version}-${arch}-setup.${ext}"
     },
     "mac": {
-      "target": ["dmg"],
+      "target": [
+        "dmg"
+      ],
       "icon": "icon.png",
       "artifactName": "${productName}-${version}-${arch}.${ext}"
     },
