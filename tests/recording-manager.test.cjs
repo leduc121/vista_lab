@@ -11,6 +11,32 @@ function testFrame(timestamp, sequence = 0) {
     ['shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper'].map((name) => [name, 0])) };
 }
 
+test('recording flushes trajectory through a writable handle on Windows', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-recording-flush-'));
+  const originalOpenSync = fs.openSync;
+  const originalFsyncSync = fs.fsyncSync;
+  const openedModes = new Map();
+  try {
+    fs.openSync = function (filename, flags, ...args) {
+      const fd = originalOpenSync.call(fs, filename, flags, ...args);
+      if (path.basename(String(filename)) === 'trajectory.ndjson') openedModes.set(fd, flags);
+      return fd;
+    };
+    fs.fsyncSync = function (fd) {
+      assert.notEqual(openedModes.get(fd), 'r', 'Windows FlushFileBuffers requires a writable file handle');
+      return originalFsyncSync.call(fs, fd);
+    };
+    const manager = new RecordingManager(root);
+    manager.start({ experimentId: 'experiment', robotId: 'robot', slot: 'simulation', deviceId: 'local-mujoco', runtimeKind: 'SIMULATION' });
+    assert.ok(manager.append(testFrame(Date.now() / 1000)));
+    assert.equal(manager.stop().status, 'LOCAL_RECORDED');
+  } finally {
+    fs.openSync = originalOpenSync;
+    fs.fsyncSync = originalFsyncSync;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('recording writes bounded-rate schema frames, integrity metadata, and recovers interrupted sessions', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-recording-'));
   try {

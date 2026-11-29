@@ -118,14 +118,14 @@ class RecordingManager {
     const artifact = path.join(this.active.dir, 'trajectory.ndjson');
     assertRegularFile(artifact);
     fs.appendFileSync(artifact, JSON.stringify(frame) + '\n', { mode: 0o600 });
-    this.active.lastAt = Date.now(); this.active.lastTimestampMs = at; this.active.manifest.frames++; if (this.active.manifest.frames % 20 === 0) { const fd = fs.openSync(artifact, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } this.writeManifest(this.active.dir, this.active.manifest); } return frame;
+    this.active.lastAt = Date.now(); this.active.lastTimestampMs = at; this.active.manifest.frames++; if (this.active.manifest.frames % 20 === 0) { const fd = fs.openSync(artifact, 'r+'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } this.writeManifest(this.active.dir, this.active.manifest); } return frame;
   }
   stop(status = 'LOCAL_RECORDED') {
     if (!this.active) return null;
     if (!['LOCAL_RECORDED','CANCELLED','INTERRUPTED','FAILED'].includes(status)) throw Error('Recording terminal status is invalid.');
     const { dir, manifest } = this.active; this.active = null;
     manifest.endedAtMs = Date.now(); manifest.status = status;
-    const artifactPath = path.join(dir, 'trajectory.ndjson'); const fd = fs.openSync(artifactPath, 'r');
+    const artifactPath = path.join(dir, 'trajectory.ndjson'); const fd = fs.openSync(artifactPath, 'r+');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     const artifact = inspectArtifact(artifactPath);
     manifest.artifactIntegrity = { algorithm: 'SHA-256', bytes: artifact.bytes, sha256: artifact.sha256 };
