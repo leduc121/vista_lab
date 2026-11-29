@@ -1,10 +1,10 @@
 # Windows runtime acceptance
 
-The current NSIS artifact is built from Linux with electron-builder/Wine. That verifies installer generation and archive integrity only; it is not Windows runtime acceptance. Use a clean disposable Windows 10/11 x64 VM and test-only API resources before declaring acceptance.
+The v0.1.1 NSIS candidate is built by the native `windows-latest` GitHub Actions job. A successful build and automated test run do not establish a clean-machine installation or GUI acceptance. Use a clean disposable Windows x64 VM before declaring acceptance.
 
 ## Install and configure
 
-1. Verify the installer checksum supplied by the release owner, then run `VISTA-Lab-Station-0.1.0-rc-windows-x64-setup.exe` as a standard user. Confirm it installs per-user and launches without elevation.
+1. Verify the exact v0.1.1 installer filename, source commit and checksum supplied by the release owner with `Get-FileHash -Algorithm SHA256`, then run that verified NSIS file as a standard user. Confirm it installs per-user and launches without elevation.
 2. Before launching, configure the process environment with a disposable Education API, the matching public Supabase URL/anon key, and operator Twin WebSocket URL. Example PowerShell for the current process:
 
    ```powershell

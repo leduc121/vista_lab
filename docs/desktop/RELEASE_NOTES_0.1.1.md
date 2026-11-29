@@ -1,21 +1,23 @@
-# VISTA Lab Station 0.1.1 — Release Candidate
+# VISTA Lab Station 0.1.1 — release candidate
 
-**Status:** private candidate; not approved or published for public download. Installers are unsigned. No public download URL is assigned.
+**Status:** private, unsigned candidate. The owner has not approved publication. There are no public download URLs.
 
-## Build and package evidence
+## Source and distribution
 
-- Desktop PR: [#9](https://github.com/leduc121/vista_lab/pull/9), branch `codex/final-overnight-completion`, head `029566aab28c43df531b212729bd27afd5c1e033`.
-- Native CI run: [46270096514](https://github.com/leduc121/vista_lab/actions/runs/46270096514). Ubuntu x64 Linux AppImage/DEB, Windows x64 NSIS, and macOS Apple Silicon DMG jobs passed their build workflows. CI provided per-platform artifact archives; their archive contents could not be downloaded for independent package filename, size, or SHA-256 verification. A successful CI build does not establish installation or application launch on a clean machine.
-- Independently measured local v0.1.1 Linux packages were built from source commit `12fd55b83b8540489a69cb7df7d8ff4a359064ef`, not the PR head:
-  - Linux x86_64 AppImage, `VISTA Lab Station-0.1.1-x86_64.AppImage`, 199,606,972 bytes, SHA-256 `170670d517ffb72ff3da915bb35032309a7ac6039395bc4cf14c288913d6dfb1`.
-  - Linux amd64 DEB, `VISTA Lab Station-0.1.1-amd64.deb`, 148,159,408 bytes, SHA-256 `2355c39fc3971855f9e78c1dc896240ab3e0782e652664822255246a94e6dea2`.
-- Local Linux installer regression passed for disposable AppImage and DEB installs, checksum validation, launcher creation, configuration preservation and idempotent reruns. The installer harness reports its in-install Demo/Simulation smoke as **NOT RUN**. A separate Desktop renderer smoke passed with the Demo fixture; this does not establish a clean-machine installation or physical-robot readiness.
-- No macOS Intel artifact is verified. No Windows or macOS package has been installed or launched on a clean machine. A clean operating-system VM acceptance has not been run. Linux minimum OS, memory and disk requirements remain unverified.
+- PR #9 was merged into `main`. Follow-up [PR #10](https://github.com/leduc121/vista_lab/pull/10) adds the Robotics source archive and pins the locally measured Linux artifacts. It must be reviewed and merged before a final release build.
+- `buildSourceCommit` in the local manifest is `8b55a74e880efd199152cce12143178c4a549957`: this is the source used for the local Linux binaries. A later metadata commit does not change that binary provenance. Assets built by CI from the follow-up PR or its merge commit require their own provenance and SHA-256 records; do not substitute the local values for those builds.
+- The proposed distribution mechanism is a GitHub Release `v0.1.1` in `leduc121/vista_lab`. It is not published. All manifest `downloadUrl` fields are null and the installer refuses normal installation until release approval.
 
-## Known security limitation
+## Candidate scope and acceptance
 
-On Windows, MQTT private-key ACL validation is not implemented and fails closed. Eleven MQTT transport tests are intentionally skipped on Windows for this reason; the POSIX `O_NOFOLLOW` symlink test is also platform-specific. Do not weaken ACL validation to enable MQTT. The Windows Desktop may be built and its local UI/simulation can be evaluated, but MQTT transport requiring validated private-key ACLs remains unavailable. Implementing and reviewing Windows ACL validation is a separate security task.
+- Linux x64 AppImage, Linux amd64 DEB, and the optional Robotics source archive have locally measured names, sizes and SHA-256 in `releases/v0.1.1/manifest.json` and `SHA256SUMS`. The AppImage was installed into a disposable directory and its packaged Desktop opened in Xvfb; Demo and a local MuJoCo simulation ran. This is not a clean Ubuntu machine installation.
+- The DEB was extracted into a disposable root and its payload and launcher were checked. A native `apt` installation on a clean Ubuntu machine has not been performed.
+- Windows x64 NSIS and macOS Apple Silicon DMG are native CI build candidates. A successful build does not prove clean-machine installation, app launch, Demo or Simulation. Native acceptance instructions and the exact-hash release checklist are in `RELEASE_CANDIDATE_0.1.1.md`.
+- No macOS Intel or other architecture artifact is verified; keep these unavailable.
 
-## Distribution
+## Known limitations
 
-The manifest at `releases/v0.1.1/manifest.json` marks the Linux files `local-verified-only`; their download URLs remain null. Windows and macOS are unavailable pending independently verified package contents and installation/launch acceptance. Do not publish this candidate or describe CI archives as downloadable installers until the release owner verifies the files and approves publication.
+- Windows MQTT private-key ACL validation remains fail-closed. Eleven MQTT transport tests are intentionally skipped on Windows. This prevents the Windows runtime from using MQTT credentials that require ACL validation; do not weaken the check to enable connectivity. One POSIX `O_NOFOLLOW` test is also intentionally skipped on Windows. Windows ACL support is a separate security task.
+- Unsigned NSIS and DMG packages may trigger platform warnings. Signing and notarization have not been completed.
+- Minimum Ubuntu version, RAM and storage have not been established through clean-machine acceptance. The installer checks available space before writing and uses an isolated Python 3.12.14 Robotics environment, but that check is a working reserve, not a certified system minimum.
+- No physical robot, Production MQTT, AWS integration or published download endpoint has been exercised in this candidate.

@@ -6,8 +6,8 @@ DEB into a temporary root without invoking `apt` or `sudo`.
 
 ## Current local candidate
 
-The v0.1.1 AppImage and DEB were rebuilt from Desktop commit
-`12fd55b83b8540489a69cb7df7d8ff4a359064ef`. `releases/v0.1.1/manifest.json`
+The v0.1.1 AppImage and DEB were rebuilt from Desktop source commit
+`8b55a74e880efd199152cce12143178c4a549957`. `releases/v0.1.1/manifest.json`
 records their actual byte sizes and SHA-256 values, plus a Robotics runtime
 source archive assembled from the matching source tree. All records are
 `local-verified-only`; the release is unsigned and not approved for public
@@ -52,13 +52,13 @@ interactive confirmation. Robot motion and model weights are not installed.
 
 ## Validation
 
-`npm run test:installer` tests the manifest, pins, checksum rejection, both
+`npm run test:installer` tests the manifest, pins, insufficient-disk and checksum rejection, both
 package installation paths in temporary roots, launcher generation,
 configuration preservation, and idempotent reruns. It does not install host
 packages. The GUI Demo smoke test is separately run against the packaged
 application under Xvfb when available.
 
-The candidate was built on Ubuntu 26.04.1 x86_64. A minimum supported Ubuntu
+The installer reserves space for downloaded and installed copies plus a working margin before writing. This is an early failure check, not a certified minimum disk requirement. The candidate was built on Ubuntu 26.04.1 x86_64. A minimum supported Ubuntu
 version and minimum RAM/storage have not been established through clean-system
 acceptance; the manifest leaves these values unset. Windows and macOS artifacts
 are not included in this local candidate manifest.
