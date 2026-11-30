@@ -14,6 +14,7 @@ const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
 const { RecordingManager } = require('./recording-manager');
 const { PolicyActionRecorder } = require('./policy-action-recorder');
+const { parseDeepLink, createPendingNavigation, isDeepLinkBusy } = require('./deep-link');
 
 const defaults = {
   mock: process.env.VISTA_DESKTOP_DEMO === '1',
@@ -76,6 +77,33 @@ const edgeRuntime = new EdgeRobotRuntime();
 let edgeSupervisor;
 let deviceProvisioning;
 let policyActionRecorder;
+const pendingNavigation = createPendingNavigation();
+let deepLinkError = null;
+let localSimulationRunning = false;
+
+function receiveDeepLink(uri) {
+  if (!parseDeepLink(uri)) deepLinkError = 'The VISTA Lab link is invalid.';
+  else { pendingNavigation.offer(uri); deepLinkError = null; }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('deep-link:changed');
+  }
+}
+
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) app.quit();
+else {
+  app.on('second-instance', (_event, argv) => {
+    const uri = argv.find((arg) => typeof arg === 'string' && arg.startsWith('vista-lab:'));
+    if (uri) receiveDeepLink(uri);
+    else if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
+  });
+  app.on('open-url', (event, uri) => { event.preventDefault(); receiveDeepLink(uri); });
+  const startupUri = process.argv.find((arg) => typeof arg === 'string' && arg.startsWith('vista-lab:'));
+  if (startupUri) receiveDeepLink(startupUri);
+}
 
 // Work around Chromium GPU-process startup failures on affected Linux hosts.
 // This is an operator opt-in; it does not disable Electron's sandbox or
@@ -147,7 +175,8 @@ function rememberDraftOwner(profile) {
   activeDraftOwner = identity ? crypto.createHash('sha256').update(String(identity)).digest('hex') : null;
 }
 
-app.whenReady().then(() => {
+if (singleInstance) app.whenReady().then(() => {
+  if (app.isPackaged) app.setAsDefaultProtocolClient('vista-lab');
   config = loadConfig();
   client = createClient(config);
   edgeSupervisor = new EdgeSupervisor({ app, logPath: path.join(app.getPath('userData'), 'logs', 'edge-runtime.jsonl'), modelPath: config.mujocoModelPath,
@@ -177,6 +206,17 @@ app.whenReady().then(() => {
     roboticsSource: config.roboticsSource ? path.basename(config.roboticsSource) : ''
   }));
   registerHandle('edge:status', () => edgeRuntime.status());
+  registerHandle('deep-link:current', () => ({ target: pendingNavigation.peek(), error: deepLinkError }));
+  registerHandle('deep-link:consume', (assignmentId) => pendingNavigation.consume(assignmentId));
+  registerHandle('deep-link:busy', async () => {
+    const runtime = await edgeSupervisor.diagnostics().catch(() => null);
+    const activity = {
+      simulation: localSimulationRunning,
+      recording: recordings.list().some((item) => item.status === 'RECORDING'),
+      teleoperation: runtime?.status?.teleoperation
+    };
+    return { ...activity, busy: isDeepLinkBusy(activity) };
+  });
   const requireLocalSession = () => {
     if (!config.mock && !client.getSession?.()) throw new Error('Sign in before using the local Edge Runtime.');
   };
@@ -530,8 +570,11 @@ app.whenReady().then(() => {
     if (attempt?.id !== attemptId || attempt?.status !== 'in_progress') throw new Error('VISTA no longer authorizes this attempt for local simulation.');
     if (!command || !Number.isSafeInteger(command.expiresAt) || command.expiresAt <= Date.now()) throw new Error('Simulation command is expired.');
     const authorization = { allowed: true, attemptId: attempt.id, expiresAt: Math.min(command.expiresAt, Date.now() + 5 * 60_000) };
-    return edgeSupervisor.request('simulate', { attempt, authorization, command, confirmation }, 5 * 60_000,
-      (frame) => { if (!mainWindow?.isDestroyed()) mainWindow.webContents.send('simulation:frame', frame); });
+    localSimulationRunning = true;
+    try {
+      return await edgeSupervisor.request('simulate', { attempt, authorization, command, confirmation }, 5 * 60_000,
+        (frame) => { if (!mainWindow?.isDestroyed()) mainWindow.webContents.send('simulation:frame', frame); });
+    } finally { localSimulationRunning = false; }
   });
   registerHandle('edge:cartesian-move', async (position) => {
     requireLocalSession();
@@ -649,6 +692,7 @@ app.whenReady().then(() => {
     if (!url.startsWith('file://' + path.join(__dirname, 'renderer', 'index.html'))) event.preventDefault();
   });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.webContents.on('did-finish-load', () => mainWindow.webContents.send('deep-link:changed'));
 });
 
 app.on('window-all-closed', () => app.quit());
