@@ -18,6 +18,9 @@ let currentRobotHealth = { online: false, ready: false, calibrated: false, estop
 let robotBannerEl = null;
 let importedPolicies = [], activePolicyId = '', policyRepo = '', policyRevision = 'main', policyPrompt = '', policyStatus = 'Policies have not been loaded.';
 let policyTwinViewer = null;
+let currentLabId = null;
+let openingDeepLink = false;
+let deepLinkChangedWhileOpening = false;
 
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
@@ -496,6 +499,7 @@ function shell() {
   const go = (k) => {
     window.dispatchEvent(new CustomEvent('vista:navigate', { detail: { view: k, user } }));
     view = k;
+    currentLabId = null;
     nav.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.k === k));
     clearTimers();
     every(robot, 10000);
@@ -527,6 +531,7 @@ function shell() {
   };
 
   go('labs');
+  void openPendingLab();
 }
 
 async function dashboardView() {
@@ -1771,8 +1776,10 @@ async function historyView() {
 /* ==========================================================================
    Screen 3: Chi tiết Lab & Quy trình An toàn 4 bước
    ========================================================================== */
-async function labView(lab) {
+async function labView(lab, authorizedDetail = null) {
   clearTimers();
+  view = 'lab-detail';
+  currentLabId = lab.classroomAssignmentId || lab.id;
   const checks = h('div', { class: 'preflight-list' }, 'Nhấn “Kiểm tra lại” để yêu cầu trạng thái an toàn từ VISTA.');
   const err = h('div', { class: 'err' });
   const sessionNote = h('div', { class: 'faint', style: 'margin-top: 12px;' });
@@ -1825,7 +1832,7 @@ async function labView(lab) {
       h('button', {
         class: 'ghost',
         style: 'margin-bottom: 16px; min-height: 32px; padding: 4px 12px; font-size: 12px;',
-        onclick: () => labsView()
+        onclick: () => { view = 'labs'; currentLabId = null; labsView(); }
       }, '← Quay lại danh sách lab'),
       h('div', { class: 'view-title-row' },
         h('div', {},
@@ -1860,7 +1867,7 @@ async function labView(lab) {
     )
   );
 
-  call('assignment', lab.classroomAssignmentId || lab.id).then((detail) => {
+  Promise.resolve(authorizedDetail || call('assignment', lab.classroomAssignmentId || lab.id)).then((detail) => {
     const facts = [
       detail.difficulty ? `Độ khó: ${detail.difficulty}` : null,
       detail.assignment_type ? `Loại: ${detail.assignment_type}` : null,
@@ -1869,15 +1876,87 @@ async function labView(lab) {
       detail.grading_method ? `Chấm điểm: ${detail.grading_method}` : null
     ].filter(Boolean);
     const objectives = Array.isArray(detail.learning_objectives) ? detail.learning_objectives : [];
+    const constraints = detail.constraints && typeof detail.constraints === 'object' && !Array.isArray(detail.constraints) ? detail.constraints : {};
+    const teacherRequirements = constraints.teacherRequirements || constraints.teacher_requirements || null;
+    const submissionRequirements = constraints.submissionRequirements || constraints.submission_requirements || null;
+    const evidenceRequirements = constraints.evidenceRequirements || constraints.evidence_requirements || constraints.completionAuthority || null;
+    const displayValue = (value) => typeof value === 'string' ? value : value == null ? 'Chưa được giáo viên cấu hình' : JSON.stringify(value);
     assignmentInfo.replaceChildren(
       h('h3', {}, detail.title || lab.title),
       h('p', { class: 'faint', style: 'line-height:1.5;margin-top:8px;' }, detail.instructions || lab.instructions || 'Không có hướng dẫn bổ sung.'),
       facts.length ? h('p', { class: 'faint', style: 'margin-top:8px;' }, facts.join(' · ')) : false,
-      objectives.length ? h('div', { class: 'faint', style: 'margin-top:8px;' }, 'Mục tiêu học tập: ', objectives.map((item) => typeof item === 'string' ? item : item.title || item.description || '').filter(Boolean).join(' · ')) : false
+      objectives.length ? h('div', { class: 'faint', style: 'margin-top:8px;' }, 'Mục tiêu học tập: ', objectives.map((item) => typeof item === 'string' ? item : item.title || item.description || '').filter(Boolean).join(' · ')) : false,
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Trạng thái bài giao: ${detail.status || 'không rõ'} · Số lần tối đa: ${detail.max_attempts ?? 'không giới hạn'}`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Yêu cầu giáo viên: ${displayValue(teacherRequirements)}`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Cấu hình thực nghiệm: ${displayValue(constraints)}`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Yêu cầu runtime: ${displayValue(constraints.runtimeRequirements || constraints.runtime_requirements)}`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Chế độ yêu cầu: ${displayValue(constraints.kind || detail.assignment_type)}. Quyền chạy robot được kiểm tra riêng.`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Yêu cầu nộp bài: ${displayValue(submissionRequirements)}`),
+      h('p', { class: 'faint', style: 'margin-top:8px;' }, `Yêu cầu minh chứng: ${displayValue(evidenceRequirements)}`)
     );
   }).catch((e) => { assignmentInfo.textContent = `Chi tiết bài thực hành không khả dụng: ${e.message}`; });
 
 }
+
+function showDeepLinkNotice(message, retry = true, switchAccount = false) {
+  if (!sheetEl) return;
+  sheetEl.replaceChildren(h('div', { class: 'detail-panel', role: 'alert' },
+    h('h2', {}, 'Không thể mở bài Lab được giao'),
+    h('p', { style: 'margin:10px 0 16px;' }, message),
+    retry ? h('button', { class: 'ghost', onclick: () => void openPendingLab() }, 'Thử lại') : false,
+    switchAccount ? h('button', { class: 'ghost', style: 'margin-left:8px;', onclick: async () => {
+      await call('logout').catch(() => {});
+      window.dispatchEvent(new CustomEvent('vista:logout'));
+      loginView();
+    } }, 'Đổi tài khoản') : false,
+    h('button', { class: 'ghost', style: 'margin-left:8px;', onclick: () => { view = 'labs'; labsView(); } }, 'Về danh sách Lab')
+  ));
+}
+
+async function openPendingLab() {
+  if (!user || !bridge.getPendingDeepLink || openingDeepLink) return;
+  openingDeepLink = true;
+  try {
+    const { target, error } = await bridge.getPendingDeepLink();
+    if (error && !target) { showDeepLinkNotice(error, false); return; }
+    if (!target?.assignmentId) return;
+    const id = target.assignmentId;
+    if (currentLabId === id) { await bridge.consumeDeepLink(id); return; }
+    const busy = await bridge.deepLinkBusy();
+    if (busy.busy || busy.simulation || busy.recording) {
+      showDeepLinkNotice('Một hoạt động mô phỏng, teleoperation hoặc ghi trajectory đang chạy. Hãy dừng thủ công trước khi chuyển bài Lab.');
+      return;
+    }
+    if (currentLabId && !window.confirm('Một bài Lab khác đang mở. Chuyển sang bài được giao? Hoạt động đang chạy sẽ không được tự động dừng.')) return;
+    const raw = await call('listLabs');
+    const labs = Array.isArray(raw) ? raw : raw?.labs || [];
+    const row = labs.find((item) => (item.classroom_assignment_id || item.id) === id);
+    if (!row) { showDeepLinkNotice('Bài Lab không khả dụng cho tài khoản hiện tại. Kiểm tra tài khoản hoặc quay lại Web.', true, true); return; }
+    const detail = await call('assignment', id);
+    const kind = detail?.constraints?.kind;
+    if (kind === 'knowledge_check' || (kind !== 'physical_lab' && detail?.assignment_type !== 'robot_lab' && detail?.constraints?.requiresDesktop !== true)) {
+      showDeepLinkNotice('Liên kết này không trỏ tới bài Lab cần VISTA Lab Station.', false); return;
+    }
+    view = 'lab-detail';
+    await labView({ ...row, ...detail, id, classroomAssignmentId: id, courseTitle: row.course_title || 'Khoá học', lessonCode: detail.lesson_title || 'LAB', attemptId: row.attempt_id || null }, detail);
+    await bridge.consumeDeepLink(id);
+  } catch (error) {
+    if (error.code === 'SESSION_EXPIRED' || error.code === 'SESSION_ROTATED' || error.code === 'PASSWORD_CHANGE_REQUIRED') return;
+    showDeepLinkNotice(error.status === 403 || error.status === 404 ? 'Bài Lab không khả dụng cho tài khoản hiện tại.' : `Không tải được bài Lab: ${error.message}`, true, error.status === 403 || error.status === 404);
+  } finally {
+    openingDeepLink = false;
+    if (deepLinkChangedWhileOpening) {
+      deepLinkChangedWhileOpening = false;
+      void openPendingLab();
+    }
+  }
+}
+
+bridge.onDeepLink?.(() => {
+  if (!user) return;
+  if (openingDeepLink) deepLinkChangedWhileOpening = true;
+  else void openPendingLab();
+});
 
 /* ==========================================================================
    Khởi động & Điều hướng Preview

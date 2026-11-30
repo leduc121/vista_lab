@@ -5,6 +5,15 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (config) => ipcRenderer.invoke('cfg:set', config),
   restoreSession: () => ipcRenderer.invoke('session:restore'),
+  getPendingDeepLink: () => ipcRenderer.invoke('deep-link:current'),
+  consumeDeepLink: (assignmentId) => ipcRenderer.invoke('deep-link:consume', assignmentId),
+  deepLinkBusy: () => ipcRenderer.invoke('deep-link:busy'),
+  onDeepLink: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = () => callback();
+    ipcRenderer.on('deep-link:changed', listener);
+    return () => ipcRenderer.removeListener('deep-link:changed', listener);
+  },
   edgeStatus: () => ipcRenderer.invoke('edge:status'),
   listPolicies: () => ipcRenderer.invoke('policy:list'),
   inspectPolicy: (repositoryId, revision) => ipcRenderer.invoke('policy:inspect', repositoryId, revision),

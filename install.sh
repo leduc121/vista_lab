@@ -4,6 +4,8 @@ set -Eeuo pipefail
 umask 077
 APP_VERSION='0.1.1'
 RELEASE_STATUS='release-candidate-not-publicly-approved'
+# Set to 1 only when the pinned release binary contains the vista-lab handler.
+APP_PROTOCOL_ENABLED=0
 APPIMAGE_NAME='VISTA-Lab-Station-0.1.1-x86_64.AppImage'
 APPIMAGE_SHA256='9a83dca09df7bdece0e6d91f036a782e11690b03ff554a46df511b917a4e91d1'
 APPIMAGE_SIZE=188535322
@@ -177,8 +179,13 @@ Comment=VISTA robotics education desktop
 Exec="$target" %U
 Terminal=false
 Categories=Education;Science;
+$(if ((APP_PROTOCOL_ENABLED)); then printf 'MimeType=x-scheme-handler/vista-lab;'; fi)
 DESKTOP
   chmod 0644 "$APPS_ROOT/vista-lab-station.desktop"
+  if ((APP_PROTOCOL_ENABLED && !test_mode)); then
+    command -v xdg-mime >/dev/null || fail 'Cần xdg-mime để đăng ký vista-lab protocol.'
+    xdg-mime default vista-lab-station.desktop x-scheme-handler/vista-lab || fail 'Không đăng ký được vista-lab protocol.'
+  fi
   app_exec=$target
 fi
 if ((deb)); then
