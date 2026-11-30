@@ -12,9 +12,17 @@ function value(flag) {
 }
 const artifactDir = path.resolve(value('--artifact-dir'));
 const outputDir = path.resolve(value('--output-dir'));
-if (version !== '0.1.1' || !value('--artifact-dir') || !value('--output-dir')) {
-  console.error('Usage: node scripts/assemble-download-release.cjs --artifact-dir dist/phase6-candidate --output-dir releases/v0.1.1');
+const sourceCommit = value('--source-commit');
+const ciRunId = value('--ci-run-id');
+if (version !== '0.1.1' || !value('--artifact-dir') || !value('--output-dir') || !/^[a-f0-9]{40}$/.test(sourceCommit) || !/^\d+$/.test(ciRunId)) {
+  console.error('Usage: node scripts/assemble-download-release.cjs --artifact-dir DIR --output-dir DIR --source-commit SHA --ci-run-id ID');
   process.exit(2);
+}
+execFileSync('git', ['merge-base', '--is-ancestor', sourceCommit, 'HEAD'], { cwd: root });
+execFileSync('git', ['diff', '--quiet', sourceCommit, 'HEAD', '--', 'edge', 'models', 'main.js', 'preload.js', 'recording-manager.js', 'edge-supervisor.js', 'device-provisioning.js', 'renderer', 'package.json', 'requirements-edge.txt'], { cwd: root });
+for (const platform of ['linux', 'windows', 'macos']) {
+  const provenance = fs.readFileSync(path.join(artifactDir, 'provenance', `${platform}.txt`), 'utf8').split('\n');
+  if (!provenance.includes(`source_sha=${sourceCommit}`) || !provenance.includes(`workflow_run_id=${ciRunId}`)) throw new Error(`Incorrect ${platform} CI provenance`);
 }
 const runtimeName = 'vista-lab-station-robotics-runtime-0.1.1.tar.gz';
 const runtimePath = path.join(artifactDir, runtimeName);
@@ -42,6 +50,16 @@ const input = [
     minimumRequirements: 'Ubuntu/Debian amd64 with the declared package dependencies; minimum distribution, RAM, and disk space remain unverified.'
   },
   {
+    id: 'windows-nsis-x64', os: 'windows', architecture: 'x64', installerType: 'nsis',
+    fileName: 'VISTA-Lab-Station-Setup-0.1.1-x64.exe', localFileName: 'VISTA Lab Station-0.1.1-x64-setup.exe',
+    minimumRequirements: 'Windows x64; minimum OS version, RAM, and disk space await native acceptance.'
+  },
+  {
+    id: 'macos-dmg-arm64', os: 'macos', architecture: 'arm64', installerType: 'dmg',
+    fileName: 'VISTA-Lab-Station-0.1.1-arm64.dmg', localFileName: 'VISTA Lab Station-0.1.1-arm64.dmg',
+    minimumRequirements: 'macOS Apple Silicon; minimum OS version, RAM, and disk space await native acceptance.'
+  },
+  {
     id: 'linux-robotics-source-x86_64', os: 'linux', architecture: 'x86_64', installerType: 'source-archive',
     fileName: runtimeName, localFileName: runtimeName,
     minimumRequirements: 'Optional isolated Python 3.12.14 CPU profile; requires uv, HTTPS access to locked package indexes, and sufficient free storage.'
@@ -55,11 +73,12 @@ const artifacts = input.map((item) => {
     id: item.id, os: item.os, architecture: item.architecture, installerType: item.installerType,
     relativePath: item.fileName, fileName: item.fileName, localFileName: item.localFileName,
     localBuildPath: path.relative(root, localPath).split(path.sep).join('/'),
+    sourceCommit, buildRunId: item.installerType === 'source-archive' ? null : ciRunId,
     sizeBytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
-    minimumRequirements: item.minimumRequirements, signed: false, availability: 'local-verified-only', downloadUrl: null
+    minimumRequirements: item.minimumRequirements, signed: false,
+    availability: item.installerType === 'source-archive' ? 'local-source-verified-only' : 'ci-build-verified-only', downloadUrl: null
   };
 });
-const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const manifest = {
   schemaVersion: 1,
   appName: 'VISTA Lab Station',
@@ -68,12 +87,13 @@ const manifest = {
   releaseStatus: 'release-candidate-not-publicly-approved',
   signingStatus: 'unsigned',
   buildSourceCommit: sourceCommit,
-  supportedOS: ['linux'],
-  unavailableOS: ['windows', 'macos'],
+  ciWorkflowRunId: ciRunId,
+  supportedOS: [],
+  unavailableOS: ['linux', 'windows', 'macos'],
   minimumRequirements: {
     linux: {
       architecture: 'x86_64',
-      verifiedOn: 'Ubuntu 26.04.1 x86_64',
+      verifiedOn: 'Ubuntu 24.04 amd64 container apt install; Ubuntu 26.04.1 x86_64 AppImage Demo and MuJoCo on host',
       minimumDistribution: null,
       minimumMemoryGiB: null,
       minimumDiskGiB: null,
@@ -86,4 +106,4 @@ const manifest = {
 };
 fs.writeFileSync(path.join(outputDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 fs.writeFileSync(path.join(outputDir, 'SHA256SUMS'), `${artifacts.map((artifact) => `${artifact.sha256}  ${artifact.relativePath}`).join('\n')}\n`);
-console.log(`Assembled ${artifacts.length} local-only candidate records for ${version}; no release was published.`);
+console.log(`Assembled ${artifacts.length} unpublished records from source ${sourceCommit} and CI run ${ciRunId}.`);

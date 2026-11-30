@@ -153,6 +153,14 @@ async function run() {
   mark('runtime profile controls rendered with hardware output locked');
   if (errors.length) throw new Error(`Native Electron renderer errors: ${errors.join('; ')}`);
   await page.screenshot({ path: path.join(artifacts, `electron-runtime-profile${evidenceSuffix}.png`), fullPage: false });
+  const shutdown = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Desktop did not exit after its window closed.')), 10000);
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+  });
+  await page.close();
+  const exit = await shutdown;
+  if (exit.code !== 0) throw new Error(`Desktop exited abnormally after window close: ${JSON.stringify(exit)}`);
+  mark('Desktop window closed and runtime shutdown completed');
   console.log(`PASS: native Electron key workflow; screenshots at ${artifacts}`);
 }
 

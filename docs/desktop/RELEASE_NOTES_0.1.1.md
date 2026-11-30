@@ -1,23 +1,25 @@
-# VISTA Lab Station 0.1.1 — release candidate
+# VISTA Lab Station v0.1.1 — ghi chú phát hành dự kiến
 
-**Status:** private, unsigned candidate. The owner has not approved publication. There are no public download URLs.
+**Trạng thái:** ứng viên chưa được owner phê duyệt hoặc công bố. Chưa có URL tải công khai. Không bật nút Download trên Web.
 
-## Source and distribution
+## Nguồn và bộ cài
 
-- PR #9 was merged into `main`. Follow-up [PR #10](https://github.com/leduc121/vista_lab/pull/10) adds the Robotics source archive and pins the locally measured Linux artifacts. It must be reviewed and merged before a final release build.
-- `buildSourceCommit` in the local manifest is `8b55a74e880efd199152cce12143178c4a549957`: this is the source used for the local Linux binaries. A later metadata commit does not change that binary provenance. Assets built by CI from the follow-up PR or its merge commit require their own provenance and SHA-256 records; do not substitute the local values for those builds.
-- The proposed distribution mechanism is a GitHub Release `v0.1.1` in `leduc121/vista_lab`. It is not published. All manifest `downloadUrl` fields are null and the installer refuses normal installation until release approval.
+Binary được tạo từ merge commit `23e48708fd8b9f9916d1c98e12743f8294c86a3d` trên `main`, trong [CI run 46327273326](https://github.com/leduc121/vista_lab/actions/runs/46327273326). Cả ba job Ubuntu, Windows, macOS Apple Silicon đều PASS. Archive Robotics được đóng gói từ cùng source commit. Commit cập nhật metadata là commit khác, không phải commit tạo binary. Tên, số byte, SHA-256 và mức nghiệm thu từng file có trong [`releases/v0.1.1/INVENTORY.md`](../../releases/v0.1.1/INVENTORY.md).
 
-## Candidate scope and acceptance
+Bộ asset dự kiến gồm Linux x64 AppImage, Linux amd64 DEB, Windows x64 NSIS, macOS Apple Silicon DMG và archive Robotics. Không có macOS Intel hoặc Windows ARM64.
 
-- Linux x64 AppImage, Linux amd64 DEB, and the optional Robotics source archive have locally measured names, sizes and SHA-256 in `releases/v0.1.1/manifest.json` and `SHA256SUMS`. The AppImage was installed into a disposable directory and its packaged Desktop opened in Xvfb; Demo and a local MuJoCo simulation ran. This is not a clean Ubuntu machine installation.
-- The DEB was extracted into a disposable root and its payload and launcher were checked. A native `apt` installation on a clean Ubuntu machine has not been performed.
-- Windows x64 NSIS and macOS Apple Silicon DMG are native CI build candidates. A successful build does not prove clean-machine installation, app launch, Demo or Simulation. Native acceptance instructions and the exact-hash release checklist are in `RELEASE_CANDIDATE_0.1.1.md`.
-- No macOS Intel or other architecture artifact is verified; keep these unavailable.
+## Nghiệm thu đã thực hiện
 
-## Known limitations
+- AppImage đã được cài trong thư mục disposable `/tmp` trên Ubuntu 26.04.1 x86_64. Bản đóng gói mở Demo, lưu chương trình mẫu, tạo version, chạy MuJoCo Simulation hai bước với joint telemetry đo từ physics engine, và thoát với exit code 0 sau khi đóng cửa sổ. Xvfb phải tắt Electron sandbox do giới hạn của môi trường kiểm thử; đây chưa phải cài đặt trên desktop Ubuntu sạch.
+- DEB đã được `apt` cài trong container Ubuntu 24.04 sạch; dependency resolution, executable và desktop launcher đều PASS. Mở GUI, Demo và Simulation của bản DEB trong máy Ubuntu native vẫn NOT RUN.
+- Robotics archive đã tạo Python 3.12.14 cô lập theo `uv.lock`; `uv pip check`, version pins của LeRobot, PyTorch CPU, MuJoCo và MuJoCo step đều PASS. Chạy lại installer giữ nguyên AppImage, cấu hình và release cũ.
+- Installer kiểm tra lỗi dung lượng thiếu, network failure, checksum sai, lựa chọn/chấp thuận tương tác, tải HTTPS localhost, launcher và idempotent rerun. Không cài package lên máy host.
+- Windows/macOS mới có bằng chứng CI build và automated tests. Native install, mở ứng dụng, Demo, Simulation và shutdown đều NOT RUN.
 
-- Windows MQTT private-key ACL validation remains fail-closed. Eleven MQTT transport tests are intentionally skipped on Windows. This prevents the Windows runtime from using MQTT credentials that require ACL validation; do not weaken the check to enable connectivity. One POSIX `O_NOFOLLOW` test is also intentionally skipped on Windows. Windows ACL support is a separate security task.
-- Unsigned NSIS and DMG packages may trigger platform warnings. Signing and notarization have not been completed.
-- Minimum Ubuntu version, RAM and storage have not been established through clean-machine acceptance. The installer checks available space before writing and uses an isolated Python 3.12.14 Robotics environment, but that check is a working reserve, not a certified system minimum.
-- No physical robot, Production MQTT, AWS integration or published download endpoint has been exercised in this candidate.
+## Giới hạn đã biết
+
+- Windows MQTT private-key ACL vẫn fail-closed. Kết nối MQTT cần key ACL verification không khả dụng trên Windows; 11 bài test MQTT liên quan cố ý skip, cùng một bài POSIX `O_NOFOLLOW`. Không hạ kiểm tra bảo mật để mở kết nối.
+- NSIS và DMG chưa ký số; macOS chưa notarize. Cần ghi nhận cảnh báo hệ điều hành khi nghiệm thu native.
+- Chưa xác lập Ubuntu/macOS/Windows version tối thiểu hoặc ngưỡng RAM/disk tối thiểu bằng clean-machine tests. Ubuntu 24.04 container chỉ chứng minh cài DEB, không chứng minh GUI. Robotics dùng CPU, không cài CUDA hoặc AI model lớn.
+- Robotics profile trong Desktop giữ `ACTION REQUIRED` khi chưa có follower và calibration; Simulation profile mới được nghiệm thu không có robot. Không có nghiệm thu robot thật, Production MQTT, AWS hoặc Production Web trong đợt này.
+- Python project bên trong archive khai báo version 0.1.0; tên archive v0.1.1 là version bộ phát hành Desktop, còn dependency profile được khóa bằng `uv.lock`.
