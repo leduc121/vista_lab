@@ -37,6 +37,8 @@ class LocalSafetyController:
         self._stopping = False
         self._calibration_ready = calibration_ready  # Virtual model readiness only.
         self._physical_calibration_ready = False
+        self._armed: dict[str, Any] | None = None       # operator-supervised arming session; memory only, never persisted
+        self._last_disarm: str | None = None
 
     def _event(self, text: str) -> None:
         self._last_event, self._last_event_at = text, time.time()
@@ -148,6 +150,7 @@ class LocalSafetyController:
                     sink()
                 except Exception:
                     self._fault = "action_sink_failed"
+                    self._disarm_locked("action_sink_failed")
                     self._leases.clear()
                     self._last_values.clear()
                     self._sequences.clear()
@@ -181,6 +184,7 @@ class LocalSafetyController:
     def emergency_stop(self, reason: str = "operator") -> dict[str, Any]:
         with self._lock:
             self._estop = True
+            self._disarm_locked(f"estop:{reason}")
             self._leases.clear()
             self._last_values.clear()
             self._sequences.clear()
@@ -201,6 +205,7 @@ class LocalSafetyController:
     def disconnect(self, reason: str = "connection_lost") -> None:
         with self._lock:
             self._runtime_connected = False
+            self._disarm_locked(f"disconnect:{reason}")
             self._leases.clear()
             self._last_values.clear()
             self._sequences.clear()
@@ -210,6 +215,7 @@ class LocalSafetyController:
     def begin_stopping(self, reason: str = "operator") -> dict[str, Any]:
         with self._lock:
             self._stopping = True
+            self._disarm_locked(f"stopping:{reason}")
             self._leases.clear()
             self._last_values.clear()
             self._sequences.clear()
@@ -220,6 +226,57 @@ class LocalSafetyController:
         with self._lock:
             self._runtime_connected = True
             self._event("Runtime reconnected; explicit arm required")
+
+    MAX_ARM_TTL_SECONDS = 600
+
+    def arm_hardware(self, *, session_id: str, robot_id: str, device_id: str, calibration_digest: str,
+                     ttl_seconds: float, confirmed: bool, calibrated: bool, remote: bool = False) -> dict[str, Any]:
+        """Operator-supervised arming of ONE follower. The only way hardware becomes enabled; it is bound to a robot and device identity and a
+        calibration digest, lasts at most MAX_ARM_TTL_SECONDS, is never persisted and never survives an e-stop, a fault, a disconnect or a restart."""
+        with self._lock:
+            self._watchdog_locked()
+            if confirmed is not True: self._reject("explicit_operator_confirmation_required")
+            if self._estop: self._reject("estop_latched")
+            if self._fault: self._reject("runtime_fault_latched")
+            if self._stopping or not self._runtime_connected: self._reject("runtime_stopping_or_disconnected")
+            if self._armed is not None: self._reject("already_armed")
+            for value in (session_id, robot_id, device_id, calibration_digest):
+                if not isinstance(value, str) or not value or len(value) > 128 or any(ord(c) < 32 for c in value): self._reject("invalid_arming_identity")
+            if calibrated is not True: self._reject("calibration_required")
+            if (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not math.isfinite(ttl_seconds)
+                    or not 1 <= ttl_seconds <= self.MAX_ARM_TTL_SECONDS): self._reject("arming_ttl_invalid")
+            now = self.clock()
+            self._armed = {"sessionId": session_id, "robotId": robot_id, "deviceId": device_id, "calibrationDigest": calibration_digest,
+                           "armedAt": now, "expiresAt": now + float(ttl_seconds), "ttlSeconds": float(ttl_seconds), "remote": bool(remote)}
+            self.hardware_enabled, self.fake_robot, self._physical_calibration_ready = True, False, True
+            self._event(f"Operator armed {device_id} for {int(ttl_seconds)} s")
+            return self._armed_view()
+
+    def disarm_hardware(self, reason: str = "operator") -> dict[str, Any]:
+        with self._lock:
+            self._disarm_locked(reason)
+            return self.status()
+
+    def armed_session(self) -> dict[str, Any] | None:
+        with self._lock:
+            self._watchdog_locked()
+            return dict(self._armed) if self._armed is not None else None
+
+    def _armed_view(self) -> dict[str, Any]:
+        armed = self._armed
+        return {key: armed[key] for key in ("sessionId", "robotId", "deviceId", "calibrationDigest", "ttlSeconds", "remote")} | {
+            "expiresInSeconds": max(0.0, round(armed["expiresAt"] - self.clock(), 1))}
+
+    def _disarm_locked(self, reason: str) -> None:
+        """Hardware goes back to locked; every physical lease is dropped. Safe to call repeatedly."""
+        had = self._armed is not None
+        self._armed = None
+        self.hardware_enabled, self.fake_robot, self._physical_calibration_ready = False, True, False
+        for resource in [key for key, lease in self._leases.items() if lease["runtimeKind"] == "PHYSICAL_ROBOT"]:
+            self._leases.pop(resource, None); self._last_values.pop(resource, None); self._sequences.pop(resource, None)
+        if had:
+            self._last_disarm = reason
+            self._event(f"Hardware disarmed ({reason})")
 
     def mqtt_ready(self) -> bool:
         with self._lock:
@@ -240,11 +297,14 @@ class LocalSafetyController:
 
     def _watchdog_locked(self) -> None:
         now = self.clock()
+        if self._armed is not None and now >= self._armed["expiresAt"]:
+            self._disarm_locked("arming_expired")
         if self._leases and now - self._heartbeat_at > self.heartbeat_timeout:
             self._leases.clear()
             self._last_values.clear()
             self._sequences.clear()
             self._fault = "runtime_heartbeat_timeout"
+            self._disarm_locked("runtime_heartbeat_timeout")
             self._event("Runtime heartbeat expired; all action leases cleared")
         expired = [resource for resource, lease in self._leases.items()
                    if lease["state"] == "EXECUTING" and now - lease["lastCommandAt"] > self.watchdog_seconds]
@@ -253,6 +313,7 @@ class LocalSafetyController:
             self._last_values.pop(resource, None)
             self._sequences.pop(resource, None)
             self._fault = "command_watchdog_timeout"
+            self._disarm_locked("command_watchdog_timeout")
             self._event(f"Command watchdog expired on {resource}")
 
     def status(self) -> dict[str, Any]:
@@ -270,6 +331,7 @@ class LocalSafetyController:
                     "owners": {key: {"source": value["source"], "robotId": value["robotId"], "deviceRole": value["deviceRole"], "state": value["state"]}
                                for key, value in self._leases.items()},
                     "hardwareEnabled": self.hardware_enabled, "fakeRobot": self.fake_robot,
+                    "armed": self._armed_view() if self._armed is not None else None, "lastDisarm": self._last_disarm,
                     "calibrationReady": self._calibration_ready, "physicalCalibrationReady": self._physical_calibration_ready,
                     "emergencyStopLatched": self._estop,
                     "watchdog": "FAULT" if self._fault in {"command_watchdog_timeout", "runtime_heartbeat_timeout"} else "ARMED" if self._leases else "IDLE",
