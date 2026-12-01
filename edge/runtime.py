@@ -25,6 +25,7 @@ try:
     from edge.policy_manager import PolicyManager
     from edge.safety_controller import LocalSafetyController
     from edge.physical_commissioning import PhysicalCommissioning, FOLLOWER_SLOT
+    from edge import physical_attestation
     from edge.checkik_kinematics import SO101Kinematics, solve_ik
     from edge.mqtt_transport import MqttTransport
 except ModuleNotFoundError:
@@ -38,6 +39,7 @@ except ModuleNotFoundError:
     from policy_manager import PolicyManager
     from safety_controller import LocalSafetyController
     from physical_commissioning import PhysicalCommissioning, FOLLOWER_SLOT
+    import physical_attestation
     from checkik_kinematics import SO101Kinematics, solve_ik
     from mqtt_transport import MqttTransport
 
@@ -339,7 +341,7 @@ class EdgeRuntime:
         self._hardware_sequences: dict[str, int] = {}
         # Physical commissioning (operator arming, profile, authorizer, executor, attestation) lives in one component; hardware stays locked until a person arms it.
         self.commissioning = PhysicalCommissioning(self, profile_path=physical_profile_path if physical_profile_path is not None else os.environ.get("VISTA_PHYSICAL_PROFILE"),
-                                                   signer=physical_attestation_signer)
+                                                   signer=physical_attestation_signer if physical_attestation_signer is not None else physical_attestation.load_signer())
         self._hardware_authorizer = hardware_authorizer or self.commissioning.armed_for
         self._hardware_connect_authorizer = hardware_connect_authorizer or (lambda _slot: False)
         self._physical_teleop: dict[str, dict[str, Any]] = {}

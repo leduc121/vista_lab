@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const readline = require('node:readline');
 
 class EdgeSupervisor {
-  constructor({ app, platform = process.platform, spawnImpl = spawn, now = Date.now, logPath, modelPath, runtimeProfile = 'simulation', roboticsPython = '', roboticsSource = '' } = {}) {
+  constructor({ app, platform = process.platform, spawnImpl = spawn, now = Date.now, logPath, modelPath, runtimeProfile = 'simulation', physicalProfilePath = '', roboticsPython = '', roboticsSource = '' } = {}) {
     this.app = app;
     this.platform = platform;
     this.spawnImpl = spawnImpl;
@@ -15,6 +15,8 @@ class EdgeSupervisor {
     this.logPath = logPath;
     this.modelPath = modelPath;
     this.runtimeProfile = runtimeProfile === 'robotics' ? 'robotics' : 'simulation';
+    // Owner-verified physical profile (absent by default = physical executor disabled). Never created by the app.
+    this.physicalProfilePath = physicalProfilePath;
     this.roboticsPython = roboticsPython;
     this.roboticsSource = roboticsSource;
     this.child = null;
@@ -54,6 +56,7 @@ class EdgeSupervisor {
       const child = this.spawnImpl(command.executable, command.args, {
         shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, VISTA_SO101_MJCF: this.modelPath || bundledModel,
+          ...(this.physicalProfilePath ? { VISTA_PHYSICAL_PROFILE: this.physicalProfilePath } : {}),
           VISTA_POLICY_MODEL_DIR: path.join(this.app?.getPath?.('userData') || process.env.XDG_DATA_HOME || process.env.HOME || __dirname, 'models'),
           ...(this.platform === 'linux' ? { MUJOCO_GL: process.env.MUJOCO_GL || 'egl' } : {}),
           ...(command.source ? { PYTHONPATH: [command.source, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter) }

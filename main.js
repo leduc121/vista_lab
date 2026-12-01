@@ -151,7 +151,8 @@ app.whenReady().then(() => {
   config = loadConfig();
   client = createClient(config);
   edgeSupervisor = new EdgeSupervisor({ app, logPath: path.join(app.getPath('userData'), 'logs', 'edge-runtime.jsonl'), modelPath: config.mujocoModelPath,
-    runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython, roboticsSource: config.roboticsSource });
+    runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython, roboticsSource: config.roboticsSource,
+    physicalProfilePath: path.join(app.getPath('userData'), 'physical-profile.json') });
   deviceProvisioning = new DeviceProvisioning({ safeStorage, storageDir: path.join(app.getPath('userData'), 'device-identity') });
   const recordings = new RecordingManager(path.join(app.getPath('userData'), 'recordings'));
   let recordingTimer = null;
@@ -378,6 +379,16 @@ app.whenReady().then(() => {
   registerHandle('edge:calibration-stop', async () => { requireLocalSession(); return edgeSupervisor.request('calibration_stop', {}, 10000); });
   registerHandle('edge:teleop-status', async () => { requireLocalSession(); return edgeSupervisor.request('teleop_status'); });
   registerHandle('edge:safety-status', async () => { requireLocalSession(); return edgeSupervisor.request('safety_status'); });
+  // Physical commissioning (operator arming). Status/arming need the local session; disarming and e-stop are always available.
+  registerHandle('edge:physical-status', async () => { requireLocalSession(); return edgeSupervisor.request('physical_status'); });
+  registerHandle('edge:physical-arm', async (ttlSeconds, confirmed) => {
+    requireLocalSession();
+    if (confirmed !== true) throw new Error('Arming requires explicit operator confirmation at the robot.');
+    const ttl = Number(ttlSeconds);
+    if (!Number.isFinite(ttl) || ttl < 1 || ttl > 600) throw new Error('Arming lasts at most 10 minutes.');
+    return edgeSupervisor.request('physical_arm', { ttlSeconds: ttl, confirmed: true });
+  });
+  registerHandle('edge:physical-disarm', async () => edgeSupervisor.request('physical_disarm', {}));
   // A stop request is always safe and must remain available after session expiry.
   registerHandle('edge:safety-estop', async () => edgeSupervisor.request('safety_estop', {}));
   registerHandle('edge:safety-reset', async (confirmed) => {

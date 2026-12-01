@@ -627,6 +627,9 @@ async function robotStationView() {
   let cartesianTarget = [0.20, 0.00, 0.15];
   let cartesianStatus = 'Experimental simulation only · checkIk URDF and MuJoCo gripper-frame offset differs by about 19.9 mm; targets are rejected above 20 mm.';
   let cartesianBusy = false;
+  let physical = null;            // physical commissioning status from the Edge Runtime (null = no physical capability reported)
+  let armTtlSeconds = 300;
+  let armConfirmed = false;
   let twinViewer = null;
   let twinCancel = null;
   let twinMounting = false;
@@ -765,6 +768,7 @@ async function robotStationView() {
           || roles[slot].status;
       }
     } catch {}
+    try { physical = bridge.physicalCommissioningStatus ? await bridge.physicalCommissioningStatus() : null; } catch { physical = null; }
     try { calibration = await bridge.edgeCalibrationStatus(); } catch (error) { calibration = { status: 'unavailable', error: error.message }; }
     try {
       const profileResult = await bridge.edgeCalibrationProfiles(armRole(calibrationRole));
@@ -959,6 +963,41 @@ async function robotStationView() {
           } }, twinViewer ? 'Twin loaded' : twinMounting ? 'Loading Twin…' : 'Load SO-101 Twin')),
         h('div', { class: 'teleop-twin-viewport', 'data-fake-twin': true }),
         h('p', { class: 'robot-meta', 'data-follower-feedback': true, 'aria-live': 'polite' }, Object.entries(teleopState.feedback || {}).map(([name, value]) => `${name.replaceAll('_', ' ')} ${Number(value).toFixed(3)} rad`).join(' · ') || 'Follower feedback will appear after an accepted fake command.')));
+    // Physical commissioning: operator arming of ONE follower. Locked unless the Edge reports READY (owner-verified profile, connected and calibrated follower).
+    const physicalLabel = () => {
+      if (!physical) return { text: 'SIMULATION', state: 'SIMULATION' };
+      const mock = physical.kind === 'MOCK';
+      if (physical.state === 'FAULT') return { text: mock ? 'MOCK — FAULT' : 'PHYSICAL — FAULT', state: 'FAULT' };
+      if (physical.state === 'ARMED') return { text: `${mock ? 'MOCK' : 'PHYSICAL'} — ARMED · ${Math.round(physical.armed?.expiresInSeconds ?? 0)} s left`, state: 'ARMED' };
+      if (physical.state === 'READY') return { text: mock ? 'MOCK — READY (test follower)' : 'PHYSICAL — READY', state: 'READY' };
+      return { text: 'PHYSICAL — NOT COMMISSIONED', state: 'NOT_COMMISSIONED' };
+    };
+    const physicalPanel = h('section', { class: 'robot-teleop-panel', 'aria-label': 'Physical commissioning', 'data-physical-panel': physicalLabel().state },
+      h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Physical commissioning · operator arming'),
+        h('p', {}, 'Hardware stays locked until you arm it here, at the robot. Arming is bound to this follower, expires on its own (max 10 minutes), is never saved, and is cancelled by E-stop, a fault, or a lost connection. It never re-arms itself.')),
+        h('span', { class: 'robot-state', 'data-state': physicalLabel().state }, physicalLabel().text)),
+      physical && physical.reasons?.length ? h('ul', { class: 'robot-meta', 'data-physical-reasons': true }, ...physical.reasons.map((reason) => h('li', {}, `Blocked: ${reason}`))) : null,
+      physical && physical.profile ? h('p', { class: 'robot-meta' }, `Verified profile: ${physical.profile.loaded ? `loaded (arm ${physical.profile.arm}, stop ${physical.profile.safeStop}, verified by ${physical.profile.verifiedBy})` : `not loaded (${physical.profile.problem || 'missing'})`} · Follower: ${physical.follower?.connected ? 'connected' : 'not connected'}${physical.follower?.calibrated ? ', calibrated' : ''}${physical.lastDisarm ? ` · last disarm: ${physical.lastDisarm}` : ''}`) : h('p', { class: 'robot-empty' }, 'The Edge Runtime reports no physical capability.'),
+      h('div', { class: 'robot-actions' },
+        h('label', { class: 'robot-field' }, 'Arming time',
+          h('select', { 'aria-label': 'Arming time', onchange: (event) => { armTtlSeconds = Number(event.target.value); } },
+            ...[[60, '1 minute'], [300, '5 minutes'], [600, '10 minutes (maximum)']].map(([value, label]) => h('option', { value: String(value), selected: armTtlSeconds === value }, label)))),
+        h('label', { class: 'robot-consent' }, h('input', { type: 'checkbox', checked: armConfirmed, onchange: (event) => { armConfirmed = event.target.checked; render(); } }),
+          ' I am at the robot, the workspace is clear, and a second person is at the emergency stop.'),
+        h('button', { class: 'primary', 'data-physical-arm': true, disabled: busy || !physical || physical.state !== 'READY' || !armConfirmed, onclick: async () => {
+          try {
+            if (!window.confirm(`Arm the follower for ${Math.round(armTtlSeconds / 60)} minute(s)? Motion becomes possible.`)) return;
+            await bridge.physicalCommissioningArm(armTtlSeconds, true); armConfirmed = false; setNotice('Follower armed. It disarms by itself when time runs out.', 'status'); await loadState(); render();
+          } catch (error) { setNotice(`Arming refused: ${error.message}`, 'error'); }
+        } }, 'Arm follower'),
+        h('button', { class: 'ghost', 'data-physical-disarm': true, disabled: !physical || physical.state !== 'ARMED', onclick: async () => {
+          try { await bridge.physicalCommissioningDisarm(); setNotice('Follower disarmed.', 'status'); await loadState(); render(); }
+          catch (error) { setNotice(`Disarm request failed: ${error.message}`, 'error'); }
+        } }, 'Disarm'),
+        h('button', { class: 'danger-action', 'data-physical-estop': true, onclick: async () => {
+          try { await bridge.safetyEmergencyStop(); await loadState(); render(); }
+          catch (error) { setNotice(`Emergency stop request failed: ${error.message}`, 'error'); }
+        } }, 'Emergency stop')));
     const cartesianPanel = h('section', { class: 'robot-teleop-panel', 'aria-label': 'Cartesian SO-101 simulation control' },
       h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Experimental Cartesian · checkIk FK/IK'), h('p', {}, 'Simulation only. URDF-based 5-axis IK uses checkIk base_link metres; the gripper holds its simulation value. A systematic 19.9 mm end-effector frame offset is still under review.')),
         h('span', { class: 'robot-state', 'data-state': 'SIMULATION' }, 'SIMULATION')),
@@ -978,13 +1017,13 @@ async function robotStationView() {
       h('p', { class: 'robot-meta', role: 'status', 'aria-live': 'polite' }, cartesianStatus));
     sheetEl.replaceChildren(h('div', { class: 'sheet-container robot-station' },
       h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'SO-101 connection & calibration'), h('p', { class: 'view-subline' }, 'LeLab-inspired Leader/Follower setup, adapted to VISTA’s local Edge Runtime and security boundaries.'))),
-      h('div', { class: 'setup-summary', 'aria-label': 'Physical teleoperation safety lock', 'data-physical-motion-lock': 'disabled' }, h('span', { class: 'setup-badge' }, 'MOTION DISABLED'), ' Physical teleoperation is disabled. Connection and calibration require direct operator confirmation. Fake-device teleoperation runs only in simulation; no physical follower command path is available.'),
+      h('div', { class: 'setup-summary', 'aria-label': 'Physical teleoperation safety lock', 'data-physical-motion-lock': 'disabled' }, h('span', { class: 'setup-badge' }, physical && physical.state === 'ARMED' ? 'FOLLOWER ARMED' : 'MOTION DISABLED'), ' Physical teleoperation is disabled. Connection and calibration require direct operator confirmation. Fake-device teleoperation runs only in simulation; no physical follower command path is available.'),
       notice ? h('p', { class: noticeKind === 'error' ? 'robot-error' : 'setup-notice', role: noticeKind === 'error' ? 'alert' : 'status' }, notice) : null,
       h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Connection'), h('p', {}, 'Scan actual OS serial ports, then assign different explicit ports to the Leader and Follower.')),
         h('button', { class: 'ghost', disabled: busy, onclick: scanPorts }, busy ? 'Working…' : 'Scan serial ports')),
       ports.length ? h('p', { class: 'robot-meta' }, `${ports.length} port(s) discovered by pyserial. “Likely robot” is a USB description heuristic, not device verification.`) : h('p', { class: 'robot-empty' }, scanned ? 'No serial ports are currently available. Connect the arm’s USB adapters and scan again.' : 'No device discovery has been run. Scanning does not fabricate ports or open a serial connection.'),
       h('div', { class: 'robot-role-grid' }, ...armSlots.map(rolePanel)),
-      calControls, policyPanel, cartesianPanel, fakeTeleop,
+      physicalPanel, calControls, policyPanel, cartesianPanel, fakeTeleop,
       h('button', { class: 'robot-twin-link', onclick: () => document.querySelector('[data-k="twin"]')?.click() }, 'Open the existing authorized SO-101 Digital Twin')));
   };
   render();
