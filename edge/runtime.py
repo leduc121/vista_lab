@@ -612,6 +612,8 @@ class EdgeRuntime:
         self.commissioning.cancel_all(f"estop:{reason}")
         # Invoke only an adapter-supplied stop operation whose behavior has
         # been explicitly configured; never guess torque-off semantics.
+        try: self.commissioning.ensure_stop_handler()
+        except Exception: logger.exception("could not install the verified stop strategy")
         for slot in ("follower-a", "follower-b"):
             adapter = self.arms.get(slot)
             if adapter and adapter.status().get("connected") and callable(getattr(adapter, "safe_stop", None)):

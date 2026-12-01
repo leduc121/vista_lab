@@ -105,6 +105,13 @@ class PhysicalCommissioning:
                             "verifiedBy": profile.verified_by if profile else None, "safeStop": profile.safe_stop_strategy if profile else None},
                 "maxArmSeconds": self.runtime.safety.MAX_ARM_TTL_SECONDS, "lastDisarm": safety.get("lastDisarm"), "hardwareEnabled": bool(safety.get("hardwareEnabled"))}
 
+    def ensure_stop_handler(self) -> None:
+        """An e-stop must be able to use the verified stop strategy even when the arm is not READY (disarmed, faulted): install it whenever the profile is valid."""
+        profile, _ = self._profile()
+        status = self.follower.status()
+        if profile is not None and (not status.get("deviceId") or status.get("deviceId") == profile.device_id):
+            self.follower.safe_stop_handler = make_safe_stop(profile.safe_stop_strategy)
+
     def _install(self, profile: PhysicalProfile) -> None:
         """Verified limits and stop strategy are installed into the adapter from the profile (and only from it)."""
         follower = self.follower
