@@ -27,6 +27,9 @@ ROBOT = "0838e65d-c50d-4b9c-92ce-7ec520b3d5d2"
 THING = "vista-test-thing"
 
 
+POSIX_ONLY = unittest.skipIf(os.name == "nt", "the physical MQTT transport refuses to connect on Windows (private-key ACLs cannot be validated): by design")
+
+
 class Clock:
     """Deterministic time. `sleep` advances it; after `park_after` ticks it blocks on a real Event so a test can cancel a run mid-flight."""
     def __init__(self, start=1000.0):
@@ -243,6 +246,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 3)
 
 
+@POSIX_ONLY
 class CommissioningFlowTests(unittest.TestCase):
     def test_readiness_states_and_the_ui_facing_reasons(self):
         h = Harness(self, with_profile=False)
@@ -376,6 +380,7 @@ class CommissioningFlowTests(unittest.TestCase):
         h.deliver(h.envelope()); self.assertEqual(h.ack_codes()[-1][0], "rejected")
 
 
+@POSIX_ONLY
 class PhysicalAttestationAndTelemetryTests(unittest.TestCase):
     KEY = b"0123456789abcdef0123456789abcdef"
 

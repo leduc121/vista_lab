@@ -183,6 +183,22 @@ class MtlsBrokerTests(unittest.TestCase):
         self.assertTrue(self.wait(lambda: self.runtime.mqtt_transport.connected.is_set(), 40), "the edge reconnects by itself")
         time.sleep(1.5); self.assertEqual(len(self.follower.actions), stopped_at); self.assertIsNone(self.runtime.safety.armed_session()); self.assertFalse(self.runtime.safety.hardware_enabled)
 
+    def test_07_signing_path_over_real_mtls_for_the_cross_language_check_NOT_a_physical_run(self):
+        """The fake follower is deliberately NOT marked fake here, only to exercise the signing path and capture the event for the Education API's verifier test
+        (VISTA_PHYSICAL_CAPTURE_DIR). Nothing physical happens; the result proves signature/field compatibility, never a physical run."""
+        from edge.physical_attestation import load_signer
+        self.follower.is_fake_follower = False
+        self.runtime.commissioning.signer = ("kid-p1", b"0123456789abcdef0123456789abcdef")
+        self.arm(); env = self.run_env([{"type": "arm.select", "arm": "left"}, {"type": "gripper.open"}, {"type": "gripper.close"}]); self.publish(env)
+        self.assertTrue(self.wait(lambda: self.events(status="physical_attestation", commandId=env["commandId"])))
+        event = self.events(status="physical_attestation", commandId=env["commandId"])[0]
+        self.assertEqual(self.terminal(env["commandId"]), [("completed", None)])
+        out = os.environ.get("VISTA_PHYSICAL_CAPTURE_DIR")
+        if out:
+            profile = json.loads((self.work / "profile.json").read_text())
+            Path(out).mkdir(parents=True, exist_ok=True)
+            (Path(out) / "physical-attestation.json").write_text(json.dumps({"event": event, "robotId": self.robot_id, "thingName": "vista-test-thing", "deviceId": "fake-follower-01", "profileCalibrationFileSha256": profile["calibrationFileSha256"]}))
+
 
 if __name__ == "__main__":
     unittest.main()
