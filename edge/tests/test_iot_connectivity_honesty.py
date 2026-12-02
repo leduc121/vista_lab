@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from test_physical_commissioning import Harness, ROBOT, THING
+from test_physical_commissioning import Harness, POSIX_ONLY, ROBOT, THING
 
 
 def last_shadow(client):
@@ -12,6 +12,7 @@ def last_shadow(client):
     return posts[-1]["state"]["reported"] if posts else None
 
 
+@POSIX_ONLY
 class ConnectivityIsNotReadiness(unittest.TestCase):
     def no_hardware(self, **kw):
         h = Harness(self, **kw)
