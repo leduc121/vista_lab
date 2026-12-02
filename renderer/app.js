@@ -599,15 +599,15 @@ async function dashboardView() {
    ========================================================================== */
 async function robotControlStationView() {
   let status = null, notice = '', busy = false;
-  const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:420px;border:1px solid var(--line,#333);border-radius:8px;background:#0b0b0b;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
+  const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:0;border-top:1px solid var(--line,#333);background:#000;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
   const rect = () => { const r = mount.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
   const modeLabel = () => {
     const mode = status?.mode || 'DISCONNECTED';
     return mode === 'MANUAL_TELEOPERATION' ? 'MANUAL TELEOPERATION · LIVE HARDWARE' : mode === 'CALIBRATION' ? 'CALIBRATION · LIVE HARDWARE' : mode.startsWith('IDLE') ? 'IDLE · no motor owner' : 'DISCONNECTED';
   };
-  const row = (label, value, detail = '') => h('div', { class: 'station-status-row', role: 'listitem' }, h('strong', {}, label), h('span', {}, value), detail ? h('small', { class: 'faint' }, detail) : '');
+  const chip = (label, value, tone = '') => h('span', { class: `station-chip ${tone}`, title: label }, h('b', {}, label), ' ', value);
   const noticeEl = h('div', { class: 'faint', 'aria-live': 'polite' });
-  const panel = h('div', { class: 'station-status-list station-status-compact', role: 'list' });
+  const panel = h('div', { class: 'station-chips', role: 'list' });
   const startBtn = h('button', { class: 'primary', onclick: async () => {
     if (busy) return; busy = true; render();
     try {
@@ -615,7 +615,7 @@ async function robotControlStationView() {
       await bridge.lelabShow(rect()); mount.replaceChildren(); notice = 'LeLab đã sẵn sàng. Chưa có motor nào được bật.';
     } catch (error) { notice = `Không khởi động được: ${error.message}`; }
     busy = false; await refresh();
-  } }, 'Khởi động Robot Control Station (không điều khiển motor)');
+  } }, 'Khởi động (không điều khiển motor)');
   const stopBtn = h('button', { class: 'ghost', onclick: async () => {
     if (busy) return; busy = true; render();
     try { status = await bridge.lelabStop(); mount.replaceChildren('Đã dừng.'); notice = 'Đã dừng LeLab và giải phóng cổng serial. Nếu teleoperation đang chạy, torque Follower đã tắt (arm có thể sụp xuống).'; } catch (error) { notice = `Lỗi khi dừng: ${error.message}`; }
@@ -627,17 +627,18 @@ async function robotControlStationView() {
     busy = true; render();
     try { status = await bridge.lelabArm(true); notice = 'Đã cho phép MỘT lần bắt đầu điều khiển trong 60 giây. Mở trang Teleoperation/Calibration ngay bây giờ.'; } catch (error) { notice = `Lỗi: ${error.message}`; }
     busy = false; await refresh();
-  } }, 'Cho phép điều khiển motor (60 giây, một lần)');
+  } }, 'Cho phép điều khiển motor (60 s, một lần)');
   function render() {
     const svc = status?.service;
+    const armed = Boolean(status?.armed), owner = status?.hardware?.owner || 'NONE';
     panel.replaceChildren(
-      row('Chế độ', modeLabel(), 'MANUAL TELEOPERATION, PHYSICAL LESSON EXECUTION, SIMULATION và DISCONNECTED không bao giờ chạy cùng lúc.'),
-      row('LeLab service', svc ? `${svc.state}${svc.port ? ' · loopback' : ''}` : 'STOPPED', status?.source || ''),
-      row('Cấu hình cặp SO-101', status?.pair ? 'ĐÃ CẤU HÌNH' : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : 'Cần so101-pair.json do owner tạo.'),
-      row('Cho phép điều khiển motor', status?.armed ? 'ĐÃ CHO PHÉP (một lần, hết hạn sau 60 giây)' : 'CHƯA — mở Teleoperation/Calibration sẽ bị từ chối', 'Chỉ bật khi người vận hành xác nhận.'),
-      row('Quyền điều khiển robot', status?.hardware?.owner || 'NONE', status?.hardware?.since ? `từ ${status.hardware.since}` : ''),
-      row('Từ chối gần nhất', status?.lastRefusal ? `${status.lastRefusal.gate}: ${status.lastRefusal.reason}` : 'không có'),
-      row('Camera', 'NOT CONNECTED', 'Thiếu camera không phải lỗi hệ thống.')
+      chip('Service', svc ? svc.state : 'STOPPED', svc?.state === 'RUNNING' ? 'ok' : svc?.state === 'ERROR' ? 'bad' : ''),
+      chip('Chế độ', modeLabel(), owner === 'NONE' ? '' : 'warn'),
+      chip('SO-101', status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? 'ok' : 'bad'),
+      chip('Cho phép motor', armed ? 'ĐÃ CHO PHÉP (một lần, 60 giây)' : 'CHƯA', armed ? 'warn' : ''),
+      chip('Quyền robot', owner),
+      chip('Camera', 'NOT CONNECTED'),
+      status?.lastRefusal ? chip('Từ chối', `${status.lastRefusal.gate}: ${status.lastRefusal.reason}`, 'bad') : ''
     );
     startBtn.disabled = busy || svc?.state === 'RUNNING' || svc?.state === 'STARTING';
     stopBtn.disabled = busy || !svc || svc.state === 'STOPPED';
@@ -647,15 +648,17 @@ async function robotControlStationView() {
   }
   const titleMode = h('span', { class: 'mode-label' }, 'DISCONNECTED');
   async function refresh() { try { status = await bridge.lelabStatus(); } catch (error) { notice = error.message; } render(); }
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container', style: 'display:flex;flex-direction:column;gap:12px;height:100%' },
-    h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'Robot Control Station'), h('div', { class: 'view-subline' }, 'Calibration · Teleoperation · 3D viewer · Camera — Hugging Face LeLab (Apache-2.0) tích hợp trong VISTA Desktop')), titleMode),
-    h('div', { class: 'faint' }, 'An toàn: nút Start trong LeLab bật torque Follower ngay. Đặt Leader và Follower cùng tư thế giữa trước khi bắt đầu, có người giám sát và sẵn sàng cắt nguồn motor Follower (dừng khẩn cấp). Không dùng đồng thời với bài thực hành vật lý của VISTA.'),
-    h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, startBtn, stopBtn, armBtn), noticeEl, panel, mount));
+  sheetEl.style.overflow = 'hidden'; // one surface: the embedded view fills the content area, no nested scrolling
+  sheetEl.replaceChildren(h('div', { class: 'station-page' },
+    h('div', { class: 'station-bar' },
+      h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
+      panel),
+    noticeEl, mount));
   const relayout = () => { if (status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
   window.addEventListener('resize', relayout);
   sheetEl.addEventListener('scroll', relayout, { passive: true }); // the native LeLab view does not scroll with the DOM
   const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(relayout) : null; observer?.observe(mount);
-  timers.push(() => { window.removeEventListener('resize', relayout); sheetEl.removeEventListener('scroll', relayout); observer?.disconnect(); bridge.lelabHide().catch(() => {}); bridge.lelabDisarm?.().catch(() => {}); });
+  timers.push(() => { window.removeEventListener('resize', relayout); sheetEl.removeEventListener('scroll', relayout); sheetEl.style.overflow = ''; observer?.disconnect(); bridge.lelabHide().catch(() => {}); bridge.lelabDisarm?.().catch(() => {}); });
   await refresh();
   if (status?.service?.state === 'RUNNING') { await bridge.lelabShow(rect()).catch((error) => { notice = error.message; }); mount.replaceChildren(); }
   every(refresh, 1500);

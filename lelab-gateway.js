@@ -10,10 +10,15 @@
 const http = require('node:http');
 const net = require('node:net');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { classifyRequest } = require('./lelab-policy');
 
 const MAX_BODY = 64 * 1024;
 const COOKIE = 'vista_lelab';
+const SPA_ROUTES = new Set(['/', '/teleoperation', '/calibration', '/licenses']);
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.json': 'application/json', '.txt': 'text/plain; charset=utf-8', '.woff2': 'font/woff2', '.map': 'application/json' };
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -75,6 +80,11 @@ class LeLabGateway {
     }
     const untrusted = this._trusted(req);
     if (untrusted) return this._fail(res, 403, untrusted);
+    if (['GET', 'HEAD'].includes(req.method)) {
+      if (url.pathname === '/__vista/state') { res.writeHead(200, this._headers({ 'Content-Type': 'application/json' })); return res.end(JSON.stringify(this.hooks.vistaState ? this.hooks.vistaState() : {})); }
+      // VISTA's own (forked, rebranded) LeLab frontend is served by the gateway itself; the backend only ever sees API calls and LeLab's URDF assets.
+      if (this.hooks.staticDir && this._serveStatic(req, res, url)) return;
+    }
     const decision = classifyRequest(req.method, url.pathname);
     if (decision.action === 'deny') return this._fail(res, 403, decision.reason);
     const backend = this.hooks.backendTarget();
@@ -96,6 +106,22 @@ class LeLabGateway {
     });
     upstream.on('error', () => { if (decision.action === 'gate') this.hooks.onSettled(decision.gate, false); this._fail(res, 502, 'lelab_unreachable'); });
     upstream.end(body);
+  }
+
+  /** Returns true when the response was produced. Falls through (false) for assets this directory does not own, e.g. LeLab's URDF meshes. */
+  _serveStatic(req, res, url) {
+    const root = path.resolve(this.hooks.staticDir);
+    let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { return false; }
+    const wantsHtml = String(req.headers.accept || '').includes('text/html');
+    let rel = pathname === '/' ? '/index.html' : pathname;
+    if (wantsHtml && SPA_ROUTES.has(pathname)) rel = '/index.html';
+    const file = path.resolve(root, `.${rel}`);
+    if (file !== root && !file.startsWith(root + path.sep)) return false;
+    let stat; try { stat = fs.statSync(file); } catch { return false; }
+    if (!stat.isFile()) return false;
+    res.writeHead(200, this._headers({ 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Content-Length': stat.size }));
+    if (req.method === 'HEAD') { res.end(); return true; }
+    fs.createReadStream(file).pipe(res); return true;
   }
 
   _upgrade(req, socket, head) {

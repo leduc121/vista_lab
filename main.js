@@ -460,6 +460,7 @@ app.whenReady().then(() => {
   const pairConfigPath = process.env.VISTA_SO101_PAIR || path.join(app.getPath('userData'), 'so101-pair.json');
   const stationLog = (entry) => { try { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true, mode: 0o700 }); fs.appendFileSync(path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }); } catch { /* logging must never block safety */ } };
   robotStation = new RobotControlStation({
+    staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     service: new LeLabService({ python: lelabPython, logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
     loadPair: () => loadPairConfig(pairConfigPath), log: stationLog,
     edgeBusy: async () => {

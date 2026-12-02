@@ -119,11 +119,11 @@ const req = (port, method, p, { headers = {}, body } = {}) => new Promise((resol
   r.on('error', reject); r.end(body);
 });
 
-async function makeStation({ edgeBusy, guardMs = 500 } = {}) {
+async function makeStation({ edgeBusy, guardMs = 500, staticDir = null, map = goodMap } = {}) {
   const backend = await startFakeBackend();
   const service = { state: 'RUNNING', port: backend.port, target: () => (service.port ? { host: '127.0.0.1', port: service.port } : null), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
-  const pair = parsePairConfig(rawPair()); const d = devices(goodMap);
-  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs, requireArming: false });
+  const pair = parsePairConfig(rawPair()); const d = devices(map);
+  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs, requireArming: false, staticDir });
   await station.start();
   return { backend, station, service, close: async () => { await station.stop(); backend.server.close(); } };
 }
@@ -272,4 +272,25 @@ test('operator arming: LeLab auto-starting teleoperation on page load is refused
     assert.equal((await post()).status, 200); assert.equal(backend.state.calls.includes('POST /move-arm'), true);
     assert.equal(station.status().armed, false, 'consumed by the first grant');
   } finally { await station.stop(); backend.server.close(); }
+});
+
+test('forked VISTA UI: served by the gateway (SPA routes, no traversal), backend never serves the page; /__vista/state resolves roles by USB serial', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-ui-')); fs.mkdirSync(path.join(dir, 'assets'));
+  fs.writeFileSync(path.join(dir, 'index.html'), '<title>VISTA Robotics</title>'); fs.writeFileSync(path.join(dir, 'assets', 'a.js'), 'console.log(1)');
+  fs.writeFileSync(path.join(os.tmpdir(), 'vista-ui-secret.txt'), 'secret');
+  const swapped = { [byId('LEAD123456')]: '/dev/ttyACM1', [byId('FOLL123456')]: '/dev/ttyACM0' };
+  const t = await makeStation({ staticDir: dir, map: swapped });
+  try {
+    const gw = t.station.gateway.port; const { cookie } = await cookieFor(t.station);
+    t.backend.state.calls.length = 0;
+    const html = { cookie, accept: 'text/html' };
+    for (const route of ['/', '/calibration', '/teleoperation', '/licenses']) { const r = await req(gw, 'GET', route, { headers: html }); assert.equal(r.status, 200, route); assert.match(r.text, /VISTA Robotics/); }
+    const js = await req(gw, 'GET', '/assets/a.js', { headers: { cookie } }); assert.equal(js.status, 200); assert.match(js.headers['content-type'], /javascript/);
+    assert.equal(t.backend.state.calls.length, 0, 'the page and its assets never reach the LeLab backend');
+    const trav = await req(gw, 'GET', '/assets/..%2f..%2fvista-ui-secret.txt', { headers: { cookie } }); assert.notEqual(trav.status, 200);
+    assert.equal((await req(gw, 'GET', '/__vista/state', { headers: {} })).status, 403, 'state needs the session cookie');
+    const st = JSON.parse((await req(gw, 'GET', '/__vista/state', { headers: { cookie } })).text);
+    assert.equal(st.leader.device, '/dev/ttyACM1'); assert.equal(st.follower.device, '/dev/ttyACM0'); assert.equal(st.leader.serial, 'LEAD123456');
+    assert.equal(st.deleteAllowed, false); assert.equal(st.armed, true); // requireArming:false harness
+  } finally { await t.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(path.join(os.tmpdir(), 'vista-ui-secret.txt'), { force: true }); }
 });

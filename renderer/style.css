@@ -1763,3 +1763,15 @@ button.btn-row-action:disabled {
 .recording-timeline input { flex:1; }
 .recording-frame { max-height:240px; overflow:auto; padding:12px; background:rgba(0,0,0,.12); font-size:11px; }
 @media(max-width:1100px) { .twin-local-grid { grid-template-columns:minmax(0,1fr); } .recordings-layout { grid-template-columns:minmax(0,1fr); } }
+
+/* Robot Control Station: one slim control bar + the embedded VISTA/LeLab view filling the rest of the content area. */
+.station-page { display:flex; flex-direction:column; height:100%; min-height:0; }
+.station-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 12px; flex-wrap:wrap; }
+.station-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.station-actions button { padding:6px 12px; font-size:12px; }
+.station-chips { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+.station-chip { font-size:11px; padding:3px 8px; border:1px solid var(--rule); border-radius:999px; color:var(--muted); white-space:nowrap; }
+.station-chip b { color:var(--text,#dfe); font-weight:600; }
+.station-chip.ok { border-color:#1f7a63; } .station-chip.warn { border-color:#b8872a; color:#e8c57a; } .station-chip.bad { border-color:#a33; color:#f0a0a0; }
+.station-page > .faint { padding:0 12px 6px; font-size:12px; min-height:0; }
+.station-page > .faint:empty { display:none; }

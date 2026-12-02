@@ -6,7 +6,7 @@
  */
 const http = require('node:http');
 const { LeLabGateway } = require('./lelab-gateway');
-const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders } = require('./lelab-policy');
+const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath } = require('./lelab-policy');
 
 function backendJson(target, method, path, timeoutMs = 2000) {
   const endpoint = typeof target === 'number' ? { host: '127.0.0.1', port: target } : target;
@@ -20,7 +20,8 @@ function backendJson(target, method, path, timeoutMs = 2000) {
 }
 
 class RobotControlStation {
-  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now() }) {
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null }) {
+    this.staticDir = staticDir;
     this.requireArming = requireArming; this.armMs = armMs; this.now = now; this.armedUntil = 0;
     this.deviceDeps = deviceDeps; this.guardMs = guardMs; this.guardTimer = null; this.alarms = [];
     this.service = service; this.loadPair = loadPair; this.edgeBusy = edgeBusy; this.arbiter = arbiter; this.portHolders = portHolders; this.call = call; this.pollMs = pollMs; this.log = log;
@@ -37,6 +38,14 @@ class RobotControlStation {
       lastRefusal: this.lastRefusal, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
   }
 
+  /** Read-only facts for the forked UI (served at /__vista/state). Role -> USB serial -> current ttyACM is resolved through /dev/serial/by-id; nothing opens a port. */
+  vistaState() {
+    const st = this.status(); const realpath = this.deviceDeps.realpath || require('node:fs').realpathSync;
+    const side = (s) => { if (!s) return null; let device = null; try { device = realpath(byIdPath(s.usbSerial)); } catch { /* unplugged */ } return { serial: s.usbSerial, device, present: Boolean(device), acceptedConfigNames: s.acceptedConfigNames }; };
+    return { armed: st.armed, armedUntil: st.armedUntil, mode: st.mode, hardware: st.hardware, deleteAllowed: false, lastRefusal: st.lastRefusal,
+      leader: side(this.pair?.leader), follower: side(this.pair?.follower), pairError: st.pairError };
+  }
+
   /** Throws when LeLab currently owns the arms; the Edge runtime calls this before connecting, arming or running a lesson. */
   assertEdgeMayUseHardware() {
     if (this.arbiter.owner === OWNERS.LELAB_TELEOP || this.arbiter.owner === OWNERS.LELAB_CALIBRATION) throw new Error(`Robot Control Station đang giữ robot (${this.arbiter.owner}). Dừng và ngắt kết nối trước khi chạy bài thực hành vật lý.`);
@@ -45,7 +54,7 @@ class RobotControlStation {
   async start() {
     this.loadPair(); // refuse to start without an owner-written pair configuration
     if (!this.gateway) {
-      this.gateway = new LeLabGateway({ backendTarget: () => (this.service.state === 'RUNNING' ? this.service.target() : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok) });
+      this.gateway = new LeLabGateway({ backendTarget: () => (this.service.state === 'RUNNING' ? this.service.target() : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok), staticDir: this.staticDir, vistaState: () => this.vistaState() });
       await this.gateway.listen();
     }
     try { await this.service.start(); } catch (error) { await this.gateway.close(); this.gateway = null; throw error; }
