@@ -87,10 +87,10 @@ test('service: loopback-only random port, minimal env, no browser, one instance,
   const { spawn, calls } = fakeSpawn();
   const svc = new LeLabService({ python: py, spawn, probe: async () => true, pickPort: async () => 45123, killTree: (child) => child.emit('exit', 0, 'SIGTERM') });
   const [a, b] = await Promise.all([svc.start(), svc.start()]);
-  assert.equal(a.state, 'RUNNING'); assert.equal(b.port, 45123); assert.equal(calls.length, 1, 'a second start does not spawn a second instance');
-  assert.deepEqual(calls[0].args.slice(0, 3), ['-m', 'uvicorn', 'lelab.server:app']); assert.ok(calls[0].args.includes('127.0.0.1')); assert.ok(!calls[0].args.includes('0.0.0.0'));
+  assert.equal(a.state, 'RUNNING'); assert.ok(a.transport.startsWith('unix-socket')); assert.equal(svc.target().socketPath.endsWith('lelab.sock'), true); assert.equal(fs.statSync(path.dirname(svc.target().socketPath)).mode & 0o777, 0o700); assert.equal(calls.length, 1, 'a second start does not spawn a second instance');
+  assert.deepEqual(calls[0].args.slice(0, 3), ['-m', 'uvicorn', 'lelab.server:app']); assert.ok(calls[0].args.includes('--uds')); assert.ok(!calls[0].args.includes('--port') && !calls[0].args.includes('--host'), 'no TCP listener'); const sockDir = path.dirname(svc.target().socketPath);
   assert.equal(calls[0].opts.env.HF_HUB_OFFLINE, '1'); assert.equal(calls[0].opts.env.HF_TOKEN, undefined);
-  assert.equal((await svc.stop()).state, 'STOPPED'); assert.equal(svc.port, null);
+  assert.equal((await svc.stop()).state, 'STOPPED'); assert.equal(svc.target(), null); assert.equal(fs.existsSync(sockDir), false, 'socket directory removed');
   const missing = new LeLabService({ python: '/nonexistent/python', spawn });
   await assert.rejects(() => missing.start(), /lelab_python_missing/); assert.equal(missing.state, 'ERROR');
 });
@@ -118,11 +118,11 @@ const req = (port, method, p, { headers = {}, body } = {}) => new Promise((resol
   r.on('error', reject); r.end(body);
 });
 
-async function makeStation({ edgeBusy } = {}) {
+async function makeStation({ edgeBusy, guardMs = 500 } = {}) {
   const backend = await startFakeBackend();
-  const service = { state: 'RUNNING', port: backend.port, status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
+  const service = { state: 'RUNNING', port: backend.port, target: () => (service.port ? { host: '127.0.0.1', port: service.port } : null), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
   const pair = parsePairConfig(rawPair()); const d = devices(goodMap);
-  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d });
+  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs });
   await station.start();
   return { backend, station, service, close: async () => { await station.stop(); backend.server.close(); } };
 }
@@ -196,4 +196,38 @@ test('station refuses to start without an owner-written pair configuration', asy
   const st = new RobotControlStation({ service: { state: 'STOPPED', status: () => ({}), start: async () => {} }, loadPair: () => { throw new Error('pair_config_missing'); } });
   await assert.rejects(() => st.start(), /pair_config_missing/);
   assert.equal(st.status().pairError, 'pair_config_missing');
+});
+
+test('guard: backend activity that bypassed the gateway is stopped at once; overlapping an Edge-held follower too; leased activity is left alone', async () => {
+  const t = await makeStation({ guardMs: 20 });
+  try {
+    t.backend.state.teleop = true; // started "directly", no lease
+    for (let i = 0; i < 40 && t.backend.state.teleop; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(t.backend.state.teleop, false, 'unleased teleoperation is stopped');
+    assert.equal(t.station.status().alarms.at(-1).event, 'UNAUTHORIZED_BACKEND_ACTIVITY');
+    t.station.alarms.length = 0;
+    t.station.arbiter.acquire(OWNERS.LELAB_TELEOP); t.backend.state.teleop = true;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(t.backend.state.teleop, true, 'a leased session is not touched'); assert.equal(t.station.alarms.length, 0);
+  } finally { await t.close(); }
+  const t2 = await makeStation({ guardMs: 20, edgeBusy: async () => 'physical_armed' });
+  try {
+    t2.station.arbiter.acquire(OWNERS.LELAB_TELEOP); t2.backend.state.teleop = true; // lease exists but the Edge is armed: must not coexist
+    for (let i = 0; i < 40 && t2.backend.state.teleop; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(t2.backend.state.teleop, false, 'LeLab activity during an armed Edge is stopped'); assert.equal(t2.station.alarms.at(-1).edge, 'physical_armed');
+  } finally { await t2.close(); }
+});
+
+test('backend is reachable only through a Unix socket: no TCP port exists, the gateway reaches it via socketPath', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uds-')); fs.chmodSync(dir, 0o700); const sock = path.join(dir, 'b.sock');
+  const calls = []; const server = http.createServer((q, r) => { calls.push(q.url); r.setHeader('content-type', 'application/json'); r.end('{"status":"ok"}'); });
+  await new Promise((r) => server.listen(sock, r));
+  const service = { state: 'RUNNING', target: () => ({ socketPath: sock }), status: () => ({ state: 'RUNNING' }), start: async () => {}, stop: async () => {} };
+  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), guardMs: 5000 });
+  await station.start();
+  try {
+    const { cookie } = await cookieFor(station);
+    const r = await req(station.gateway.port, 'GET', '/health', { headers: { cookie } });
+    assert.equal(r.status, 200); assert.deepEqual(calls.slice(0, 1), ['/health']);
+  } finally { await station.stop(); server.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

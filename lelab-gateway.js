@@ -27,7 +27,7 @@ function readBody(req) {
 const parseCookie = (header) => Object.fromEntries(String(header || '').split(';').map((p) => p.trim().split('=')).filter((p) => p.length === 2));
 
 class LeLabGateway {
-  /** @param {{backendPort:()=>number|null, onGate:(gate:string, body:object)=>Promise<void>, onSettled:(gate:string, ok:boolean)=>void, onStop?:(path:string)=>void}} hooks */
+  /** @param {{backendTarget:()=>object|null, onGate:(gate:string, body:object)=>Promise<void>, onSettled:(gate:string, ok:boolean)=>void, onStop?:(path:string)=>void}} hooks */
   constructor(hooks) {
     this.hooks = hooks; this.token = crypto.randomBytes(24).toString('hex'); this.server = null; this.port = null; this.sockets = new Set();
   }
@@ -77,7 +77,7 @@ class LeLabGateway {
     if (untrusted) return this._fail(res, 403, untrusted);
     const decision = classifyRequest(req.method, url.pathname);
     if (decision.action === 'deny') return this._fail(res, 403, decision.reason);
-    const backend = this.hooks.backendPort();
+    const backend = this.hooks.backendTarget();
     if (!backend) return this._fail(res, 503, 'lelab_not_running');
     let body = Buffer.alloc(0);
     if (!['GET', 'HEAD'].includes(req.method)) body = await readBody(req);
@@ -86,10 +86,10 @@ class LeLabGateway {
       try { parsed = JSON.parse(body.toString('utf8') || '{}'); } catch { return this._fail(res, 400, 'body_invalid'); }
       try { await this.hooks.onGate(decision.gate, parsed); } catch (error) { return this._fail(res, 409, error.message); }
     }
-    const headers = { ...req.headers, host: `127.0.0.1:${backend}` };
+    const headers = { ...req.headers, host: 'lelab.local' };
     delete headers.origin; delete headers.cookie; delete headers.referer; delete headers['accept-encoding'];
     if (body.length) headers['content-length'] = String(body.length);
-    const upstream = http.request({ host: '127.0.0.1', port: backend, method: req.method, path: url.pathname + url.search, headers }, (up) => {
+    const upstream = http.request({ ...backend, method: req.method, path: url.pathname + url.search, headers }, (up) => {
       const out = { ...up.headers }; delete out['access-control-allow-origin']; delete out['access-control-allow-credentials'];
       if (decision.action === 'gate') this.hooks.onSettled(decision.gate, up.statusCode >= 200 && up.statusCode < 300);
       res.writeHead(up.statusCode, this._headers(out)); up.pipe(res);
@@ -104,10 +104,10 @@ class LeLabGateway {
     if (this._trusted(req)) return deny(403, 'Forbidden');
     const decision = classifyRequest('GET', url.pathname);
     if (decision.action !== 'allow' || decision.kind !== 'ws') return deny(403, 'Forbidden');
-    const backend = this.hooks.backendPort();
+    const backend = this.hooks.backendTarget();
     if (!backend) return deny(503, 'Unavailable');
-    const upstream = net.connect(backend, '127.0.0.1', () => {
-      const headers = { ...req.headers, host: `127.0.0.1:${backend}` }; delete headers.origin; delete headers.cookie;
+    const upstream = (backend.socketPath ? net.connect(backend.socketPath) : net.connect(backend.port, backend.host)); upstream.once('connect', () => {
+      const headers = { ...req.headers, host: 'lelab.local' }; delete headers.origin; delete headers.cookie;
       upstream.write(`GET ${url.pathname}${url.search} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n')}\r\n\r\n`);
       if (head?.length) upstream.write(head);
       upstream.pipe(socket); socket.pipe(upstream);

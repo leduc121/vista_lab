@@ -8,9 +8,10 @@ const http = require('node:http');
 const { LeLabGateway } = require('./lelab-gateway');
 const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders } = require('./lelab-policy');
 
-function backendJson(port, method, path, timeoutMs = 2000) {
+function backendJson(target, method, path, timeoutMs = 2000) {
+  const endpoint = typeof target === 'number' ? { host: '127.0.0.1', port: target } : target;
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path, timeout: timeoutMs, headers: method === 'POST' ? { 'content-type': 'application/json', 'content-length': 0 } : {} }, (res) => {
+    const req = http.request({ ...endpoint, method, path, timeout: timeoutMs, headers: method === 'POST' ? { 'content-type': 'application/json', 'content-length': 0 } : {} }, (res) => {
       const chunks = []; res.on('data', (c) => chunks.push(c));
       res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }); } catch { resolve({ status: res.statusCode, json: {} }); } });
     });
@@ -19,8 +20,8 @@ function backendJson(port, method, path, timeoutMs = 2000) {
 }
 
 class RobotControlStation {
-  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, log = () => {}, deviceDeps = {} }) {
-    this.deviceDeps = deviceDeps;
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {} }) {
+    this.deviceDeps = deviceDeps; this.guardMs = guardMs; this.guardTimer = null; this.alarms = [];
     this.service = service; this.loadPair = loadPair; this.edgeBusy = edgeBusy; this.arbiter = arbiter; this.portHolders = portHolders; this.call = call; this.pollMs = pollMs; this.log = log;
     this.gateway = null; this.pair = null; this.pairError = null; this.lastRefusal = null; this.timer = null; this.lastGate = null;
     service.onExit = () => { this._releaseLeLab(); this.log({ event: 'lelab_exited' }); };
@@ -30,7 +31,7 @@ class RobotControlStation {
     let pair = null;
     try { this.pair = this.pair || this.loadPair(); this.pairError = null; pair = { leaderSerial: this.pair.leader.usbSerial, followerSerial: this.pair.follower.usbSerial }; } catch (e) { this.pair = null; this.pairError = e.message; }
     const owner = this.arbiter.snapshot();
-    return { integration: 'EMBEDDED_LOCAL_SERVICE', source: 'Hugging Face LeLab v0.1.0 (Apache-2.0, commit 9b5afae), unmodified', service: this.service.status(), gatewayReady: Boolean(this.gateway?.port),
+    return { integration: 'EMBEDDED_LOCAL_SERVICE', source: 'Hugging Face LeLab v0.1.0 (Apache-2.0, commit 9b5afae), unmodified', service: this.service.status(), alarms: this.alarms.slice(-5), gatewayReady: Boolean(this.gateway?.port),
       pair, pairError: this.pairError, hardware: owner, mode: owner.owner === OWNERS.NONE ? (this.service.state === 'RUNNING' ? 'IDLE (no motor owner)' : 'DISCONNECTED') : owner.owner,
       lastRefusal: this.lastRefusal, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
   }
@@ -43,16 +44,43 @@ class RobotControlStation {
   async start() {
     this.loadPair(); // refuse to start without an owner-written pair configuration
     if (!this.gateway) {
-      this.gateway = new LeLabGateway({ backendPort: () => (this.service.state === 'RUNNING' ? this.service.port : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok) });
+      this.gateway = new LeLabGateway({ backendTarget: () => (this.service.state === 'RUNNING' ? this.service.target() : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok) });
       await this.gateway.listen();
     }
     try { await this.service.start(); } catch (error) { await this.gateway.close(); this.gateway = null; throw error; }
+    this._startGuard();
     return { url: this.gateway.entryUrl(), origin: this.gateway.origin(), status: this.status() };
+  }
+
+  /**
+   * Backstop for anything that reaches the backend WITHOUT passing the gateway (another process of this user using the socket/port, a bug):
+   * LeLab teleoperation/calibration that is active but not leased — or that overlaps an Edge-held follower — is stopped at once and logged.
+   * (Browsers and other users cannot reach the backend at all: it listens on an owner-only Unix socket where available.)
+   */
+  _startGuard() {
+    if (this.guardTimer) return;
+    this.guardTimer = setInterval(() => { this._guardOnce().catch(() => {}); }, this.guardMs);
+    this.guardTimer.unref?.();
+  }
+  async _guardOnce() {
+    const target = this.service.target();
+    if (!target || this.service.state !== 'RUNNING') return;
+    const [t, c] = await Promise.all([this.call(target, 'GET', '/teleoperation-status'), this.call(target, 'GET', '/calibration-status')]);
+    const teleop = t?.json?.teleoperation_active === true, calibrating = c?.json?.calibration_active === true;
+    const leased = (teleop ? this.arbiter.owner === OWNERS.LELAB_TELEOP : true) && (calibrating ? this.arbiter.owner === OWNERS.LELAB_CALIBRATION : true);
+    const edge = (teleop || calibrating) ? await this.edgeBusy() : null;
+    if ((teleop || calibrating) && (!leased || edge)) {
+      const alarm = { at: new Date().toISOString(), event: 'UNAUTHORIZED_BACKEND_ACTIVITY', teleop, calibrating, leased, edge };
+      this.alarms.push(alarm); this.log(alarm);
+      if (teleop) await this.call(target, 'POST', '/stop-teleoperation');
+      if (calibrating) await this.call(target, 'POST', '/stop-calibration');
+    }
   }
   entryUrl() { return this.gateway && this.service.state === 'RUNNING' ? this.gateway.entryUrl() : null; }
   origin() { return this.gateway?.origin() || null; }
 
   async stop() {
+    if (this.guardTimer) { clearInterval(this.guardTimer); this.guardTimer = null; }
     await this._stopMotion();
     await this.service.stop();
     this._releaseLeLab();
@@ -61,7 +89,7 @@ class RobotControlStation {
   }
   /** Best effort: ask LeLab to stop teleoperation/calibration (LeLab then disables torque — the follower is no longer held). */
   async _stopMotion() {
-    const port = this.service.port;
+    const port = this.service.target();
     if (!port || this.service.state !== 'RUNNING') return;
     if (this.arbiter.owner === OWNERS.LELAB_TELEOP) await this.call(port, 'POST', '/stop-teleoperation');
     if (this.arbiter.owner === OWNERS.LELAB_CALIBRATION) await this.call(port, 'POST', '/stop-calibration');
@@ -87,7 +115,7 @@ class RobotControlStation {
     if (this.timer) return;
     let grace = 3; // the start request may still be in flight; give LeLab a few polls to report "active"
     this.timer = setInterval(async () => {
-      const port = this.service.port;
+      const port = this.service.target();
       if (!port || this.service.state !== 'RUNNING') return this._releaseLeLab();
       const owner = this.arbiter.owner;
       const path = owner === OWNERS.LELAB_TELEOP ? '/teleoperation-status' : owner === OWNERS.LELAB_CALIBRATION ? '/calibration-status' : null;
