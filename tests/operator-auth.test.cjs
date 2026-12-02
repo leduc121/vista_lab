@@ -8,7 +8,7 @@ const { parsePairConfig } = require('../lelab-policy');
 const ORG = '11111111-1111-4111-8111-111111111111', OTHER = '22222222-2222-4222-8222-222222222222';
 const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon', educationApi: 'https://api.example.test' };
 const perms = (...m) => ({ system: { roleCodes: [], permissionCodes: [] }, memberships: m });
-const member = (codes, org = ORG, status = 'active') => ({ membershipId: 'm', organizationId: org, roleCode: 'instructor', status, permissionCodes: codes });
+const member = (codes, org = ORG, status = 'active', roleCode = 'instructor') => ({ membershipId: 'm', organizationId: org, roleCode, status, permissionCodes: codes });
 
 /** A fake Supabase + Education API. `state.password` is the only accepted password; `state.permissions` is what /me/permissions returns. */
 function fakeBackend(state) {
@@ -46,6 +46,19 @@ test('permission decision: exact robot.control only, in the pinned organization 
   assert.equal(evaluatePermissions(perms(member(['robot.control'])), null).reason, 'organization_not_configured', 'org must be pinned');
   assert.equal(evaluatePermissions(null, ORG).ok, false);
   assert.equal(evaluatePermissions(perms(member(['robot.control.extra', 'robot.controller'])), ORG).ok, false, 'no prefix matching');
+});
+
+test('Students are never Operators even though the student role carries robot.control in production', async () => {
+  const student = perms(member(['robot.control'], ORG, 'active', 'student'));
+  assert.equal(evaluatePermissions(student, ORG).reason, 'role_not_operator');
+  assert.equal(evaluatePermissions(student, ORG, ['student', 'instructor']).ok, false, 'student cannot be allow-listed');
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], ORG, 'active', 'school_admin')), ORG).ok, true);
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], ORG, 'active', 'technician')), ORG).reason, 'role_not_operator', 'unknown roles fail closed');
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], ORG, 'active', 'technician')), ORG, ['technician']).ok, true, 'owner may allow-list another staff role');
+  // a person who is a student in the org and an instructor elsewhere is not an operator of the student org
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], ORG, 'active', 'student'), member(['robot.control'], OTHER, 'active', 'instructor')), ORG).ok, false);
+  const t = make({ password: 'pw-ok', permissions: student });
+  await assert.rejects(() => login(t), /operator_access_denied:role_not_operator/); assert.equal(t.op.isAuthorized(), false);
 });
 
 test('operator login: correct credentials + robot.control in the right organization -> authorized; password is never kept', async () => {
@@ -116,4 +129,18 @@ test('pair config: operatorOrganizationId is optional but must be a UUID', () =>
   assert.equal(parsePairConfig(raw).operatorOrganizationId, null);
   assert.equal(parsePairConfig({ ...raw, operatorOrganizationId: ORG }).operatorOrganizationId, ORG);
   assert.throws(() => parsePairConfig({ ...raw, operatorOrganizationId: 'school-1' }), /operator_org_invalid/);
+  assert.deepEqual(parsePairConfig({ ...raw, operatorRoleCodes: ['instructor'] }).operatorRoleCodes, ['instructor']);
+  assert.throws(() => parsePairConfig({ ...raw, operatorRoleCodes: ['student'] }), /operator_roles_invalid/);
+});
+
+test('dev .env loader: only the three VISTA_* connection variables are read; unrelated secrets (service-role key, DB URLs) never enter the Desktop environment', () => {
+  const { parseDevEnv, loadDevEnv } = require('../scripts/load-dev-env.cjs');
+  const os = require('node:os');
+  const text = ['DATABASE_URL=postgresql://u:SECRET@h/db', 'SUPABASE_SERVICE_ROLE_KEY="sb_secret_x"', 'SUPABASE_ANON_KEY=other', 'VISTA_SUPABASE_URL="https://a.example.test"', "VISTA_SUPABASE_ANON_KEY='anon'", 'export VISTA_EDUCATION_API=https://api.example.test', '# VISTA_EDUCATION_API=ignored'].join('\n');
+  assert.deepEqual(parseDevEnv(text), { VISTA_SUPABASE_URL: 'https://a.example.test', VISTA_SUPABASE_ANON_KEY: 'anon', VISTA_EDUCATION_API: 'https://api.example.test' });
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'vista-env-')), '.env'); fs.writeFileSync(f, text);
+  const r = loadDevEnv({ VISTA_EDUCATION_API: 'real-env-wins' }, f);
+  assert.equal(r.env.VISTA_EDUCATION_API, 'real-env-wins'); assert.deepEqual(r.loaded.sort(), ['VISTA_SUPABASE_ANON_KEY', 'VISTA_SUPABASE_URL']);
+  assert.equal(r.env.SUPABASE_SERVICE_ROLE_KEY, undefined); assert.equal(r.env.DATABASE_URL, undefined);
+  assert.deepEqual(loadDevEnv({}, '/nonexistent/.env'), { env: {}, loaded: [] });
 });

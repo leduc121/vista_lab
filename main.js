@@ -464,6 +464,7 @@ app.whenReady().then(() => {
   const operatorAuth = new OperatorAuth({
     getConfig: () => config,
     getOrganizationId: () => { try { return loadPairConfig(pairConfigPath).operatorOrganizationId; } catch { return null; } },
+    getAllowedRoles: () => { try { return loadPairConfig(pairConfigPath).operatorRoleCodes || undefined; } catch { return undefined; } },
     log: stationLog,
     onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
   });

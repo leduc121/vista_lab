@@ -449,6 +449,7 @@ function operatorLoginView(message) {
     operator_login_denied: 'Email hoặc mật khẩu không đúng.',
     operator_auth_not_configured: 'Desktop chưa cấu hình Supabase (VISTA_SUPABASE_URL / VISTA_SUPABASE_ANON_KEY).',
     'operator_access_denied:missing_robot_control': 'Truy cập bị từ chối: tài khoản chưa được cấp quyền robot.control.',
+    'operator_access_denied:role_not_operator': 'Truy cập bị từ chối: vai trò của tài khoản không phải nhân sự vận hành (instructor/school_admin). Học sinh không thể vận hành robot.',
     'operator_access_denied:organization_not_configured': 'Bị chặn: so101-pair.json chưa khai báo operatorOrganizationId.',
     'operator_access_denied:wrong_organization_or_inactive': 'Truy cập bị từ chối: quyền robot.control không thuộc tổ chức được cấu hình hoặc membership không hoạt động.',
     'operator_access_denied:verification_unavailable': 'Không xác minh được quyền với Education API (kiểm tra mạng/VISTA_EDUCATION_API).'

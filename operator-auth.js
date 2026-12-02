@@ -4,7 +4,8 @@
  *  - Signs in through Supabase Auth (password grant, anon key only — anon key only, no privileged key). The password is used for one request and never stored.
  *  - The access token is kept in memory only (never written to disk, never handed to the renderer or to the Student API client).
  *  - Authorization is decided by the Education API (`GET /me/permissions`, which validates the JWT): exact permission code `robot.control`,
- *    in an ACTIVE membership of the organisation pinned in so101-pair.json (`operatorOrganizationId`).
+ *    in an ACTIVE membership of the organisation pinned in so101-pair.json (`operatorOrganizationId`) whose role is an allow-listed STAFF role
+ *    (`operatorRoleCodes`, default instructor + school_admin). A Student holds robot.control in production too — the role allow-list is what keeps Students out.
  *    `robot.manage` and `learning.experiment.execute` NEVER satisfy it.
  *  - It is re-verified on a timer and at every guarded operation; token expiry, logout, lost permission or a changed organisation revoke it
  *    (onRevoked fires so the station can stop motion and disarm).
@@ -13,21 +14,26 @@ const { trustedBase } = require('./api');
 
 const REQUIRED = 'robot.control';
 
-/** Pure decision. Returns {ok, reason, organizationId}. */
-function evaluatePermissions(perms, requiredOrganizationId) {
+const DEFAULT_OPERATOR_ROLES = Object.freeze(['instructor', 'school_admin']);
+
+/** Pure decision. `allowedRoles` is an allow-list of staff role codes; `student` can never be on it, even if the role carries robot.control. */
+function evaluatePermissions(perms, requiredOrganizationId, allowedRoles = DEFAULT_OPERATOR_ROLES) {
   // A system-wide `robot.control` is deliberately NOT accepted: a global grant says nothing about THIS school's robots. Only an active membership
   // of the pinned organization counts.
   const memberships = Array.isArray(perms?.memberships) ? perms.memberships : [];
   const withPerm = memberships.filter((m) => Array.isArray(m?.permissionCodes) && m.permissionCodes.includes(REQUIRED));
   if (!withPerm.length) return { ok: false, reason: 'missing_robot_control' };
+  const roles = (Array.isArray(allowedRoles) ? allowedRoles : DEFAULT_OPERATOR_ROLES).filter((r) => r !== 'student');
+  const staff = withPerm.filter((m) => roles.includes(m.roleCode));
+  if (!staff.length) return { ok: false, reason: 'role_not_operator' };
   if (!requiredOrganizationId) return { ok: false, reason: 'organization_not_configured' };
-  const hit = withPerm.find((m) => m.status === 'active' && m.organizationId === requiredOrganizationId);
+  const hit = staff.find((m) => m.status === 'active' && m.organizationId === requiredOrganizationId);
   return hit ? { ok: true, scope: 'organization', organizationId: hit.organizationId } : { ok: false, reason: 'wrong_organization_or_inactive' };
 }
 
 class OperatorAuth {
-  constructor({ getConfig, getOrganizationId = () => null, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, onRevoked = () => {}, log = () => {} }) {
-    Object.assign(this, { getConfig, getOrganizationId, fetchImpl, now, recheckMs, onRevoked, log });
+  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, onRevoked = () => {}, log = () => {} }) {
+    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, onRevoked, log });
     this.session = null;       // { token, expiresAt }
     this.verified = null;      // { at, ok, reason, organizationId, scope }
     this.timer = null;
@@ -74,7 +80,7 @@ class OperatorAuth {
       const r = await this.fetchImpl(`${base}/me/permissions`, { headers: { Authorization: `Bearer ${this.session.token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
       if (r.status === 401 || r.status === 403) { this._revoke('token_rejected'); return this.verified; }
       if (!r.ok) throw new Error('backend');
-      result = evaluatePermissions(await r.json(), this.getOrganizationId());
+      result = evaluatePermissions(await r.json(), this.getOrganizationId(), this.getAllowedRoles());
     } catch { result = { ok: false, reason: 'verification_unavailable' }; }
     if (!result.ok) { this._revoke(result.reason); return this.verified; }
     this.verified = { at: this.now(), ...result };
@@ -96,4 +102,4 @@ class OperatorAuth {
   status() { return { signedIn: Boolean(this.session), authorized: this.isAuthorized(), reason: this.verified?.ok ? null : (this.verified?.reason || 'not_signed_in'), scope: this.verified?.scope || null, expiresAt: this.session?.expiresAt || null }; }
 }
 
-module.exports = { OperatorAuth, evaluatePermissions, REQUIRED };
+module.exports = { OperatorAuth, evaluatePermissions, REQUIRED, DEFAULT_OPERATOR_ROLES };

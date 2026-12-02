@@ -75,7 +75,12 @@ function parsePairConfig(raw) {
   if (leader.usbSerial === follower.usbSerial) throw new Error('pair_config_same_serial');
   const org = raw.operatorOrganizationId;
   if (org !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(org))) throw new Error('pair_config_operator_org_invalid');
-  return { leader, follower, pairId: String(raw.pairId || 'so101-pair'), operatorOrganizationId: org ? String(org).toLowerCase() : null };
+  let roles = null;
+  if (raw.operatorRoleCodes !== undefined) {
+    if (!Array.isArray(raw.operatorRoleCodes) || !raw.operatorRoleCodes.length || !raw.operatorRoleCodes.every((r) => /^[a-z][a-z0-9_]{2,39}$/.test(r) && r !== 'student')) throw new Error('pair_config_operator_roles_invalid');
+    roles = [...raw.operatorRoleCodes];
+  }
+  return { leader, follower, pairId: String(raw.pairId || 'so101-pair'), operatorOrganizationId: org ? String(org).toLowerCase() : null, operatorRoleCodes: roles };
 }
 
 function loadPairConfig(file) {
