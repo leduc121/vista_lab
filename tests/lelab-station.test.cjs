@@ -5,7 +5,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyRequest, parsePairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders } = require('../lelab-policy');
+const { classifyRequest, parsePairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, backupCalibrationFiles } = require('../lelab-policy');
 const { LeLabService } = require('../lelab-service');
 const { RobotControlStation } = require('../lelab-station');
 
@@ -293,4 +293,38 @@ test('forked VISTA UI: served by the gateway (SPA routes, no traversal), backend
     assert.equal(st.leader.device, '/dev/ttyACM1'); assert.equal(st.follower.device, '/dev/ttyACM0'); assert.equal(st.leader.serial, 'LEAD123456');
     assert.equal(st.deleteAllowed, false); assert.equal(st.armed, true); // requireArming:false harness
   } finally { await t.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(path.join(os.tmpdir(), 'vista-ui-secret.txt'), { force: true }); }
+});
+
+test('calibration backup: copies working JSON with SHA-256/role/serial, never overwrites, and a failed backup refuses Start Calibration', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-calbak-'));
+  const calDir = path.join(root, 'cal', 'robots', 'so_follower'); fs.mkdirSync(calDir, { recursive: true });
+  const work = Buffer.from('{"working":true}');
+  fs.writeFileSync(path.join(calDir, 'vista_so101_follower_FOLL123456.json'), work);
+  const side = { usbSerial: 'FOLL123456', acceptedConfigNames: ['vista_so101_follower_FOLL123456.json'], calibrationDir: calDir };
+  const backupRoot = path.join(root, 'backups');
+  const when = new Date('2026-12-02T10:00:00Z');
+  const r = backupCalibrationFiles({ role: 'follower', side, newConfig: 'x_new.json', backupRoot, now: () => when });
+  const manifest = JSON.parse(fs.readFileSync(path.join(r.dir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.role, 'follower'); assert.equal(manifest.usbSerial, 'FOLL123456'); assert.equal(manifest.createdAt, when.toISOString());
+  assert.equal(manifest.files.length, 1, 'a not-yet-existing new name has nothing to back up');
+  assert.equal(manifest.files[0].sha256, require('node:crypto').createHash('sha256').update(work).digest('hex'));
+  assert.equal(fs.readFileSync(path.join(r.dir, manifest.files[0].name), 'utf8'), '{"working":true}');
+  assert.equal(fs.readFileSync(path.join(calDir, manifest.files[0].name), 'utf8'), '{"working":true}', 'source untouched');
+  assert.throws(() => backupCalibrationFiles({ role: 'follower', side, newConfig: 'x_new.json', backupRoot, now: () => when }), /calibration_backup_failed/, 'same-second backup never overwrites');
+  assert.throws(() => backupCalibrationFiles({ role: 'follower', side: { ...side, calibrationDir: path.join(root, 'nope') }, newConfig: 'x.json', backupRoot }), /calibration_backup_failed/);
+  assert.throws(() => backupCalibrationFiles({ role: 'follower', side, newConfig: 'x.json', backupRoot: null }), /calibration_backup_dir_missing/);
+
+  // station level: no backup dir configured, or a backup that throws -> Start Calibration refused, LeLab never called, no lease, arming kept
+  for (const opts of [{ calibrationBackupDir: null }, { calibrationBackupDir: backupRoot, backupCalibration: () => { throw new Error('calibration_backup_failed:disk_full'); } }]) {
+    const backend = await startFakeBackend();
+    const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING' }), start: async () => ({}), stop: async () => ({}) };
+    const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), portHolders: () => [], deviceDeps: devices(goodMap), requireArming: true, ...opts });
+    await station.start(); station.armHardware();
+    const { cookie } = await cookieFor(station);
+    backend.state.calls.length = 0;
+    const res = await req(station.gateway.port, 'POST', '/start-calibration', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ device_type: 'robot', port: '/dev/ttyACM1', config_file: 'x_new' }) });
+    assert.equal(res.status, 409); assert.match(station.status().lastRefusal.reason, /calibration_backup/);
+    assert.equal(backend.state.calls.includes('POST /start-calibration'), false); assert.equal(station.arbiter.owner, OWNERS.NONE); assert.equal(station.isArmed(), true);
+    await station.stop(); backend.server.close();
+  }
 });

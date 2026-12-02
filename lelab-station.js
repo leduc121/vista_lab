@@ -6,7 +6,7 @@
  */
 const http = require('node:http');
 const { LeLabGateway } = require('./lelab-gateway');
-const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath } = require('./lelab-policy');
+const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath, backupCalibrationFiles } = require('./lelab-policy');
 
 function backendJson(target, method, path, timeoutMs = 2000) {
   const endpoint = typeof target === 'number' ? { host: '127.0.0.1', port: target } : target;
@@ -20,7 +20,8 @@ function backendJson(target, method, path, timeoutMs = 2000) {
 }
 
 class RobotControlStation {
-  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null }) {
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null, calibrationBackupDir = null, backupCalibration = backupCalibrationFiles }) {
+    this.calibrationBackupDir = calibrationBackupDir; this.backupCalibration = backupCalibration;
     this.staticDir = staticDir;
     this.requireArming = requireArming; this.armMs = armMs; this.now = now; this.armedUntil = 0;
     this.deviceDeps = deviceDeps; this.guardMs = guardMs; this.guardTimer = null; this.alarms = [];
@@ -122,6 +123,10 @@ class RobotControlStation {
     if (reason) return refuse(`edge_runtime_busy:${reason}`);
     try {
       const facts = gate === 'teleoperation' ? validateTeleopRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders }) : validateCalibrationRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders });
+      if (gate === 'calibration') {
+        const side = body.device_type === 'teleop' ? pair.leader : pair.follower;
+        facts.backup = this.backupCalibration({ role: body.device_type === 'teleop' ? 'leader' : 'follower', side, newConfig: facts.newConfig, backupRoot: this.calibrationBackupDir });
+      }
       this.arbiter.acquire(gate === 'teleoperation' ? OWNERS.LELAB_TELEOP : OWNERS.LELAB_CALIBRATION, gate);
       this.armedUntil = 0; // one-shot
       this.lastGate = { gate, at: new Date().toISOString(), facts };

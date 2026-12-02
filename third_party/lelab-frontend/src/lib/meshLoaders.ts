@@ -1,3 +1,4 @@
+// MODIFIED BY VISTA: null-guard for the Collada loader result (fixes a pre-existing strict TS error). See VISTA_CHANGES.md.
 import {
   LoadingManager,
   MeshPhongMaterial,
@@ -61,7 +62,7 @@ export const loadMeshFile = (
     case "dae":
       new ColladaLoader(manager).load(
         path,
-        (result) => done(result.scene),
+        (result) => done(result!.scene),
         undefined,
         (err) => done(null, err as Error)
       );

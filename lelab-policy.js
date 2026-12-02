@@ -142,6 +142,36 @@ function validateCalibrationRequest(body, pair, deps = {}) {
   return { device: actual, serial: side.usbSerial, newConfig: name };
 }
 
+/**
+ * Backs up the calibration JSON files a recalibration could touch BEFORE LeLab is allowed to start it. Writes to a fresh timestamped directory
+ * (flag 'wx', never overwrites a prior backup or any source file), records SHA-256, timestamp, role and USB serial in manifest.json, and verifies
+ * every copy by re-hashing. Any failure throws -> the caller refuses Start Calibration. Never restores anything; never touches EEPROM.
+ */
+function backupCalibrationFiles({ role, side, newConfig, backupRoot, now = () => new Date(), fsImpl = fs }) {
+  if (!backupRoot || !path.isAbsolute(backupRoot)) throw new Error('calibration_backup_dir_missing');
+  const stamp = now().toISOString().replace(/[:.]/g, '-');
+  const dir = path.join(backupRoot, `${stamp}_${role}_${side.usbSerial}`);
+  const names = [...new Set([...side.acceptedConfigNames, newConfig])];
+  try {
+    fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const files = [];
+    for (const name of names) {
+      const src = path.join(side.calibrationDir, name);
+      let data;
+      try { data = fsImpl.readFileSync(src); } catch (e) { if (e.code === 'ENOENT' && name === newConfig) continue; throw e; } // a new name has nothing to back up
+      const sha = crypto.createHash('sha256').update(data).digest('hex');
+      const dest = path.join(dir, name);
+      fsImpl.writeFileSync(dest, data, { flag: 'wx', mode: 0o600 });
+      const back = crypto.createHash('sha256').update(fsImpl.readFileSync(dest)).digest('hex');
+      if (back !== sha) throw new Error('backup_verify_failed');
+      files.push({ name, source: src, sha256: sha, workingBaseline: side.acceptedConfigNames.includes(name) });
+    }
+    if (!files.some((f) => f.workingBaseline)) throw new Error('no_working_calibration_to_back_up');
+    fsImpl.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ schema: 'vista.calibration.backup.v1', createdAt: now().toISOString(), role, usbSerial: side.usbSerial, newConfig, files }, null, 2), { flag: 'wx', mode: 0o600 });
+    return { dir, files };
+  } catch (e) { throw new Error(`calibration_backup_failed:${e.message}`); }
+}
+
 // ---- exclusive hardware ownership ---------------------------------------------------------------------------------------------------------------
 const OWNERS = Object.freeze({ NONE: 'NONE', LELAB_TELEOP: 'MANUAL_TELEOPERATION', LELAB_CALIBRATION: 'CALIBRATION', PHYSICAL_LESSON: 'PHYSICAL_LESSON_EXECUTION' });
 
@@ -174,4 +204,4 @@ function procPortHolders(device, procRoot = '/proc') {
   return holders;
 }
 
-module.exports = { classifyRequest, parsePairConfig, loadPairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath };
+module.exports = { classifyRequest, parsePairConfig, loadPairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath, backupCalibrationFiles };
