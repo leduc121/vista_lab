@@ -75,8 +75,7 @@ class OperatorAuth {
     const cfg = this.getConfig();
     let result;
     try {
-      const base = String(cfg.educationApi || '').replace(/\/+$/, '');
-      trustedBase(base, '', 'VISTA_EDUCATION_API');
+      const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API'); // same rule as the Student client (api.js)
       const r = await this.fetchImpl(`${base}/me/permissions`, { headers: { Authorization: `Bearer ${this.session.token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
       if (r.status === 401 || r.status === 403) { this._revoke('token_rejected'); return this.verified; }
       if (!r.ok) throw new Error('backend');

@@ -6,7 +6,7 @@ const { OperatorAuth, evaluatePermissions } = require('../operator-auth');
 const { parsePairConfig } = require('../lelab-policy');
 
 const ORG = '11111111-1111-4111-8111-111111111111', OTHER = '22222222-2222-4222-8222-222222222222';
-const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon', educationApi: 'https://api.example.test' };
+const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon', educationApi: 'https://api.example.test/api/v1' };
 const perms = (...m) => ({ system: { roleCodes: [], permissionCodes: [] }, memberships: m });
 const member = (codes, org = ORG, status = 'active', roleCode = 'instructor') => ({ membershipId: 'm', organizationId: org, roleCode, status, permissionCodes: codes });
 
@@ -35,6 +35,16 @@ function make(state, extra = {}) {
   return { op, b, clock, revoked, state };
 }
 const login = (t) => t.op.login({ email: 'op@school.test', password: 'pw-ok' });
+
+test('verification URL follows the Student client rule: VISTA_EDUCATION_API must end in /api/v1; a bare host is rejected (fail closed)', async () => {
+  const b = fakeBackend({ password: 'pw-ok', permissions: perms(member(['robot.control'])) });
+  const op = new OperatorAuth({ getConfig: () => ({ ...cfg, educationApi: 'https://api.example.test' }), getOrganizationId: () => ORG, fetchImpl: b.fetchImpl });
+  await assert.rejects(() => op.login({ email: 'op@school.test', password: 'pw-ok' }), /operator_access_denied:verification_unavailable/);
+  const ok = fakeBackend({ password: 'pw-ok', permissions: perms(member(['robot.control'])) });
+  const op2 = new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: ok.fetchImpl });
+  await op2.login({ email: 'op@school.test', password: 'pw-ok' });
+  assert.ok(ok.calls.some((c) => c.url === 'https://api.example.test/api/v1/me/permissions')); op2.logout();
+});
 
 test('permission decision: exact robot.control only, in the pinned organization with an active membership', () => {
   assert.equal(evaluatePermissions(perms(member(['robot.control'])), ORG).ok, true);
