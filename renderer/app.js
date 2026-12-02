@@ -333,6 +333,7 @@ async function loginView(prefillUsername) {
       forgotBtn
     ),
     h('div', { style: 'margin-top: 12px;' }, setupBtn),
+    h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => operatorLoginView() }, 'Đăng nhập người vận hành (Operator)')),
     cfg.persistentSession === false
       ? h('div', { class: 'faint', style: 'margin-top: 10px;' }, 'Lưu phiên an toàn chưa khả dụng trên thiết bị này; bạn sẽ cần đăng nhập lại khi đóng ứng dụng.')
       : false,
@@ -432,6 +433,76 @@ function accountCodeView(mode, initialSchool = '', initialStudent = '') {
   fSchool.focus();
 }
 
+
+/* ==========================================================================
+   Operator mode: independent of the Student login. Only the Robot Control Station is reachable; authorization (`robot.control`) is decided
+   by the Education API and re-checked by the main process on every guarded call. No password is stored.
+   ========================================================================== */
+function operatorLoginView(message) {
+  clearTimers();
+  user = null;
+  const fEmail = h('input', { type: 'email', placeholder: 'Email người vận hành', autocomplete: 'username' });
+  const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
+  const err = h('div', { class: 'err', role: 'alert' }, message || '');
+  const btn = h('button', { style: 'width: 100%; margin-top: 16px;' }, 'Đăng nhập Operator');
+  const REASONS = {
+    operator_login_denied: 'Email hoặc mật khẩu không đúng.',
+    operator_auth_not_configured: 'Desktop chưa cấu hình Supabase (VISTA_SUPABASE_URL / VISTA_SUPABASE_ANON_KEY).',
+    'operator_access_denied:missing_robot_control': 'Truy cập bị từ chối: tài khoản chưa được cấp quyền robot.control.',
+    'operator_access_denied:organization_not_configured': 'Bị chặn: so101-pair.json chưa khai báo operatorOrganizationId.',
+    'operator_access_denied:wrong_organization_or_inactive': 'Truy cập bị từ chối: quyền robot.control không thuộc tổ chức được cấu hình hoặc membership không hoạt động.',
+    'operator_access_denied:verification_unavailable': 'Không xác minh được quyền với Education API (kiểm tra mạng/VISTA_EDUCATION_API).'
+  };
+  const go = async () => {
+    err.textContent = ''; btn.disabled = true; btn.textContent = 'Đang xác thực…';
+    try {
+      await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value });
+      fPass.value = '';
+      operatorShell();
+    } catch (e) {
+      const raw = String(e?.message || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+      err.textContent = REASONS[raw] || `Truy cập bị từ chối (${raw || 'lỗi không xác định'}).`;
+      btn.disabled = false; btn.textContent = 'Đăng nhập Operator';
+    }
+  };
+  btn.onclick = go;
+  [fEmail, fPass].forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); }));
+  root.replaceChildren(h('div', { class: 'login-view' },
+    h('div', { class: 'login-brand-panel' },
+      h('div', { class: 'login-brand-head' }, h('h1', {}, 'VISTA Lab Station'), h('span', { class: 'pill-tag neutral' }, 'Operator mode')),
+      h('div', { class: 'login-robot-art' }, robotSvg()),
+      h('div', { class: 'login-brand-foot' }, h('h2', {}, 'Robot Control Station'), h('p', {}, 'Chỉ dành cho người vận hành được ủy quyền (robot.control). Quyền được kiểm tra với máy chủ, không lưu mật khẩu trên thiết bị.'))),
+    h('div', { class: 'login-form-panel' }, h('div', { class: 'login-sheet' },
+      h('h2', {}, 'Đăng nhập người vận hành'),
+      h('div', { class: 'subtitle' }, 'Tài khoản nhân sự (Supabase Auth). Không cần đăng nhập học sinh.'),
+      h('label', { class: 'f-label' }, 'Email'), fEmail,
+      h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
+      err, btn,
+      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => loginView() }, '← Đăng nhập học sinh'))))));
+  fEmail.focus();
+}
+
+function operatorShell() {
+  clearTimers();
+  sheetEl = h('div', { class: 'work-sheet' });
+  const state = h('div', { class: 'profile-meta' }, 'Operator · robot.control');
+  root.replaceChildren(h('div', { class: 'app-shell' },
+    h('aside', { class: 'app-sidebar' },
+      h('div', { class: 'sidebar-brand' }, h('div', { class: 'sidebar-brand-title' }, 'VISTA'), h('p', {}, 'Operator mode')),
+      h('nav', { class: 'sidebar-nav' }, h('button', { class: 'active' }, 'Robot Control Station')),
+      h('div', { style: 'flex: 1;' }),
+      h('div', { class: 'sidebar-profile' },
+        h('div', { class: 'profile-info' }, h('div', { class: 'profile-name' }, 'Người vận hành'), state),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Thoát'))),
+    sheetEl));
+  // authorization can end at any time (token expiry, revoked permission): fall back to the Operator login and stop showing the station
+  every(async () => {
+    const st = await bridge.operatorStatus().catch(() => null);
+    if (!st?.authorized) { await bridge.lelabHide?.().catch(() => {}); try { await bridge.lelabDisarm(); } catch { /* none */ } operatorLoginView('Phiên Operator đã hết hạn hoặc bị thu hồi. Đăng nhập lại để tiếp tục.'); }
+  }, 5000);
+  robotControlStationView();
+}
+
 /* ==========================================================================
    Shell: Framed-Sheet Architecture
    ========================================================================== */
@@ -444,7 +515,6 @@ function shell() {
     ['records', 'Recordings & Evidence'],
     ['history', 'Lịch sử thực nghiệm'],
     ['robot', 'Kết nối & hiệu chuẩn SO-101'],
-    ['station', 'Robot Control Station'],
     ['setup', 'Thiết lập thiết bị'],
     ['settings', 'Cài đặt']
   ];

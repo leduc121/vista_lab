@@ -18,6 +18,7 @@ const { PolicyActionRecorder } = require('./policy-action-recorder');
 const { LeLabService } = require('./lelab-service');
 const { RobotControlStation } = require('./lelab-station');
 const { loadPairConfig } = require('./lelab-policy');
+const { OperatorAuth } = require('./operator-auth');
 
 const defaults = {
   mock: process.env.VISTA_DESKTOP_DEMO === '1',
@@ -459,7 +460,15 @@ app.whenReady().then(() => {
   const lelabPython = process.env.VISTA_LELAB_PYTHON || path.join(require('node:os').homedir(), '.local', 'share', 'uv', 'tools', 'lelab', 'bin', 'python');
   const pairConfigPath = process.env.VISTA_SO101_PAIR || path.join(app.getPath('userData'), 'so101-pair.json');
   const stationLog = (entry) => { try { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true, mode: 0o700 }); fs.appendFileSync(path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }); } catch { /* logging must never block safety */ } };
+  // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
+  const operatorAuth = new OperatorAuth({
+    getConfig: () => config,
+    getOrganizationId: () => { try { return loadPairConfig(pairConfigPath).operatorOrganizationId; } catch { return null; } },
+    log: stationLog,
+    onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
+  });
   robotStation = new RobotControlStation({
+    operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
     staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
     service: new LeLabService({ python: lelabPython, logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
@@ -498,20 +507,29 @@ app.whenReady().then(() => {
     return { x: n(b?.x), y: n(b?.y), width: Math.max(1, n(b?.width)), height: Math.max(1, n(b?.height)) };
   };
   registerHandle('lelab:status', () => robotStation.status());
+  // Every handler that can lead to motor power requires a CURRENTLY verified Operator (re-asked from the Education API at the moment of the call).
+  // Stop / disarm / hide / status stay open on purpose: nobody may be locked out of stopping the robot.
+  registerHandle('operator:login', async (credentials) => {
+    // an Operator never inherits (or leaves behind) a Student session
+    try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
+    return operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+  });
+  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('lelab:start', async (confirmed) => {
-    requireLocalSession();
+    await operatorAuth.assertAuthorized();
     if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng để khởi động Robot Control Station (không điều khiển motor).');
     const started = await robotStation.start();
     return started.status;
   });
-  registerHandle('lelab:arm', (confirmed) => {
-    requireLocalSession();
+  registerHandle('lelab:arm', async (confirmed) => {
+    await operatorAuth.assertAuthorized();
     if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng của người vận hành trước khi cho phép LeLab điều khiển motor.');
     return robotStation.armHardware();
   });
   registerHandle('lelab:disarm', () => robotStation.disarmHardware());
-  registerHandle('lelab:show', (bounds) => { attachLeLabView(bounds); return { shown: true }; });
-  registerHandle('lelab:bounds', (bounds) => { if (lelabView) lelabView.setBounds(clampBounds(bounds)); return { ok: true }; });
+  registerHandle('lelab:show', async (bounds) => { await operatorAuth.assertAuthorized(); attachLeLabView(bounds); return { shown: true }; });
+  registerHandle('lelab:bounds', (bounds) => { if (!operatorAuth.isAuthorized()) { detachLeLabView(); throw new Error('operator_required'); } if (lelabView) lelabView.setBounds(clampBounds(bounds)); return { ok: true }; });
   registerHandle('lelab:hide', () => { detachLeLabView(); return { shown: false }; });
   registerHandle('lelab:stop', async () => { detachLeLabView(); return robotStation.stop(); });
   registerHandle('simulation:select-model', async () => {
@@ -684,6 +702,7 @@ app.whenReady().then(() => {
       'experimentArtifacts', 'digitalTwinAvailability', 'issueTwinViewerScope', 'requestRecordingUpload', 'experimentRecordings', 'recordingDownload'
     ]);
     if (!allowed.has(method) || typeof client[method] !== 'function') return { ok: false, error: 'Method not allowed' };
+    if (['login', 'setupStudent', 'logout'].includes(method) && typeof operatorAuth !== 'undefined') operatorAuth.logout(); // a Student sign-in/out always ends any Operator session
     try {
       const data = await client[method](...args);
       if (method === 'submitAttempt') { edgeRuntime.revokeAuthorization(); void edgeSupervisor.request('cancel_simulation').catch(() => {}); void edgeSupervisor.request('disconnect').catch(() => {}); }

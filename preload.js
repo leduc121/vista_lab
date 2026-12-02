@@ -26,6 +26,9 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
   edgeDiagnostics: () => ipcRenderer.invoke('edge:diagnostics'),
+  operatorLogin: (credentials) => ipcRenderer.invoke('operator:login', credentials),
+  operatorLogout: () => ipcRenderer.invoke('operator:logout'),
+  operatorStatus: () => ipcRenderer.invoke('operator:status'),
   lelabStatus: () => ipcRenderer.invoke('lelab:status'),
   lelabStart: (confirmed) => ipcRenderer.invoke('lelab:start', confirmed),
   lelabArm: (confirmed) => ipcRenderer.invoke('lelab:arm', confirmed),

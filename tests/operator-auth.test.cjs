@@ -1,0 +1,119 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { OperatorAuth, evaluatePermissions } = require('../operator-auth');
+const { parsePairConfig } = require('../lelab-policy');
+
+const ORG = '11111111-1111-4111-8111-111111111111', OTHER = '22222222-2222-4222-8222-222222222222';
+const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon', educationApi: 'https://api.example.test' };
+const perms = (...m) => ({ system: { roleCodes: [], permissionCodes: [] }, memberships: m });
+const member = (codes, org = ORG, status = 'active') => ({ membershipId: 'm', organizationId: org, roleCode: 'instructor', status, permissionCodes: codes });
+
+/** A fake Supabase + Education API. `state.password` is the only accepted password; `state.permissions` is what /me/permissions returns. */
+function fakeBackend(state) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    if (url.includes('/auth/v1/token?grant_type=password')) {
+      const b = JSON.parse(init.body);
+      return b.password === state.password ? res(200, { access_token: 'jwt-1', expires_in: state.expiresIn ?? 3600 }) : res(400, { error: 'invalid_grant' });
+    }
+    if (url.endsWith('/me/permissions')) {
+      if (state.unreachable) throw new Error('network');
+      if (state.rejectToken || init.headers.Authorization !== 'Bearer jwt-1') return res(401, {});
+      return res(200, state.permissions);
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  return { fetchImpl, calls };
+}
+function make(state, extra = {}) {
+  const b = fakeBackend(state); const clock = { t: 1_000_000 }; const revoked = [];
+  const op = new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: b.fetchImpl, now: () => clock.t, recheckMs: 1000, onRevoked: (r) => revoked.push(r), ...extra });
+  return { op, b, clock, revoked, state };
+}
+const login = (t) => t.op.login({ email: 'op@school.test', password: 'pw-ok' });
+
+test('permission decision: exact robot.control only, in the pinned organization with an active membership', () => {
+  assert.equal(evaluatePermissions(perms(member(['robot.control'])), ORG).ok, true);
+  assert.equal(evaluatePermissions({ system: { permissionCodes: ['robot.control'] }, memberships: [] }, null).ok, true, 'system scope');
+  assert.equal(evaluatePermissions(perms(member(['robot.manage'])), ORG).reason, 'missing_robot_control', 'robot.manage is not robot.control');
+  assert.equal(evaluatePermissions(perms(member(['learning.experiment.execute'])), ORG).reason, 'missing_robot_control');
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], OTHER)), ORG).reason, 'wrong_organization_or_inactive');
+  assert.equal(evaluatePermissions(perms(member(['robot.control'], ORG, 'suspended')), ORG).ok, false);
+  assert.equal(evaluatePermissions(perms(member(['robot.control'])), null).reason, 'organization_not_configured', 'org must be pinned');
+  assert.equal(evaluatePermissions(null, ORG).ok, false);
+  assert.equal(evaluatePermissions(perms(member(['robot.control.extra', 'robot.controller'])), ORG).ok, false, 'no prefix matching');
+});
+
+test('operator login: correct credentials + robot.control in the right organization -> authorized; password is never kept', async () => {
+  const t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) });
+  const st = await login(t);
+  assert.equal(st.authorized, true); assert.equal(t.op.isAuthorized(), true);
+  await t.op.assertAuthorized();
+  assert.ok(!JSON.stringify(t.op.status()).includes('jwt-1') && !JSON.stringify(t.op.status()).includes('pw-ok'), 'status leaks no token/password');
+  assert.ok(!JSON.stringify({ session: t.op.session, verified: t.op.verified }).includes('pw-ok'), 'password not retained anywhere on the object');
+  const tokenCall = t.b.calls[0]; assert.equal(tokenCall.init.headers.apikey, 'anon'); assert.equal(tokenCall.init.redirect, 'error');
+  t.op.logout();
+});
+
+test('operator login denials: not signed in, wrong password, missing permission, robot.manage only, other organization, unconfigured Supabase', async () => {
+  const none = make({ password: 'pw-ok', permissions: perms() });
+  assert.equal(none.op.isAuthorized(), false); await assert.rejects(() => none.op.assertAuthorized(), /operator_required:not_signed_in/);
+  const bad = make({ password: 'other', permissions: perms(member(['robot.control'])) });
+  await assert.rejects(() => login(bad), /operator_login_denied/); assert.equal(bad.op.isAuthorized(), false);
+  for (const [name, permissions, reason] of [['no perms', perms(member(['learning.experiment.execute'])), 'missing_robot_control'], ['robot.manage', perms(member(['robot.manage'])), 'missing_robot_control'], ['other org', perms(member(['robot.control'], OTHER)), 'wrong_organization_or_inactive']]) {
+    const t = make({ password: 'pw-ok', permissions });
+    await assert.rejects(() => login(t), new RegExp(`operator_access_denied:${reason}`), name); assert.equal(t.op.isAuthorized(), false, name); assert.equal(t.op.status().signedIn, false, `${name}: token dropped`);
+  }
+  const unconfigured = new OperatorAuth({ getConfig: () => ({ ...cfg, supabaseAnonKey: '' }), fetchImpl: async () => { throw new Error('must not call'); } });
+  await assert.rejects(() => unconfigured.login({ email: 'a@b.test', password: 'x' }), /operator_auth_not_configured/);
+  await assert.rejects(() => none.op.login({ email: 'not-an-email', password: 'x' }), /operator_credentials_invalid/);
+});
+
+test('revocation: token expiry, logout, lost permission, changed organization, rejected token and unreachable backend all remove authority (fail closed)', async () => {
+  let t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])), expiresIn: 60 }); await login(t);
+  t.clock.t += 61_000; assert.equal(t.op.isAuthorized(), false, 'expired'); await assert.rejects(() => t.op.assertAuthorized(), /operator_required/);
+
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.op.logout(); assert.equal(t.op.isAuthorized(), false); assert.deepEqual(t.revoked, ['logout']);
+
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.state.permissions = perms(member(['robot.manage'])); await assert.rejects(() => t.op.assertAuthorized(), /operator_required:missing_robot_control/); assert.equal(t.op.isAuthorized(), false); assert.deepEqual(t.revoked, ['missing_robot_control']);
+
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.state.permissions = perms(member(['robot.control'], OTHER)); await assert.rejects(() => t.op.assertAuthorized(), /wrong_organization/);
+
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.state.rejectToken = true; await assert.rejects(() => t.op.assertAuthorized(), /token_rejected/); assert.equal(t.revoked.at(-1), 'token_rejected');
+
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.state.unreachable = true; await assert.rejects(() => t.op.assertAuthorized(), /verification_unavailable/); assert.equal(t.op.isAuthorized(), false, 'a network failure never keeps authority');
+
+  // the cached view also lapses on its own if the periodic re-verification stops happening
+  t = make({ password: 'pw-ok', permissions: perms(member(['robot.control'])) }); await login(t);
+  t.clock.t += 3500; assert.equal(t.op.isAuthorized(), false, 'stale verification is not authority');
+  t.op.logout();
+});
+
+test('Operator and Student sessions are independent: the Operator token never reaches api.js, and main.js guards every LeLab entry point', () => {
+  const api = fs.readFileSync(path.join(__dirname, '..', 'api.js'), 'utf8');
+  assert.ok(!/operator/i.test(api.replace(/trustedBase/g, '')), 'api.js (Student client) knows nothing about the Operator token');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const handler = (name) => { const i = main.indexOf(`registerHandle('${name}'`); assert.ok(i > 0, name); return main.slice(i, main.indexOf('\n  registerHandle(', i + 10)); };
+  for (const name of ['lelab:start', 'lelab:arm', 'lelab:show']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, `${name} re-verifies the operator at call time`);
+  assert.match(handler('lelab:bounds'), /operatorAuth\.isAuthorized\(\)/);
+  for (const name of ['lelab:stop', 'lelab:disarm', 'lelab:hide', 'lelab:status']) assert.doesNotMatch(handler(name), /assertAuthorized/, `${name} must never be blockable`);
+  assert.match(main, /\['login', 'setupStudent', 'logout'\]\.includes\(method\)[^\n]*operatorAuth\.logout\(\)/, 'a Student sign-in/out ends any Operator session');
+  // no hardcoded credentials / service-role key
+  const src = fs.readFileSync(path.join(__dirname, '..', 'operator-auth.js'), 'utf8'); assert.doesNotMatch(src, /service[_-]?role/i);
+});
+
+test('pair config: operatorOrganizationId is optional but must be a UUID', () => {
+  const raw = { schema: 'vista.so101.pair.v1', leader: { usbSerial: 'AAAAAA1', acceptedConfigNames: ['a_leader'], calibrationDir: '/c/so_leader', calibrationSha256: 'a'.repeat(64) }, follower: { usbSerial: 'BBBBBB1', acceptedConfigNames: ['b_f'], calibrationDir: '/c/so_follower', calibrationSha256: 'b'.repeat(64) } };
+  assert.equal(parsePairConfig(raw).operatorOrganizationId, null);
+  assert.equal(parsePairConfig({ ...raw, operatorOrganizationId: ORG }).operatorOrganizationId, ORG);
+  assert.throws(() => parsePairConfig({ ...raw, operatorOrganizationId: 'school-1' }), /operator_org_invalid/);
+});

@@ -87,6 +87,10 @@ class LeLabGateway {
     }
     const decision = classifyRequest(req.method, url.pathname);
     if (decision.action === 'deny') return this._fail(res, 403, decision.reason);
+    // Anything that mutates LeLab state (robot records, port bookkeeping, motor starts) needs a currently valid Operator. Stop/finish stay open so a
+    // revoked or expired operator can always stop the robot. Reads stay open (the UI needs them to explain the refusal).
+    const isStop = req.method === 'POST' && /^\/(stop-teleoperation|stop-calibration)$/.test(url.pathname);
+    if (!isStop && (decision.action === 'gate' || (decision.action === 'allow' && decision.kind === 'write')) && !(this.hooks.operatorValid ? this.hooks.operatorValid() : false)) return this._fail(res, 403, 'operator_required');
     const backend = this.hooks.backendTarget();
     if (!backend) return this._fail(res, 503, 'lelab_not_running');
     let body = Buffer.alloc(0);

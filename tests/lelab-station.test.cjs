@@ -123,7 +123,7 @@ async function makeStation({ edgeBusy, guardMs = 500, staticDir = null, map = go
   const backend = await startFakeBackend();
   const service = { state: 'RUNNING', port: backend.port, target: () => (service.port ? { host: '127.0.0.1', port: service.port } : null), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
   const pair = parsePairConfig(rawPair()); const d = devices(map);
-  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs, requireArming: false, staticDir });
+  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs, requireArming: false, staticDir, operatorValid: () => true });
   await station.start();
   return { backend, station, service, close: async () => { await station.stop(); backend.server.close(); } };
 }
@@ -258,7 +258,7 @@ test('operator arming: LeLab auto-starting teleoperation on page load is refused
   const backend = await startFakeBackend();
   const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; } };
   let clock = 1000;
-  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), pollMs: 20, portHolders: () => [], deviceDeps: devices(goodMap), guardMs: 5000, now: () => clock });
+  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), pollMs: 20, portHolders: () => [], deviceDeps: devices(goodMap), guardMs: 5000, now: () => clock, operatorValid: () => true });
   await station.start();
   try {
     const gw = station.gateway.port; const { cookie } = await cookieFor(station);
@@ -318,7 +318,7 @@ test('calibration backup: copies working JSON with SHA-256/role/serial, never ov
   for (const opts of [{ calibrationBackupDir: null }, { calibrationBackupDir: backupRoot, backupCalibration: () => { throw new Error('calibration_backup_failed:disk_full'); } }]) {
     const backend = await startFakeBackend();
     const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING' }), start: async () => ({}), stop: async () => ({}) };
-    const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), portHolders: () => [], deviceDeps: devices(goodMap), requireArming: true, ...opts });
+    const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), portHolders: () => [], deviceDeps: devices(goodMap), requireArming: true, operatorValid: () => true, ...opts });
     await station.start(); station.armHardware();
     const { cookie } = await cookieFor(station);
     backend.state.calls.length = 0;
@@ -327,4 +327,42 @@ test('calibration backup: copies working JSON with SHA-256/role/serial, never ov
     assert.equal(backend.state.calls.includes('POST /start-calibration'), false); assert.equal(station.arbiter.owner, OWNERS.NONE); assert.equal(station.isArmed(), true);
     await station.stop(); backend.server.close();
   }
+});
+
+test('operator authorization at the gateway: without a valid Operator every mutating/motor call is refused (stop stays open); arming needs an Operator; losing it mid-run stops motion', async () => {
+  const backend = await startFakeBackend();
+  const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING' }), start: async () => ({}), stop: async () => ({}) };
+  let operator = false;
+  const alarms = [];
+  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), pollMs: 20, guardMs: 25, portHolders: () => [], deviceDeps: devices(goodMap), requireArming: true, operatorValid: () => operator, log: (e) => alarms.push(e), calibrationBackupDir: os.tmpdir(), backupCalibration: () => ({ dir: 'x', files: [] }) });
+  await station.start();
+  try {
+    const gw = station.gateway.port; const { cookie } = await cookieFor(station);
+    const post = (p, body) => req(gw, 'POST', p, { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+    backend.state.calls.length = 0;
+    // no Operator: direct gateway calls (valid cookie, i.e. bypassing the renderer) are denied before reaching LeLab
+    assert.equal((await post('/move-arm', goodBody)).status, 403);
+    assert.equal((await post('/start-calibration', { device_type: 'robot', port: '/dev/ttyACM1', config_file: 'x_new' })).status, 403);
+    assert.equal((await post('/save-robot-config', { x: 1 })).status, 403, 'configuration mutation');
+    assert.equal((await post('/save-robot-port', { x: 1 })).status, 403, 'serial port mutation');
+    assert.deepEqual(backend.state.calls, [], 'nothing reached LeLab');
+    assert.throws(() => station.armHardware(), /operator_required/);
+    assert.equal(station.status().armed, false);
+    assert.notEqual((await post('/stop-teleoperation')).status, 403, 'Stop is never blocked');
+    assert.equal((await req(gw, 'GET', '/robots', { headers: { cookie } })).status, 200, 'reads stay available');
+    assert.equal((await req(gw, 'POST', '/move-arm', { headers: { 'content-type': 'application/json' }, body: JSON.stringify(goodBody) })).status, 403, 'no cookie');
+
+    // Operator present: still needs the one-time arming
+    operator = true;
+    assert.equal((await post('/move-arm', goodBody)).status, 409); assert.match(station.status().lastRefusal.reason, /operator_arming_required/);
+    station.armHardware();
+    assert.equal((await post('/move-arm', goodBody)).status, 200); assert.equal(station.arbiter.owner, OWNERS.LELAB_TELEOP);
+    // Operator revoked while teleoperation is running -> the guard stops it and logs an alarm; no retry
+    backend.state.calls.length = 0; backend.state.teleop = true;
+    operator = false;
+    for (let i = 0; i < 40 && !backend.state.calls.includes('POST /stop-teleoperation'); i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(backend.state.calls.includes('POST /stop-teleoperation'), true, 'motion stopped after authorization loss');
+    assert.ok(station.alarms.some((a) => a.event === 'OPERATOR_AUTHORIZATION_LOST'));
+    assert.equal(station.status().armed, false);
+  } finally { await station.stop(); backend.server.close(); }
 });

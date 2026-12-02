@@ -20,7 +20,8 @@ function backendJson(target, method, path, timeoutMs = 2000) {
 }
 
 class RobotControlStation {
-  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null, calibrationBackupDir = null, backupCalibration = backupCalibrationFiles }) {
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null, calibrationBackupDir = null, backupCalibration = backupCalibrationFiles, operatorValid = () => false, operatorStatus = () => null }) {
+    this.operatorValid = operatorValid; this.operatorStatus = operatorStatus;
     this.calibrationBackupDir = calibrationBackupDir; this.backupCalibration = backupCalibration;
     this.staticDir = staticDir;
     this.requireArming = requireArming; this.armMs = armMs; this.now = now; this.armedUntil = 0;
@@ -35,7 +36,7 @@ class RobotControlStation {
     try { this.pair = this.pair || this.loadPair(); this.pairError = null; pair = { leaderSerial: this.pair.leader.usbSerial, followerSerial: this.pair.follower.usbSerial }; } catch (e) { this.pair = null; this.pairError = e.message; }
     const owner = this.arbiter.snapshot();
     return { integration: 'EMBEDDED_LOCAL_SERVICE', source: 'Hugging Face LeLab v0.1.0 (Apache-2.0, commit 9b5afae), unmodified', service: this.service.status(), alarms: this.alarms.slice(-5), gatewayReady: Boolean(this.gateway?.port),
-      pair, pairError: this.pairError, armed: this.requireArming ? this.now() < this.armedUntil : true, armedUntil: this.armedUntil || null, hardware: owner, mode: owner.owner === OWNERS.NONE ? (this.service.state === 'RUNNING' ? 'IDLE (no motor owner)' : 'DISCONNECTED') : owner.owner,
+      pair, pairError: this.pairError, armed: this.isArmed(), operator: this.operatorStatus(), armedUntil: this.armedUntil || null, hardware: owner, mode: owner.owner === OWNERS.NONE ? (this.service.state === 'RUNNING' ? 'IDLE (no motor owner)' : 'DISCONNECTED') : owner.owner,
       lastRefusal: this.lastRefusal, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
   }
 
@@ -55,7 +56,7 @@ class RobotControlStation {
   async start() {
     this.loadPair(); // refuse to start without an owner-written pair configuration
     if (!this.gateway) {
-      this.gateway = new LeLabGateway({ backendTarget: () => (this.service.state === 'RUNNING' ? this.service.target() : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok), staticDir: this.staticDir, vistaState: () => this.vistaState() });
+      this.gateway = new LeLabGateway({ backendTarget: () => (this.service.state === 'RUNNING' ? this.service.target() : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok), staticDir: this.staticDir, operatorValid: () => this.operatorValid(), vistaState: () => this.vistaState() });
       await this.gateway.listen();
     }
     try { await this.service.start(); } catch (error) { await this.gateway.close(); this.gateway = null; throw error; }
@@ -80,6 +81,13 @@ class RobotControlStation {
     const teleop = t?.json?.teleoperation_active === true, calibrating = c?.json?.calibration_active === true;
     const leased = (teleop ? this.arbiter.owner === OWNERS.LELAB_TELEOP : true) && (calibrating ? this.arbiter.owner === OWNERS.LELAB_CALIBRATION : true);
     const edge = (teleop || calibrating) ? await this.edgeBusy() : null;
+    if ((teleop || calibrating) && !this.operatorValid()) {
+      const alarm = { at: new Date().toISOString(), event: 'OPERATOR_AUTHORIZATION_LOST', teleop, calibrating };
+      this.alarms.push(alarm); this.log(alarm); this.armedUntil = 0;
+      if (teleop) await this.call(target, 'POST', '/stop-teleoperation');
+      if (calibrating) await this.call(target, 'POST', '/stop-calibration');
+      return;
+    }
     if ((teleop || calibrating) && (!leased || edge)) {
       const alarm = { at: new Date().toISOString(), event: 'UNAUTHORIZED_BACKEND_ACTIVITY', teleop, calibrating, leased, edge };
       this.alarms.push(alarm); this.log(alarm);
@@ -110,12 +118,13 @@ class RobotControlStation {
    * Explicit operator permission for ONE motor-moving start. This LeLab build starts teleoperation as soon as its Teleoperation page
    * opens (no Start button), so merely navigating must never be enough. The permission expires after armMs and is consumed by the first grant.
    */
-  armHardware() { this.armedUntil = this.now() + this.armMs; this.log({ event: 'operator_armed', ms: this.armMs }); return this.status(); }
+  armHardware() { if (!this.operatorValid()) throw new Error('operator_required'); this.armedUntil = this.now() + this.armMs; this.log({ event: 'operator_armed', ms: this.armMs }); return this.status(); }
   disarmHardware() { this.armedUntil = 0; return this.status(); }
-  isArmed() { return !this.requireArming || this.now() < this.armedUntil; }
+  isArmed() { return this.operatorValid() && (!this.requireArming || this.now() < this.armedUntil); }
 
   async _gate(gate, body) {
     const refuse = (message) => { this.lastRefusal = { at: new Date().toISOString(), gate, reason: message }; this.log({ event: 'gate_refused', gate, reason: message }); throw new Error(message); };
+    if (!this.operatorValid()) return refuse('operator_required');
     if (!this.isArmed()) return refuse('operator_arming_required');
     let pair;
     try { pair = this.pair || this.loadPair(); this.pair = pair; } catch (e) { return refuse(e.message); }
