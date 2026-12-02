@@ -23,7 +23,7 @@ class ConnectivityIsNotReadiness(unittest.TestCase):
         h = self.no_hardware(with_profile=False)
         h.transport.publish_shadow_state()
         s = last_shadow(h.client)
-        self.assertEqual(s["connection"], "online")
+        self.assertEqual(s["connection"], "connected")        # the exact value the API treats as online (never "online")
         self.assertEqual(s["runtimeKind"], "PHYSICAL_ROBOT")            # what kind of Edge this is, NOT a claim that hardware exists
         self.assertEqual(s["adapterMode"], "so101_disconnected")        # never "so101_follower"/"fake_follower" when nothing is connected
         self.assertIs(s["hardwareEnabled"], False)
@@ -55,7 +55,7 @@ class ConnectivityIsNotReadiness(unittest.TestCase):
         status = h.runtime.handle({"id": "d1", "method": "mqtt_disconnect", "params": {}})
         self.assertIs(status["connected"], False)
         s = last_shadow(h.client)
-        self.assertEqual(s["connection"], "offline")
+        self.assertEqual(s["connection"], "disconnected")
         self.assertIs(s["hardwareEnabled"], False)
         self.assertIs(s["armed"], False)
 

@@ -444,6 +444,9 @@ class MqttTransport:
         if not isinstance(runtime, dict) or required - runtime.keys():
             raise RuntimeError("Runtime Shadow status is incomplete; refusing to publish readiness.")
         runtime_kind = "MOCK_RUNTIME" if self.runtime_kind == "SIMULATION" else self.runtime_kind
+        # The Education API reads exactly "connected" as online (lab-session / physical-execution services; contract EDGE_CONTRACT_HANDOFF_20261126,
+        # same vocabulary as R1). Anything else is offline, so "online"/"offline" would make a connected Desktop Edge look permanently offline.
+        connection = {"online": "connected", "offline": "disconnected"}.get(connection, connection)
         return {"schemaVersion": 1, "connection": connection, "runtimeKind": runtime_kind,
                 **{key: runtime[key] for key in required}, "reportedAtMs": int(time.time()*1000)}
 
@@ -577,7 +580,7 @@ class MqttTransport:
         client = self.client
         if client and self.connected.is_set():
             try:
-                self.publish_status({"connection": "offline", "state": "offline", "hardwareEnabled": False})
+                self.publish_status({"connection": "disconnected", "state": "offline", "hardwareEnabled": False})
                 self._publish_shadow("offline")
             except Exception:
                 self.last_error = "Could not publish the graceful offline state."

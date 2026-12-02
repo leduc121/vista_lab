@@ -96,6 +96,12 @@ class MqttTests(unittest.TestCase):
         self.assertTrue(reported["armed"])
         self.assertTrue(reported["calibrationReady"])
 
+    def test_shadow_connection_uses_the_api_vocabulary(self):
+        self.shadow.update({"hardwareEnabled": False, "stopped": False, "activeRunId": None, "lastCommandSequence": 0, "adapterMode": "mujoco",
+                            "armed": False, "calibrationReady": False, "fault": None})
+        self.assertEqual(self.transport._reported("online")["connection"], "connected")
+        self.assertEqual(self.transport._reported("offline")["connection"], "disconnected")
+
     def test_shadow_refuses_missing_runtime_status_provider(self):
         self.transport.shadow_state = None
         with self.assertRaisesRegex(RuntimeError, "provider is required"):
@@ -233,6 +239,6 @@ class MqttTests(unittest.TestCase):
         self.assertFalse(self.transport.status()["offlineQueue"])
         shadows = [entry[1]["state"]["reported"]["connection"] for entry in client.published
                    if entry[0] == f"$aws/things/{THING}/shadow/update"]
-        self.assertEqual(shadows[-1], "offline")
+        self.assertEqual(shadows[-1], "disconnected")   # the API vocabulary (R1 uses the same): only "connected" counts as online
 
 if __name__=="__main__": unittest.main()
