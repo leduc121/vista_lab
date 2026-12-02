@@ -15,9 +15,9 @@
     "smoke:electron": "npm run build:renderer && node scripts/electron-smoke.cjs",
     "start": "npm run build:renderer && node scripts/ensure-lelab-ui.cjs && node scripts/start-electron.cjs",
     "build:edge-runtime": "node scripts/run-edge-build.cjs",
-    "dist": "npm run build:edge-runtime && npm run build:renderer && electron-builder --linux AppImage deb",
-    "dist:win": "npm run build:edge-runtime && npm run build:renderer && electron-builder --win nsis",
-    "dist:mac": "npm run build:edge-runtime && npm run build:renderer && electron-builder --mac dmg",
+    "dist": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --linux AppImage deb",
+    "dist:win": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --win nsis",
+    "dist:mac": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --mac dmg",
     "release:checksums": "node scripts/finalize-release.cjs",
     "test:installer": "bash -n install.sh && node tests/assemble-download-release.test.cjs && node scripts/validate-download-release.cjs --artifact-dir dist/phase6-candidate && bash tests/linux-installer.test.sh"
   },

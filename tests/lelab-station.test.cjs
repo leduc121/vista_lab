@@ -366,3 +366,14 @@ test('operator authorization at the gateway: without a valid Operator every muta
     assert.equal(station.status().armed, false);
   } finally { await station.stop(); backend.server.close(); }
 });
+
+test('packaging: every build path (CI workflows and npm dist scripts) builds the forked LeLab UI before electron-builder, because dist/ is git-ignored', () => {
+  const root = path.join(__dirname, '..');
+  for (const wf of ['native-build.yml', 'desktop-release-draft.yml']) {
+    const text = fs.readFileSync(path.join(root, '.github', 'workflows', wf), 'utf8');
+    const ui = text.indexOf('npm run build:lelab-ui'), pack = text.indexOf('electron-builder');
+    assert.ok(ui > 0 && ui < pack, `${wf} must run build:lelab-ui before electron-builder`);
+  }
+  const scripts = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts;
+  for (const k of ['dist', 'dist:win', 'dist:mac']) assert.match(scripts[k], /build:lelab-ui.*electron-builder/, k);
+});
