@@ -123,7 +123,7 @@ async function makeStation({ edgeBusy, guardMs = 500 } = {}) {
   const backend = await startFakeBackend();
   const service = { state: 'RUNNING', port: backend.port, target: () => (service.port ? { host: '127.0.0.1', port: service.port } : null), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
   const pair = parsePairConfig(rawPair()); const d = devices(goodMap);
-  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs });
+  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d, guardMs, requireArming: false });
   await station.start();
   return { backend, station, service, close: async () => { await station.stop(); backend.server.close(); } };
 }
@@ -252,4 +252,24 @@ test('unreachable backend status never grants or silently drops a lease on its o
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(t.station.arbiter.owner, OWNERS.LELAB_TELEOP, 'lease kept until LeLab reports inactive or the service exits');
   } finally { await t.close(); }
+});
+
+test('operator arming: LeLab auto-starting teleoperation on page load is refused until the operator arms; permission is one-shot and expires', async () => {
+  const backend = await startFakeBackend();
+  const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; } };
+  let clock = 1000;
+  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), pollMs: 20, portHolders: () => [], deviceDeps: devices(goodMap), guardMs: 5000, now: () => clock });
+  await station.start();
+  try {
+    const gw = station.gateway.port; const { cookie } = await cookieFor(station);
+    const post = () => req(gw, 'POST', '/move-arm', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(goodBody) });
+    backend.state.calls.length = 0;
+    assert.equal((await post()).status, 409); assert.equal(backend.state.calls.includes('POST /move-arm'), false, 'unarmed start never reaches LeLab');
+    assert.match(station.status().lastRefusal.reason, /operator_arming_required/); assert.equal(station.status().armed, false);
+    station.armHardware(); assert.equal(station.status().armed, true);
+    clock += 61000; assert.equal((await post()).status, 409, 'permission expires'); assert.equal(station.status().armed, false);
+    station.armHardware();
+    assert.equal((await post()).status, 200); assert.equal(backend.state.calls.includes('POST /move-arm'), true);
+    assert.equal(station.status().armed, false, 'consumed by the first grant');
+  } finally { await station.stop(); backend.server.close(); }
 });

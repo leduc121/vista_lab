@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   edgeDiagnostics: () => ipcRenderer.invoke('edge:diagnostics'),
   lelabStatus: () => ipcRenderer.invoke('lelab:status'),
   lelabStart: (confirmed) => ipcRenderer.invoke('lelab:start', confirmed),
+  lelabArm: (confirmed) => ipcRenderer.invoke('lelab:arm', confirmed),
+  lelabDisarm: () => ipcRenderer.invoke('lelab:disarm'),
   lelabShow: (bounds) => ipcRenderer.invoke('lelab:show', bounds),
   lelabBounds: (bounds) => ipcRenderer.invoke('lelab:bounds', bounds),
   lelabHide: () => ipcRenderer.invoke('lelab:hide'),

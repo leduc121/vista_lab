@@ -502,6 +502,12 @@ app.whenReady().then(() => {
     const started = await robotStation.start();
     return started.status;
   });
+  registerHandle('lelab:arm', (confirmed) => {
+    requireLocalSession();
+    if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng của người vận hành trước khi cho phép LeLab điều khiển motor.');
+    return robotStation.armHardware();
+  });
+  registerHandle('lelab:disarm', () => robotStation.disarmHardware());
   registerHandle('lelab:show', (bounds) => { attachLeLabView(bounds); return { shown: true }; });
   registerHandle('lelab:bounds', (bounds) => { if (lelabView) lelabView.setBounds(clampBounds(bounds)); return { ok: true }; });
   registerHandle('lelab:hide', () => { detachLeLabView(); return { shown: false }; });

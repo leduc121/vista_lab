@@ -1639,6 +1639,11 @@ button.btn-row-action:disabled {
 .station-state.is-neutral { color:var(--muted); }
 .safety-dashboard-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
 .safety-dashboard-actions .danger-action { min-height:38px; }
+/* Robot Control Station: compact status so the embedded LeLab view gets most of the window height. */
+.station-status-compact { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 24px; margin-top:8px; }
+.station-status-compact .station-status-row { grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; padding:8px 4px; }
+.station-status-compact .station-status-row small { grid-column:1 / -1; font-size:11px; }
+@media (max-width:1100px) { .station-status-compact { grid-template-columns:1fr; } }
 @media (max-width:700px) { .station-status-row { grid-template-columns:1fr; gap:8px; } .station-state { justify-self:start; text-align:left; } }
 .setup-state-panel { display:flex; align-items:flex-start; gap:12px; padding:12px 14px; border-radius:10px; background:#172021; }
 .setup-state-panel p,.setup-controls p { margin:0; color:var(--muted); font-size:13px; line-height:1.5; }
