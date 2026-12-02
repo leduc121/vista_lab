@@ -13,6 +13,7 @@ const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
 const { RecordingManager } = require('./recording-manager');
+const { assertMayConnect, connectivityFacts } = require('./iot-policy');
 const { PolicyActionRecorder } = require('./policy-action-recorder');
 
 const defaults = {
@@ -72,6 +73,9 @@ let config;
 let client;
 let mainWindow;
 let activeDraftOwner = null;
+// MQTT connectivity is OFF at every start. It is switched on only by an explicit local confirmation (IPC iot:runtime-connect), only when the
+// operator launched the app with VISTA_IOT_ENABLED=true, and it is never saved to disk. It does not arm, enable torque or authorize motion.
+let iotOptIn = false;
 const edgeRuntime = new EdgeRobotRuntime();
 let edgeSupervisor;
 let deviceProvisioning;
@@ -167,7 +171,7 @@ app.whenReady().then(() => {
     deviceMappings: config.deviceMappings,
     educationApi: config.educationApi,
     deviceProvisioningEnabled: config.deviceProvisioningEnabled,
-    iot: { endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName, robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: false },
+    iot: { endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName, robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: iotOptIn },
     twinWsUrl: config.twinWsUrl,
     twinWsConfigurationError: config.twinWsConfigurationError,
     twinWsManagedByEnvironment: Boolean(process.env.VISTA_TWIN_WS_URL),
@@ -239,6 +243,7 @@ app.whenReady().then(() => {
       config.roboticsPython = python; config.roboticsSource = source;
     }
     await edgeSupervisor.stop();
+    iotOptIn = false; // the Edge process (and its MQTT session) is gone: connectivity must be re-enabled explicitly
     edgeSupervisor.runtimeProfile = profile;
     edgeSupervisor.roboticsPython = config.roboticsPython;
     edgeSupervisor.roboticsSource = config.roboticsSource;
@@ -479,7 +484,7 @@ app.whenReady().then(() => {
     if (certificateReady) {
       try {
         runtimeStatus = await edgeSupervisor.request('mqtt_status');
-        if (!runtimeStatus.initialized) {
+        if (iotOptIn && !runtimeStatus.initialized) {
           await edgeSupervisor.request('mqtt_initialize', {
             host: config.iot.endpoint, thingName: config.iot.thingName, robotId: config.iot.robotId,
             caFile: config.iot.caPath, certFile: config.iot.certificatePath, keyFile: config.iot.privateKeyPath,
@@ -490,9 +495,13 @@ app.whenReady().then(() => {
         }
       } catch (error) { runtimeStatus = { initialized: false, connected: false, error: error.message }; }
     }
+    let physical = null;
+    try { physical = await edgeSupervisor.request('physical_status'); } catch { physical = null; }
+    const envEnabled = process.env.VISTA_IOT_ENABLED === 'true';
     return {
     endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName,
-    robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: false,
+    robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: iotOptIn, policyEnabled: envEnabled,
+    facts: connectivityFacts({ envEnabled, optedIn: iotOptIn, certificateReady, mqtt: runtimeStatus, physical }),
     certificateReady, runtime: runtimeStatus,
     caFile: config.iot.caPath ? path.basename(config.iot.caPath) : null,
     certificateFile: config.iot.certificatePath ? path.basename(config.iot.certificatePath) : null,
@@ -501,14 +510,27 @@ app.whenReady().then(() => {
     };
   };
   registerHandle('iot:status', iotProvisioningStatus);
-  registerHandle('iot:runtime-connect', async () => {
-    requireLocalSession();
-    if (config.iot.enabled !== true || process.env.VISTA_IOT_ENABLED !== 'true') throw new Error('Production MQTT is disabled by operator policy.');
-    const status = await iotProvisioningStatus();
-    if (!status.certificateReady) throw new Error('Provision valid externally issued IoT certificates before connecting.');
-    return edgeSupervisor.request('mqtt_connect');
+  registerHandle('iot:runtime-connect', async (request) => {
+    // Explicit, per-connection opt-in. Deny by default: operator policy (env) + local session + confirmation + credentials.
+    const before = await iotProvisioningStatus();
+    assertMayConnect({ envEnabled: process.env.VISTA_IOT_ENABLED === 'true', confirmed: request?.confirmed === true,
+      certificateReady: before.certificateReady, localSession: (() => { try { requireLocalSession(); return true; } catch { return false; } })() });
+    iotOptIn = true;
+    try {
+      await iotProvisioningStatus(); // initializes the transport now that the operator opted in (it does not connect)
+      const result = await edgeSupervisor.request('mqtt_connect');
+      return { ...(await iotProvisioningStatus()), connectResult: result };
+    } catch (error) {
+      iotOptIn = false;
+      try { await edgeSupervisor.request('mqtt_disconnect', {}, 1500); } catch {}
+      throw error;
+    }
   });
-  registerHandle('iot:runtime-disconnect', async () => edgeSupervisor.request('mqtt_disconnect'));
+  registerHandle('iot:runtime-disconnect', async () => {
+    requireLocalSession();
+    try { await edgeSupervisor.request('mqtt_disconnect'); } finally { iotOptIn = false; }
+    return iotProvisioningStatus();
+  });
   registerHandle('iot:select-file', async (kind) => {
     const key = { ca: 'caPath', certificate: 'certificatePath', privateKey: 'privateKeyPath' }[kind];
     if (!key) throw new Error('Select a supported certificate file role.');

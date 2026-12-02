@@ -72,7 +72,8 @@ class RuntimeTests(unittest.TestCase):
 
         self.runtime._mqtt_config = {"runtimeKind": "PHYSICAL_ROBOT"}
         physical = self.runtime._mqtt_shadow_state()
-        self.assertEqual(physical["adapterMode"], "so101_follower")
+        # No follower is connected in this runtime: the Shadow must not claim a declared physical adapter mode ("so101_follower").
+        self.assertEqual(physical["adapterMode"], "so101_disconnected")
         self.assertFalse(physical["hardwareEnabled"])
         self.assertFalse(physical["calibrationReady"])
         self.assertIsNone(physical["fault"])

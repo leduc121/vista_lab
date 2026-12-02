@@ -404,7 +404,9 @@ class EdgeRuntime:
             "stopped": self._mqtt_active_run_id is None and not executing,
             "activeRunId": self._mqtt_active_run_id,
             "lastCommandSequence": self._mqtt_last_command_sequence,
-            "adapterMode": ("fake_follower" if fake else physical.get("adapterMode", "so101_follower")) if physical_mode else "mujoco",
+            # Honest adapter mode: a follower that is not connected is NOT reported as "so101_follower" (a declared physical mode), so a Shadow that
+            # only says "the Desktop Edge is online" can never be mistaken for "a physical SO-101 is present".
+            "adapterMode": (("fake_follower" if fake else (physical.get("adapterMode", "so101_follower") if physical.get("connected") else "so101_disconnected"))) if physical_mode else "mujoco",
             # armed means: a person armed THIS follower on this machine and the arming has not expired; never inferred from a lease
             "armed": bool(safety.get("armed")) if physical_mode else safety.get("state") in {"ARMED", "EXECUTING"},
             "calibrationReady": bool(readiness and not readiness["reasons"]) if physical_mode else bool(safety.get("calibrationReady")),

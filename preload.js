@@ -67,7 +67,7 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   refreshDeviceProvisioning: () => ipcRenderer.invoke('provisioning:refresh'),
   iotProvisioningStatus: () => ipcRenderer.invoke('iot:status'),
   selectIotCredential: (kind) => ipcRenderer.invoke('iot:select-file', kind),
-  connectIotRuntime: () => ipcRenderer.invoke('iot:runtime-connect'),
+  connectIotRuntime: (confirmed) => ipcRenderer.invoke('iot:runtime-connect', { confirmed: confirmed === true }),
   disconnectIotRuntime: () => ipcRenderer.invoke('iot:runtime-disconnect'),
   openExperimentEvidence: (experimentId, artifactId) => ipcRenderer.invoke('evidence:open', experimentId, artifactId),
   runSimulation: (attemptId, command, confirmation) => ipcRenderer.invoke('edge:simulate', attemptId, command, confirmation),

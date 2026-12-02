@@ -1055,7 +1055,7 @@ async function setupWizardView() {
       setupCard('MuJoCo simulation', health.simulation?.available ? 'READY' : (driver('mujoco') === 'READY' ? 'ACTION REQUIRED' : 'BLOCKED'), health.simulation?.available ? `MuJoCo ${health.simulation.engine} · ${health.simulation.model} · mô hình sáu khớp đã xác thực.` : (health.simulation?.error || 'MuJoCo chưa có trong Edge Runtime này. Schematic không được xem là mô phỏng vật lý.')),
       setupCard('Device provisioning', provisioning?.state === 'ACTIVE' ? 'READY' : (provisioning?.state === 'KEY_READY' ? 'ACTION REQUIRED' : 'NOT PROVISIONED'),
         provisioning?.state === 'ACTIVE' ? `Backend xác nhận ACTIVE · ${provisioning.deviceId} · SHA-256 ${provisioning.fingerprint?.slice(0, 16) || 'n/a'}…` : (provisioning?.state === 'KEY_READY' ? `Khóa Ed25519 được mã hoá trong kho hệ điều hành · SHA-256 ${provisioning.fingerprint?.slice(0, 16) || 'n/a'}… Nhập mã dùng một lần do quản trị viên VISTA cấp.` : 'Tạo khóa cục bộ, sau đó nhập mã enrollment dùng một lần do quản trị viên VISTA cấp.')),
-      setupCard('MQTT connectivity', 'BLOCKED', 'Cần provisioning và chứng thư AWS IoT; không kết nối Production AWS.'),
+      setupCard('MQTT connectivity', 'DISABLED', 'Mặc định TẮT. Chỉ bật theo xác nhận rõ ràng trong Cài đặt (cần VISTA_IOT_ENABLED=true khi khởi động). Kết nối không có nghĩa robot sẵn sàng.'),
       setupCard('Final readiness', robotStatus?.connected && robotStatus.calibrated ? 'SIMULATION ONLY' : 'SIMULATION ONLY', 'Chỉ simulation được phép. Chuyển động vật lý bị tắt trong driver.')
     );
     if (notice) rows.prepend(h('p', { class: 'setup-notice', role: 'status' }, notice));
@@ -1175,9 +1175,38 @@ async function settingsView() {
     const iotState = h('p', { class: 'faint', role: 'status', 'aria-live': 'polite' });
     renderIot();
     const updateIotState = () => { iotState.textContent = iot.certificateReady
-      ? 'Credential files are present; MQTT remains disabled. The key stays on disk and only its file reference is shown here.'
+      ? 'Credential files are present. MQTT stays disabled until the operator confirms below. The key stays on disk and only its file reference is shown here.'
       : 'BLOCKED · chưa đủ CA/certificate/private key do chủ dự án cấp. MQTT chưa kết nối.'; };
     updateIotState();
+    const iotFactsBox = h('div', { class: 'station-status-list', role: 'list' });
+    const iotMessage = h('p', { class: 'faint', role: 'status', 'aria-live': 'polite' });
+    const iotConfirm = h('input', { type: 'checkbox', id: 'iot-connect-confirm' });
+    const iotConnect = h('button', { class: 'primary', disabled: true, onclick: async () => {
+      iotConnect.disabled = true; iotMessage.textContent = 'Đang kết nối AWS IoT (chỉ trạng thái, không điều khiển robot)…';
+      try { iot = await bridge.connectIotRuntime(iotConfirm.checked); iotMessage.textContent = 'Đã kết nối MQTT. Robot KHÔNG tự động sẵn sàng: xem bốn trạng thái bên trên.'; }
+      catch (error) { iotMessage.textContent = `Không kết nối: ${error.message}`; }
+      iotConfirm.checked = false; renderFacts();
+    } }, 'Kết nối AWS IoT');
+    const iotDisconnect = h('button', { class: 'ghost', onclick: async () => {
+      try { iot = await bridge.disconnectIotRuntime(); iotMessage.textContent = 'Đã ngắt kết nối. Shadow được cập nhật offline.'; }
+      catch (error) { iotMessage.textContent = `Không ngắt được: ${error.message}`; }
+      renderFacts();
+    } }, 'Ngắt kết nối');
+    const renderFacts = () => {
+      const f = iot.facts || {};
+      const mc = f.mqttConnectivity || { state: 'DISABLED', connected: false };
+      const yn = (v) => (v ? 'YES' : 'NO');
+      const row = (label, value, detail) => h('section', { class: 'station-status-row', role: 'listitem' }, h('div', {}, h('h2', {}, label), h('p', {}, detail)), h('span', { class: 'station-state is-neutral' }, value));
+      iotFactsBox.replaceChildren(
+        row('1 · MQTT connectivity', mc.state, mc.policyEnabled ? 'Chính sách vận hành: VISTA_IOT_ENABLED=true.' : 'VISTA_IOT_ENABLED chưa đặt khi khởi động: kết nối bị khóa theo chính sách vận hành.'),
+        row('2 · Hardware detected', yn(f.hardwareDetected), 'Một SO-101 follower thật đã kết nối vào Edge Runtime (follower giả không tính).'),
+        row('3 · Hardware commissioned', yn(f.hardwareCommissioned), 'Profile cơ khí đã xác minh, calibration khớp, không lỗi.'),
+        row('4 · Physical execution authorized', yn(f.physicalExecutionAuthorized), 'Người vận hành đã arm follower này tại máy (còn hạn) và MQTT đang kết nối.'));
+      iotConnect.disabled = !(iot.policyEnabled && iot.certificateReady && iotConfirm.checked && !mc.connected);
+      iotDisconnect.disabled = !(mc.connected || mc.optedIn);
+    };
+    iotConfirm.onchange = renderFacts;
+    renderFacts();
     const cloudRows = h('div', { class: 'station-status-list', role: 'list' }, h('p', { class: 'robot-meta' }, 'Đang kiểm tra API và runtime…'));
     const refreshCloud = async () => {
       const rows = [];
@@ -1191,7 +1220,8 @@ async function settingsView() {
       } catch (error) { rows.push(['Robot entitlement', 'UNVERIFIED', error.message]); }
       try { const diag = await bridge.edgeDiagnostics(); rows.push(['Runtime readiness', diag.state || 'UNVERIFIED', diag.error || `Local Edge ${diag.health?.version || 'unavailable'}`]); }
       catch (error) { rows.push(['Runtime readiness', 'UNVERIFIED', error.message]); }
-      rows.push(['AWS IoT connection', 'DISABLED', 'VISTA_IOT_ENABLED is not set; production dispatch remains OFF.']);
+      try { iot = await bridge.iotProvisioningStatus(); } catch {}
+      { const mc = iot.facts?.mqttConnectivity; rows.push(['AWS IoT connection', mc?.state || 'DISABLED', mc?.connected ? 'MQTT connected (connectivity only; not hardware readiness).' : (mc?.policyEnabled ? 'Chưa kết nối; cần xác nhận của người vận hành.' : 'VISTA_IOT_ENABLED is not set; production dispatch remains OFF.')]); }
       rows.push(['Certificate status', iot.certificateReady ? 'FILES PRESENT · NOT VERIFIED' : 'MISSING', 'File presence does not establish certificate validity or AWS attachment.']);
       rows.push(['Last heartbeat / command / acknowledgement', 'NOT AVAILABLE', 'No connected device session or MQTT event has been verified.']);
       cloudRows.replaceChildren(...rows.map(([label, stateText, detail]) => h('section', { class: 'station-status-row', role: 'listitem' }, h('div', {}, h('h2', {}, label), h('p', {}, detail)), h('span', { class: 'station-state is-neutral' }, stateText))));
@@ -1217,8 +1247,12 @@ async function settingsView() {
         h('p', {}, `${iot.endpoint}:${iot.port} · Thing ${iot.thingName}`),
         h('p', { class: 'faint' }, `Database robot UUID ${iot.robotId} · ${iot.topicPrefix}/{robotId}/[commands|ack|status|telemetry]`),
         iotFiles, iotState,
-        h('p', { class: 'faint' }, 'Mutual TLS · QoS 1 · production dispatch OFF. Desktop không tạo certificate, không dùng AWS access key, không gửi message thử nghiệm.'),
-        h('p', { class: 'faint' }, 'MQTT chưa được kết nối cho đến khi có certificate và tích hợp runtime qua safety gate được chấp nhận trên môi trường cô lập.')),
+        h('p', { class: 'faint' }, 'Mutual TLS · QoS 1 · Desktop không tạo certificate, không dùng AWS access key, không gửi message thử nghiệm.'),
+        h('h2', {}, 'Kết nối AWS IoT (opt-in, chỉ báo trạng thái)'),
+        h('p', { class: 'faint' }, 'Mặc định TẮT và không tự kết nối khi khởi động. Kết nối chỉ báo trạng thái Edge; nó không arm robot, không bật torque và không cho phép lệnh chuyển động (các cổng M1–M6 vẫn áp dụng riêng).'),
+        iotFactsBox,
+        h('label', { class: 'robot-consent' }, iotConfirm, 'Tôi là người vận hành tại máy này và xác nhận kết nối Desktop tới AWS IoT cho một phiên (không lưu lại).'),
+        h('div', { class: 'button-row' }, iotConnect, iotDisconnect), iotMessage),
       h('section', { class: 'detail-panel', 'aria-label': 'Cloud connection diagnostics' },
         h('h2', {}, 'Cloud connection diagnostics'),
         h('button', { class: 'ghost', onclick: refreshCloud }, 'Làm mới trạng thái'), cloudRows),
