@@ -26,6 +26,12 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
   edgeDiagnostics: () => ipcRenderer.invoke('edge:diagnostics'),
+  lelabStatus: () => ipcRenderer.invoke('lelab:status'),
+  lelabStart: (confirmed) => ipcRenderer.invoke('lelab:start', confirmed),
+  lelabShow: (bounds) => ipcRenderer.invoke('lelab:show', bounds),
+  lelabBounds: (bounds) => ipcRenderer.invoke('lelab:bounds', bounds),
+  lelabHide: () => ipcRenderer.invoke('lelab:hide'),
+  lelabStop: () => ipcRenderer.invoke('lelab:stop'),
   selectRoboticsPython: () => ipcRenderer.invoke('runtime:select-python'),
   selectRoboticsSource: () => ipcRenderer.invoke('runtime:select-source'),
   setRuntimeProfile: (profile) => ipcRenderer.invoke('runtime:profile', profile),

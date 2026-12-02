@@ -1,0 +1,104 @@
+'use strict';
+/**
+ * VISTA Robot Control Station controller: managed LeLab service + guarded gateway + exclusive hardware ownership.
+ * Opening this screen never touches a motor: the service only serves the UI. Motors move only after the operator presses LeLab's own Start
+ * button AND the request passes pair validation (serials, calibration hashes, no other process on the ports) AND the arbiter grants the lease.
+ */
+const http = require('node:http');
+const { LeLabGateway } = require('./lelab-gateway');
+const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders } = require('./lelab-policy');
+
+function backendJson(port, method, path, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path, timeout: timeoutMs, headers: method === 'POST' ? { 'content-type': 'application/json', 'content-length': 0 } : {} }, (res) => {
+      const chunks = []; res.on('data', (c) => chunks.push(c));
+      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }); } catch { resolve({ status: res.statusCode, json: {} }); } });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); }); req.on('error', () => resolve(null)); req.end();
+  });
+}
+
+class RobotControlStation {
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, log = () => {}, deviceDeps = {} }) {
+    this.deviceDeps = deviceDeps;
+    this.service = service; this.loadPair = loadPair; this.edgeBusy = edgeBusy; this.arbiter = arbiter; this.portHolders = portHolders; this.call = call; this.pollMs = pollMs; this.log = log;
+    this.gateway = null; this.pair = null; this.pairError = null; this.lastRefusal = null; this.timer = null; this.lastGate = null;
+    service.onExit = () => { this._releaseLeLab(); this.log({ event: 'lelab_exited' }); };
+  }
+
+  status() {
+    let pair = null;
+    try { this.pair = this.pair || this.loadPair(); this.pairError = null; pair = { leaderSerial: this.pair.leader.usbSerial, followerSerial: this.pair.follower.usbSerial }; } catch (e) { this.pair = null; this.pairError = e.message; }
+    const owner = this.arbiter.snapshot();
+    return { integration: 'EMBEDDED_LOCAL_SERVICE', source: 'Hugging Face LeLab v0.1.0 (Apache-2.0, commit 9b5afae), unmodified', service: this.service.status(), gatewayReady: Boolean(this.gateway?.port),
+      pair, pairError: this.pairError, hardware: owner, mode: owner.owner === OWNERS.NONE ? (this.service.state === 'RUNNING' ? 'IDLE (no motor owner)' : 'DISCONNECTED') : owner.owner,
+      lastRefusal: this.lastRefusal, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
+  }
+
+  /** Throws when LeLab currently owns the arms; the Edge runtime calls this before connecting, arming or running a lesson. */
+  assertEdgeMayUseHardware() {
+    if (this.arbiter.owner === OWNERS.LELAB_TELEOP || this.arbiter.owner === OWNERS.LELAB_CALIBRATION) throw new Error(`Robot Control Station đang giữ robot (${this.arbiter.owner}). Dừng và ngắt kết nối trước khi chạy bài thực hành vật lý.`);
+  }
+
+  async start() {
+    this.loadPair(); // refuse to start without an owner-written pair configuration
+    if (!this.gateway) {
+      this.gateway = new LeLabGateway({ backendPort: () => (this.service.state === 'RUNNING' ? this.service.port : null), onGate: (g, b) => this._gate(g, b), onSettled: (g, ok) => this._settled(g, ok) });
+      await this.gateway.listen();
+    }
+    try { await this.service.start(); } catch (error) { await this.gateway.close(); this.gateway = null; throw error; }
+    return { url: this.gateway.entryUrl(), origin: this.gateway.origin(), status: this.status() };
+  }
+  entryUrl() { return this.gateway && this.service.state === 'RUNNING' ? this.gateway.entryUrl() : null; }
+  origin() { return this.gateway?.origin() || null; }
+
+  async stop() {
+    await this._stopMotion();
+    await this.service.stop();
+    this._releaseLeLab();
+    if (this.gateway) { await this.gateway.close(); this.gateway = null; }
+    return this.status();
+  }
+  /** Best effort: ask LeLab to stop teleoperation/calibration (LeLab then disables torque — the follower is no longer held). */
+  async _stopMotion() {
+    const port = this.service.port;
+    if (!port || this.service.state !== 'RUNNING') return;
+    if (this.arbiter.owner === OWNERS.LELAB_TELEOP) await this.call(port, 'POST', '/stop-teleoperation');
+    if (this.arbiter.owner === OWNERS.LELAB_CALIBRATION) await this.call(port, 'POST', '/stop-calibration');
+  }
+
+  async _gate(gate, body) {
+    const refuse = (message) => { this.lastRefusal = { at: new Date().toISOString(), gate, reason: message }; this.log({ event: 'gate_refused', gate, reason: message }); throw new Error(message); };
+    let pair;
+    try { pair = this.pair || this.loadPair(); this.pair = pair; } catch (e) { return refuse(e.message); }
+    const reason = await this.edgeBusy();
+    if (reason) return refuse(`edge_runtime_busy:${reason}`);
+    try {
+      const facts = gate === 'teleoperation' ? validateTeleopRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders }) : validateCalibrationRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders });
+      this.arbiter.acquire(gate === 'teleoperation' ? OWNERS.LELAB_TELEOP : OWNERS.LELAB_CALIBRATION, gate);
+      this.lastGate = { gate, at: new Date().toISOString(), facts };
+      this.log({ event: 'gate_granted', gate, facts });
+      this._startMonitor();
+    } catch (e) { return refuse(e.message); }
+  }
+  _settled(gate, ok) { if (!ok) this._releaseLeLab(); }
+  _releaseLeLab() { this.arbiter.release(OWNERS.LELAB_TELEOP); this.arbiter.release(OWNERS.LELAB_CALIBRATION); if (this.timer) { clearInterval(this.timer); this.timer = null; } }
+  _startMonitor() {
+    if (this.timer) return;
+    let grace = 3; // the start request may still be in flight; give LeLab a few polls to report "active"
+    this.timer = setInterval(async () => {
+      const port = this.service.port;
+      if (!port || this.service.state !== 'RUNNING') return this._releaseLeLab();
+      const owner = this.arbiter.owner;
+      const path = owner === OWNERS.LELAB_TELEOP ? '/teleoperation-status' : owner === OWNERS.LELAB_CALIBRATION ? '/calibration-status' : null;
+      if (!path) return this._releaseLeLab();
+      const r = await this.call(port, 'GET', path);
+      const active = owner === OWNERS.LELAB_TELEOP ? r?.json?.teleoperation_active : r?.json?.calibration_active;
+      if (r && active === false) { if (grace > 0) { grace -= 1; return; } this._releaseLeLab(); this.log({ event: 'lease_released', owner }); }
+      else if (active === true) grace = 0;
+    }, this.pollMs);
+    this.timer.unref?.();
+  }
+}
+
+module.exports = { RobotControlStation, backendJson };

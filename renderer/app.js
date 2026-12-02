@@ -444,6 +444,7 @@ function shell() {
     ['records', 'Recordings & Evidence'],
     ['history', 'Lịch sử thực nghiệm'],
     ['robot', 'Kết nối & hiệu chuẩn SO-101'],
+    ['station', 'Robot Control Station'],
     ['setup', 'Thiết lập thiết bị'],
     ['settings', 'Cài đặt']
   ];
@@ -518,6 +519,9 @@ function shell() {
     } else if (k === 'setup') {
       sidebarCoursesEl.hidden = true;
       setupWizardView();
+    } else if (k === 'station') {
+      sidebarCoursesEl.hidden = true;
+      robotControlStationView();
     } else if (k === 'robot') {
       sidebarCoursesEl.hidden = true;
       robotStationView();
@@ -585,6 +589,66 @@ async function dashboardView() {
         h('button', { class: 'ghost', onclick: dashboardView }, 'Làm mới'))),
     table,
     h('p', { class: 'robot-meta' }, `Runtime kind: ${runtimeKind} · physical motion disabled · diagnostics refreshed ${new Date().toLocaleTimeString()}`)));
+}
+
+
+/* ==========================================================================
+   Robot Control Station — embedded Hugging Face LeLab (Apache-2.0, commit 9b5afae, unmodified) behind the VISTA Desktop gateway.
+   Opening this screen never moves a motor. The embedded view is a separate sandboxed WebContents; the main process validates every
+   motor-moving request (serials, calibration hashes, exclusive ownership) before LeLab sees it.
+   ========================================================================== */
+async function robotControlStationView() {
+  let status = null, notice = '', busy = false;
+  const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:420px;border:1px solid var(--line,#333);border-radius:8px;background:#0b0b0b;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
+  const rect = () => { const r = mount.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
+  const modeLabel = () => {
+    const mode = status?.mode || 'DISCONNECTED';
+    return mode === 'MANUAL_TELEOPERATION' ? 'MANUAL TELEOPERATION · LIVE HARDWARE' : mode === 'CALIBRATION' ? 'CALIBRATION · LIVE HARDWARE' : mode.startsWith('IDLE') ? 'IDLE · no motor owner' : 'DISCONNECTED';
+  };
+  const row = (label, value, detail = '') => h('div', { class: 'station-status-row', role: 'listitem' }, h('strong', {}, label), h('span', {}, value), detail ? h('small', { class: 'faint' }, detail) : '');
+  const noticeEl = h('div', { class: 'faint', 'aria-live': 'polite' });
+  const panel = h('div', { class: 'station-status-list', role: 'list' });
+  const startBtn = h('button', { class: 'primary', onclick: async () => {
+    if (busy) return; busy = true; render();
+    try {
+      status = await bridge.lelabStart(true);
+      await bridge.lelabShow(rect()); mount.replaceChildren(); notice = 'LeLab đã sẵn sàng. Chưa có motor nào được bật.';
+    } catch (error) { notice = `Không khởi động được: ${error.message}`; }
+    busy = false; await refresh();
+  } }, 'Khởi động Robot Control Station (không điều khiển motor)');
+  const stopBtn = h('button', { class: 'ghost', onclick: async () => {
+    if (busy) return; busy = true; render();
+    try { status = await bridge.lelabStop(); mount.replaceChildren('Đã dừng.'); notice = 'Đã dừng LeLab và giải phóng cổng serial. Nếu teleoperation đang chạy, torque Follower đã tắt (arm có thể sụp xuống).'; } catch (error) { notice = `Lỗi khi dừng: ${error.message}`; }
+    busy = false; await refresh();
+  } }, 'Dừng & ngắt kết nối');
+  function render() {
+    const svc = status?.service;
+    panel.replaceChildren(
+      row('Chế độ', modeLabel(), 'MANUAL TELEOPERATION, PHYSICAL LESSON EXECUTION, SIMULATION và DISCONNECTED không bao giờ chạy cùng lúc.'),
+      row('LeLab service', svc ? `${svc.state}${svc.port ? ' · loopback' : ''}` : 'STOPPED', status?.source || ''),
+      row('Cấu hình cặp SO-101', status?.pair ? 'ĐÃ CẤU HÌNH' : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : 'Cần so101-pair.json do owner tạo.'),
+      row('Quyền điều khiển robot', status?.hardware?.owner || 'NONE', status?.hardware?.since ? `từ ${status.hardware.since}` : ''),
+      row('Từ chối gần nhất', status?.lastRefusal ? `${status.lastRefusal.gate}: ${status.lastRefusal.reason}` : 'không có'),
+      row('Camera', 'NOT CONNECTED', 'Thiếu camera không phải lỗi hệ thống.')
+    );
+    startBtn.disabled = busy || svc?.state === 'RUNNING' || svc?.state === 'STARTING';
+    stopBtn.disabled = busy || !svc || svc.state === 'STOPPED';
+    noticeEl.textContent = notice;
+    titleMode.textContent = modeLabel();
+  }
+  const titleMode = h('span', { class: 'mode-label' }, 'DISCONNECTED');
+  async function refresh() { try { status = await bridge.lelabStatus(); } catch (error) { notice = error.message; } render(); }
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container', style: 'display:flex;flex-direction:column;gap:12px;height:100%' },
+    h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'Robot Control Station'), h('div', { class: 'view-subline' }, 'Calibration · Teleoperation · 3D viewer · Camera — Hugging Face LeLab (Apache-2.0) tích hợp trong VISTA Desktop')), titleMode),
+    h('div', { class: 'faint' }, 'An toàn: nút Start trong LeLab bật torque Follower ngay. Đặt Leader và Follower cùng tư thế giữa trước khi bắt đầu, có người giám sát và sẵn sàng cắt nguồn motor Follower (dừng khẩn cấp). Không dùng đồng thời với bài thực hành vật lý của VISTA.'),
+    h('div', { style: 'display:flex;gap:8px' }, startBtn, stopBtn), noticeEl, panel, mount));
+  const relayout = () => { if (status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
+  window.addEventListener('resize', relayout);
+  const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(relayout) : null; observer?.observe(mount);
+  timers.push(() => { window.removeEventListener('resize', relayout); observer?.disconnect(); bridge.lelabHide().catch(() => {}); });
+  await refresh();
+  if (status?.service?.state === 'RUNNING') { await bridge.lelabShow(rect()).catch((error) => { notice = error.message; }); mount.replaceChildren(); }
+  every(refresh, 1500);
 }
 
 async function robotStationView() {

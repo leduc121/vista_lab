@@ -1,0 +1,199 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { classifyRequest, parsePairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders } = require('../lelab-policy');
+const { LeLabService } = require('../lelab-service');
+const { RobotControlStation } = require('../lelab-station');
+
+const SHA_L = 'a'.repeat(64), SHA_F = 'b'.repeat(64);
+const rawPair = () => ({ schema: 'vista.so101.pair.v1', pairId: 'p1',
+  leader: { usbSerial: 'LEAD123456', acceptedConfigNames: ['vista_so101_leader_LEAD123456'], calibrationDir: '/cal/teleoperators/so_leader', calibrationSha256: SHA_L },
+  follower: { usbSerial: 'FOLL123456', acceptedConfigNames: ['vista_so101_follower_FOLL123456', 'vista_so101_leader_LEAD123456'], calibrationDir: '/cal/robots/so_follower', calibrationSha256: SHA_F } });
+const byId = (s) => `/dev/serial/by-id/usb-1a86_USB_Single_Serial_${s}-if00`;
+// ttyACM numbers deliberately "swapped" relative to plug order in some tests
+const devices = (map) => ({ realpath: (p) => { if (map[p]) return map[p]; if (p.startsWith('/dev/ttyACM')) return p; throw new Error('ENOENT'); }, sha256File: (f) => (f.includes('so_leader') ? SHA_L : SHA_F) });
+const goodBody = { leader_port: '/dev/ttyACM0', follower_port: '/dev/ttyACM1', leader_config: 'vista_so101_leader_LEAD123456.json', follower_config: 'vista_so101_follower_FOLL123456.json' };
+const goodMap = { [byId('LEAD123456')]: '/dev/ttyACM0', [byId('FOLL123456')]: '/dev/ttyACM1' };
+
+test('route policy: default deny, static/UI reads allowed, motor starts gated, out-of-scope features and deletes refused', () => {
+  const c = (m, p) => classifyRequest(m, p);
+  assert.equal(c('GET', '/').action, 'allow'); assert.equal(c('GET', '/assets/index-x.js').action, 'allow');
+  assert.equal(c('GET', '/calibration-status').action, 'allow'); assert.equal(c('GET', '/robots').action, 'allow');
+  assert.equal(c('GET', '/ws/joint-data').kind, 'ws');
+  assert.deepEqual([c('POST', '/move-arm').action, c('POST', '/move-arm').gate], ['gate', 'teleoperation']);
+  assert.deepEqual([c('POST', '/start-calibration').action, c('POST', '/start-calibration').gate], ['gate', 'calibration']);
+  assert.equal(c('POST', '/stop-teleoperation').action, 'allow');
+  for (const [m, p] of [['DELETE', '/robots/x'], ['DELETE', '/calibration-configs/robot/x'], ['POST', '/start-recording'], ['POST', '/start-inference'], ['POST', '/jobs/training'],
+    ['POST', '/hf-auth/login'], ['POST', '/system/update'], ['GET', '/system/update-check'], ['GET', '/datasets'], ['POST', '/upload-dataset'], ['POST', '/something-new'], ['PUT', '/robots/x'], ['GET', '/a/../b']]) assert.equal(c(m, p).action, 'deny', `${m} ${p}`);
+});
+
+test('pair config must be explicit and sane', () => {
+  assert.equal(parsePairConfig(rawPair()).leader.usbSerial, 'LEAD123456');
+  assert.throws(() => parsePairConfig(null), /schema/);
+  const same = rawPair(); same.follower.usbSerial = same.leader.usbSerial; assert.throws(() => parsePairConfig(same), /same_serial/);
+  const badSha = rawPair(); badSha.leader.calibrationSha256 = 'zz'; assert.throws(() => parsePairConfig(badSha), /leader_invalid/);
+  const wrongDir = rawPair(); wrongDir.leader.calibrationDir = '/cal/robots/so_follower'; assert.throws(() => parsePairConfig(wrongDir), /dir_invalid/);
+});
+
+test('teleoperation request: correct serials/hashes pass; swapped ports, legacy or changed calibration, busy or duplicate ports fail', () => {
+  const pair = parsePairConfig(rawPair());
+  const ok = validateTeleopRequest(goodBody, pair, devices(goodMap));
+  assert.equal(ok.leader.device, '/dev/ttyACM0'); assert.equal(ok.follower.calibration.sha256, SHA_F);
+  // plug order swapped: by-id now points leader->ACM1, follower->ACM0; the old numbers must be refused
+  const swapped = { [byId('LEAD123456')]: '/dev/ttyACM1', [byId('FOLL123456')]: '/dev/ttyACM0' };
+  assert.throws(() => validateTeleopRequest(goodBody, pair, devices(swapped)), /port_does_not_match_serial:LEAD123456/);
+  assert.throws(() => validateTeleopRequest({ ...goodBody, leader_config: 'Teleop.json' }, pair, devices(goodMap)), /leader_calibration_not_accepted:Teleop.json/);
+  assert.throws(() => validateTeleopRequest({ ...goodBody, follower_config: 'Arm_Left.json' }, pair, devices(goodMap)), /follower_calibration_not_accepted/);
+  assert.doesNotThrow(() => validateTeleopRequest({ ...goodBody, follower_config: 'vista_so101_leader_LEAD123456.json' }, pair, devices(goodMap)), 'LeLab record-name copy with the same hash is the working baseline');
+  assert.throws(() => validateTeleopRequest(goodBody, pair, { ...devices(goodMap), sha256File: () => 'c'.repeat(64) }), /calibration_changed/);
+  assert.throws(() => validateTeleopRequest({ ...goodBody, follower_port: '/dev/ttyACM0' }, pair, devices(goodMap)), /share_a_port/);
+  assert.throws(() => validateTeleopRequest(goodBody, pair, { ...devices(goodMap), portHolders: (d) => (d === '/dev/ttyACM1' ? [4242] : []) }), /serial_port_in_use:\/dev\/ttyACM1:4242/);
+  assert.throws(() => validateTeleopRequest(goodBody, pair, { realpath: () => { throw new Error('x'); } }), /device_not_present/);
+});
+
+test('calibration request never targets the working calibration files and must use the configured serial', () => {
+  const pair = parsePairConfig(rawPair());
+  assert.throws(() => validateCalibrationRequest({ device_type: 'teleop', port: '/dev/ttyACM0', config_file: 'vista_so101_leader_LEAD123456' }, pair, devices(goodMap)), /refusing_to_overwrite/);
+  assert.equal(validateCalibrationRequest({ device_type: 'teleop', port: '/dev/ttyACM0', config_file: 'vista_so101_leader_LEAD123456_retry' }, pair, devices(goodMap)).newConfig, 'vista_so101_leader_LEAD123456_retry.json');
+  assert.throws(() => validateCalibrationRequest({ device_type: 'robot', port: '/dev/ttyACM0', config_file: 'new_follower' }, pair, devices(goodMap)), /port_does_not_match_serial/);
+});
+
+test('arbiter: one owner at a time', () => {
+  const a = new HardwareArbiter();
+  a.acquire(OWNERS.LELAB_TELEOP);
+  assert.throws(() => a.acquire(OWNERS.PHYSICAL_LESSON), /hardware_busy:MANUAL_TELEOPERATION/);
+  a.release(OWNERS.PHYSICAL_LESSON); assert.equal(a.owner, OWNERS.LELAB_TELEOP, 'a non-owner cannot release');
+  a.release(OWNERS.LELAB_TELEOP); a.acquire(OWNERS.PHYSICAL_LESSON); assert.throws(() => a.acquire(OWNERS.LELAB_TELEOP), /hardware_busy/);
+});
+
+test('procPortHolders finds a process holding the device open (fake /proc)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
+  fs.mkdirSync(path.join(root, '4242', 'fd'), { recursive: true }); fs.symlinkSync('/dev/ttyACM1', path.join(root, '4242', 'fd', '3'));
+  fs.mkdirSync(path.join(root, '4343', 'fd'), { recursive: true }); fs.symlinkSync('/dev/null', path.join(root, '4343', 'fd', '3'));
+  assert.deepEqual(procPortHolders('/dev/ttyACM1', root), [4242]); assert.deepEqual(procPortHolders('/dev/ttyACM0', root), []);
+});
+
+// ---- service lifecycle --------------------------------------------------------------------------------------------------------------------------
+function fakeSpawn() {
+  const calls = []; const spawn = (cmd, args, opts) => { const child = new EventEmitter(); child.pid = 99999; child.kill = () => child.emit('exit', 0, 'SIGTERM'); calls.push({ cmd, args, opts, child }); return child; };
+  return { spawn, calls };
+}
+test('service: loopback-only random port, minimal env, no browser, one instance, clean stop', async () => {
+  const py = path.join(os.tmpdir(), 'fake-python'); fs.writeFileSync(py, '');
+  const { spawn, calls } = fakeSpawn();
+  const svc = new LeLabService({ python: py, spawn, probe: async () => true, pickPort: async () => 45123, killTree: (child) => child.emit('exit', 0, 'SIGTERM') });
+  const [a, b] = await Promise.all([svc.start(), svc.start()]);
+  assert.equal(a.state, 'RUNNING'); assert.equal(b.port, 45123); assert.equal(calls.length, 1, 'a second start does not spawn a second instance');
+  assert.deepEqual(calls[0].args.slice(0, 3), ['-m', 'uvicorn', 'lelab.server:app']); assert.ok(calls[0].args.includes('127.0.0.1')); assert.ok(!calls[0].args.includes('0.0.0.0'));
+  assert.equal(calls[0].opts.env.HF_HUB_OFFLINE, '1'); assert.equal(calls[0].opts.env.HF_TOKEN, undefined);
+  assert.equal((await svc.stop()).state, 'STOPPED'); assert.equal(svc.port, null);
+  const missing = new LeLabService({ python: '/nonexistent/python', spawn });
+  await assert.rejects(() => missing.start(), /lelab_python_missing/); assert.equal(missing.state, 'ERROR');
+});
+
+// ---- gateway + station against a fake LeLab backend -----------------------------------------------------------------------------------------------
+function startFakeBackend() {
+  const state = { teleop: false, calls: [] };
+  const server = http.createServer((req, res) => {
+    state.calls.push(`${req.method} ${req.url}`); let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json'); res.setHeader('access-control-allow-origin', '*');
+      if (req.url === '/health') return res.end('{"status":"ok"}');
+      if (req.url === '/move-arm') { state.teleop = true; return res.end('{"success":true}'); }
+      if (req.url === '/stop-teleoperation') { state.teleop = false; return res.end('{"success":true}'); }
+      if (req.url === '/teleoperation-status') return res.end(JSON.stringify({ teleoperation_active: state.teleop }));
+      if (req.url === '/calibration-status') return res.end('{"calibration_active":false}');
+      res.end('{}');
+    });
+  });
+  return new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, state, port: server.address().port })));
+}
+const req = (port, method, p, { headers = {}, body } = {}) => new Promise((resolve, reject) => {
+  const r = http.request({ host: '127.0.0.1', port, method, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (res) => { let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: t })); });
+  r.on('error', reject); r.end(body);
+});
+
+async function makeStation({ edgeBusy } = {}) {
+  const backend = await startFakeBackend();
+  const service = { state: 'RUNNING', port: backend.port, status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; service.port = null; return {}; } };
+  const pair = parsePairConfig(rawPair()); const d = devices(goodMap);
+  const station = new RobotControlStation({ service, loadPair: () => pair, edgeBusy, pollMs: 20, portHolders: () => [], deviceDeps: d });
+  await station.start();
+  return { backend, station, service, close: async () => { await station.stop(); backend.server.close(); } };
+}
+const cookieFor = async (station) => { const r = await req(station.gateway.port, 'GET', `/__vista/enter?t=${station.gateway.token}`); return { r, cookie: String(r.headers['set-cookie']).split(';')[0] }; };
+
+test('gateway: token+cookie required, host pinned, CSP set, CORS stripped, deletes and out-of-scope features refused before reaching LeLab', async () => {
+  const t = await makeStation();
+  try {
+    const gw = t.station.gateway.port;
+    assert.equal((await req(gw, 'GET', '/health')).status, 403, 'no cookie');
+    assert.equal((await req(gw, 'GET', '/__vista/enter?t=wrong')).status, 403);
+    const { r, cookie } = await cookieFor(t.station);
+    assert.equal(r.status, 302); assert.match(String(r.headers['set-cookie']), /HttpOnly/); assert.match(String(r.headers['set-cookie']), /SameSite=Strict/);
+    const ok = await req(gw, 'GET', '/health', { headers: { cookie } });
+    assert.equal(ok.status, 200); assert.match(ok.headers['content-security-policy'], /frame-src 'none'/); assert.equal(ok.headers['access-control-allow-origin'], undefined);
+    assert.equal((await req(gw, 'GET', '/health', { headers: { cookie, host: 'evil.test' } })).status, 403);
+    assert.equal((await req(gw, 'GET', '/health', { headers: { cookie, origin: 'http://evil.test' } })).status, 403);
+    t.backend.state.calls.length = 0;
+    for (const [m, p] of [['DELETE', '/robots/x'], ['POST', '/start-recording'], ['POST', '/system/update'], ['POST', '/jobs/training']]) assert.equal((await req(gw, m, p, { headers: { cookie } })).status, 403);
+    assert.deepEqual(t.backend.state.calls, [], 'refused calls never reach LeLab');
+  } finally { await t.close(); }
+});
+
+test('teleoperation start: invalid pair refused (no motor call), valid pair leases hardware, Edge is locked out, lease released when LeLab reports inactive', async () => {
+  const t = await makeStation();
+  try {
+    // Wire the deterministic fake devices in place of /dev lookups (the real validators use fs.realpathSync).
+    const gw = t.station.gateway.port; const { cookie } = await cookieFor(t.station);
+    t.backend.state.calls.length = 0;
+    const bad = await req(gw, 'POST', '/move-arm', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ ...goodBody, leader_config: 'Teleop.json' }) });
+    assert.equal(bad.status, 409); assert.equal(t.backend.state.calls.includes('POST /move-arm'), false, 'a refused start never reaches LeLab');
+    assert.equal(t.station.arbiter.owner, OWNERS.NONE);
+    assert.ok(t.station.status().lastRefusal);
+    // Edge is allowed while nothing is leased
+    assert.doesNotThrow(() => t.station.assertEdgeMayUseHardware());
+    const good = await req(gw, 'POST', '/move-arm', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(goodBody) });
+    assert.equal(good.status, 200); assert.equal(t.backend.state.calls.includes('POST /move-arm'), true);
+    assert.equal(t.station.arbiter.owner, OWNERS.LELAB_TELEOP); assert.equal(t.station.status().mode, 'MANUAL_TELEOPERATION');
+    assert.equal((await req(gw, 'POST', '/start-calibration', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ device_type: 'robot', port: '/dev/ttyACM1', config_file: 'x_new' }) })).status, 409, 'no second owner');
+    assert.throws(() => t.station.assertEdgeMayUseHardware(), /đang giữ robot/);
+    assert.throws(() => t.station.arbiter.acquire(OWNERS.PHYSICAL_LESSON), /hardware_busy/);
+    await req(gw, 'POST', '/stop-teleoperation', { headers: { cookie } });
+    for (let i = 0; i < 40 && t.station.arbiter.owner !== OWNERS.NONE; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(t.station.arbiter.owner, OWNERS.NONE, 'lease released after LeLab reports teleoperation inactive');
+    assert.doesNotThrow(() => t.station.assertEdgeMayUseHardware());
+  } finally { await t.close(); }
+});
+
+test('gate refuses while the Edge runtime holds the follower (connected/armed/executing)', async () => {
+  const t = await makeStation({ edgeBusy: async () => 'follower_connected' });
+  try {
+    const gw = t.station.gateway.port; const { cookie } = await cookieFor(t.station);
+    t.backend.state.calls.length = 0;
+    const r = await req(gw, 'POST', '/move-arm', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(goodBody) });
+    assert.equal(r.status, 409); assert.match(r.text, /edge_runtime_busy:follower_connected/);
+    assert.equal(t.backend.state.calls.includes('POST /move-arm'), false);
+  } finally { await t.close(); }
+});
+
+test('stop sends stop-teleoperation first, releases the lease and closes the gateway', async () => {
+  const t = await makeStation();
+  t.station.arbiter.acquire(OWNERS.LELAB_TELEOP); t.backend.state.teleop = true;
+  const port = t.station.gateway.port;
+  const closed = await t.station.stop();
+  assert.equal(t.backend.state.teleop, false); assert.equal(closed.hardware.owner, 'NONE'); assert.equal(t.station.gateway, null);
+  await assert.rejects(() => req(port, 'GET', '/health'));
+  t.backend.server.close();
+});
+
+test('station refuses to start without an owner-written pair configuration', async () => {
+  const st = new RobotControlStation({ service: { state: 'STOPPED', status: () => ({}), start: async () => {} }, loadPair: () => { throw new Error('pair_config_missing'); } });
+  await assert.rejects(() => st.start(), /pair_config_missing/);
+  assert.equal(st.status().pairError, 'pair_config_missing');
+});

@@ -1,0 +1,90 @@
+'use strict';
+/**
+ * Lifecycle of the managed LeLab backend (Hugging Face LeLab v0.1.0, Apache-2.0, commit 9b5afae — run unmodified from its own virtualenv).
+ * Desktop owns the process: one instance, loopback only, random port, no browser, stopped with the app. It never opens a serial port itself.
+ */
+const net = require('node:net');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const childProcess = require('node:child_process');
+
+const STATES = Object.freeze({ STOPPED: 'STOPPED', STARTING: 'STARTING', RUNNING: 'RUNNING', STOPPING: 'STOPPING', ERROR: 'ERROR' });
+
+function freeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); });
+  });
+}
+
+function probeHealth(port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: timeoutMs }, (res) => { res.resume(); resolve(res.statusCode === 200); });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
+  });
+}
+
+class LeLabService {
+  constructor({ python, logPath, spawn = childProcess.spawn, probe = probeHealth, pickPort = freeLoopbackPort, startTimeoutMs = 45000, stopGraceMs = 4000, killTree } = {}) {
+    this.python = python; this.logPath = logPath; this.spawn = spawn; this.probe = probe; this.pickPort = pickPort;
+    this.startTimeoutMs = startTimeoutMs; this.stopGraceMs = stopGraceMs;
+    this.killTree = killTree || ((child, signal) => { try { process.platform === 'win32' ? child.kill(signal) : process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* gone */ } } });
+    this.state = STATES.STOPPED; this.port = null; this.child = null; this.error = null; this.startedAt = null; this.logFd = null; this._starting = null;
+  }
+  status() { return { state: this.state, port: this.port, pid: this.child?.pid ?? null, startedAt: this.startedAt, error: this.error, python: this.python ? path.basename(path.dirname(path.dirname(this.python))) : null }; }
+
+  async start() {
+    if (this.state === STATES.RUNNING) return this.status();
+    if (this.state === STATES.STARTING) return this._starting;
+    if (this.state === STATES.STOPPING) throw new Error('lelab_stopping');
+    this.state = STATES.STARTING; this.error = null;
+    this._starting = this._start().catch((error) => { this.error = error.message; this.state = STATES.ERROR; this._cleanup(); throw error; });
+    return this._starting;
+  }
+  async _start() {
+    if (!this.python || !fs.existsSync(this.python)) throw new Error('lelab_python_missing');
+    const port = await this.pickPort();
+    if (this.logPath) { fs.mkdirSync(path.dirname(this.logPath), { recursive: true, mode: 0o700 }); this.logFd = fs.openSync(this.logPath, 'a', 0o600); }
+    const stdio = ['ignore', this.logFd ?? 'ignore', this.logFd ?? 'ignore'];
+    // Minimal, explicit environment: no tokens, no Hugging Face network. LeLab calibration/records live in the user's existing LeRobot cache.
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1', PYTHONUNBUFFERED: '1' };
+    const child = this.spawn(this.python, ['-m', 'uvicorn', 'lelab.server:app', '--host', '127.0.0.1', '--port', String(port), '--log-level', 'info'],
+      { stdio, env, detached: process.platform !== 'win32', windowsHide: true });
+    this.child = child; this.port = port;
+    child.once('exit', (code, signal) => {
+      const unexpected = this.state === STATES.RUNNING || this.state === STATES.STARTING;
+      this.child = null;
+      if (unexpected) { this.error = `lelab_exited:${code ?? signal}`; this.state = STATES.ERROR; }
+      else this.state = STATES.STOPPED;
+      this.port = null; this._closeLog();
+      this.onExit?.({ code, signal, unexpected });
+    });
+    child.once('error', (error) => { this.error = `lelab_spawn_failed:${error.code || error.message}`; this.state = STATES.ERROR; });
+    const deadline = Date.now() + this.startTimeoutMs;
+    while (Date.now() < deadline) {
+      if (this.state === STATES.ERROR) throw new Error(this.error);
+      if (await this.probe(port)) { this.state = STATES.RUNNING; this.startedAt = new Date().toISOString(); return this.status(); }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error('lelab_start_timeout');
+  }
+
+  async stop() {
+    const child = this.child;
+    if (!child) { this.state = STATES.STOPPED; this.port = null; this._cleanup(); return this.status(); }
+    this.state = STATES.STOPPING;
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    this.killTree(child, 'SIGTERM');
+    const timer = setTimeout(() => this.killTree(child, 'SIGKILL'), this.stopGraceMs);
+    await exited; clearTimeout(timer);
+    this.state = STATES.STOPPED; this.port = null; this.child = null; this._closeLog();
+    return this.status();
+  }
+  _closeLog() { if (this.logFd !== null) { try { fs.closeSync(this.logFd); } catch { /* closed */ } this.logFd = null; } }
+  _cleanup() { if (this.child) { this.killTree(this.child, 'SIGKILL'); this.child = null; } this.port = null; this._closeLog(); }
+}
+
+module.exports = { LeLabService, STATES, freeLoopbackPort, probeHealth };
