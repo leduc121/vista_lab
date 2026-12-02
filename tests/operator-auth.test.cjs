@@ -38,7 +38,7 @@ const login = (t) => t.op.login({ email: 'op@school.test', password: 'pw-ok' });
 
 test('permission decision: exact robot.control only, in the pinned organization with an active membership', () => {
   assert.equal(evaluatePermissions(perms(member(['robot.control'])), ORG).ok, true);
-  assert.equal(evaluatePermissions({ system: { permissionCodes: ['robot.control'] }, memberships: [] }, null).ok, true, 'system scope');
+  assert.equal(evaluatePermissions({ system: { permissionCodes: ['robot.control'] }, memberships: [] }, ORG).ok, false, 'a global grant is not authority over this organization');
   assert.equal(evaluatePermissions(perms(member(['robot.manage'])), ORG).reason, 'missing_robot_control', 'robot.manage is not robot.control');
   assert.equal(evaluatePermissions(perms(member(['learning.experiment.execute'])), ORG).reason, 'missing_robot_control');
   assert.equal(evaluatePermissions(perms(member(['robot.control'], OTHER)), ORG).reason, 'wrong_organization_or_inactive');

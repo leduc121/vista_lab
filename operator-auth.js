@@ -4,7 +4,7 @@
  *  - Signs in through Supabase Auth (password grant, anon key only — anon key only, no privileged key). The password is used for one request and never stored.
  *  - The access token is kept in memory only (never written to disk, never handed to the renderer or to the Student API client).
  *  - Authorization is decided by the Education API (`GET /me/permissions`, which validates the JWT): exact permission code `robot.control`,
- *    either system-wide or in an ACTIVE membership of the organisation pinned in so101-pair.json (`operatorOrganizationId`).
+ *    in an ACTIVE membership of the organisation pinned in so101-pair.json (`operatorOrganizationId`).
  *    `robot.manage` and `learning.experiment.execute` NEVER satisfy it.
  *  - It is re-verified on a timer and at every guarded operation; token expiry, logout, lost permission or a changed organisation revoke it
  *    (onRevoked fires so the station can stop motion and disarm).
@@ -15,8 +15,8 @@ const REQUIRED = 'robot.control';
 
 /** Pure decision. Returns {ok, reason, organizationId}. */
 function evaluatePermissions(perms, requiredOrganizationId) {
-  const system = Array.isArray(perms?.system?.permissionCodes) ? perms.system.permissionCodes : [];
-  if (system.includes(REQUIRED)) return { ok: true, scope: 'system', organizationId: null };
+  // A system-wide `robot.control` is deliberately NOT accepted: a global grant says nothing about THIS school's robots. Only an active membership
+  // of the pinned organization counts.
   const memberships = Array.isArray(perms?.memberships) ? perms.memberships : [];
   const withPerm = memberships.filter((m) => Array.isArray(m?.permissionCodes) && m.permissionCodes.includes(REQUIRED));
   if (!withPerm.length) return { ok: false, reason: 'missing_robot_control' };
