@@ -70,7 +70,8 @@ test('arbiter: one owner at a time', () => {
   a.release(OWNERS.LELAB_TELEOP); a.acquire(OWNERS.PHYSICAL_LESSON); assert.throws(() => a.acquire(OWNERS.LELAB_TELEOP), /hardware_busy/);
 });
 
-test('procPortHolders finds a process holding the device open (fake /proc)', () => {
+const POSIX_ONLY = { skip: process.platform === 'win32' ? 'POSIX-only: Linux /proc scan, Unix socket and file modes' : false };
+test('procPortHolders finds a process holding the device open (fake /proc)', POSIX_ONLY, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
   fs.mkdirSync(path.join(root, '4242', 'fd'), { recursive: true }); fs.symlinkSync('/dev/ttyACM1', path.join(root, '4242', 'fd', '3'));
   fs.mkdirSync(path.join(root, '4343', 'fd'), { recursive: true }); fs.symlinkSync('/dev/null', path.join(root, '4343', 'fd', '3'));
@@ -82,7 +83,7 @@ function fakeSpawn() {
   const calls = []; const spawn = (cmd, args, opts) => { const child = new EventEmitter(); child.pid = 99999; child.kill = () => child.emit('exit', 0, 'SIGTERM'); calls.push({ cmd, args, opts, child }); return child; };
   return { spawn, calls };
 }
-test('service: loopback-only random port, minimal env, no browser, one instance, clean stop', async () => {
+test('service: Unix socket only (no TCP listener), minimal env, no browser, one instance, clean stop', POSIX_ONLY, async () => {
   const py = path.join(os.tmpdir(), 'fake-python'); fs.writeFileSync(py, '');
   const { spawn, calls } = fakeSpawn();
   const svc = new LeLabService({ python: py, spawn, probe: async () => true, pickPort: async () => 45123, killTree: (child) => child.emit('exit', 0, 'SIGTERM') });
@@ -218,7 +219,7 @@ test('guard: backend activity that bypassed the gateway is stopped at once; over
   } finally { await t2.close(); }
 });
 
-test('backend is reachable only through a Unix socket: no TCP port exists, the gateway reaches it via socketPath', async () => {
+test('backend is reachable only through a Unix socket: no TCP port exists, the gateway reaches it via socketPath', POSIX_ONLY, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uds-')); fs.chmodSync(dir, 0o700); const sock = path.join(dir, 'b.sock');
   const calls = []; const server = http.createServer((q, r) => { calls.push(q.url); r.setHeader('content-type', 'application/json'); r.end('{"status":"ok"}'); });
   await new Promise((r) => server.listen(sock, r));
