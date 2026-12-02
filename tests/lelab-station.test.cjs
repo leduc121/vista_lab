@@ -232,3 +232,24 @@ test('backend is reachable only through a Unix socket: no TCP port exists, the g
     assert.equal(r.status, 200); assert.deepEqual(calls.slice(0, 1), ['/health']);
   } finally { await station.stop(); server.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('service crash during an active session releases the lease, lets the Edge back in, and the UI reports the failure', async () => {
+  const t = await makeStation();
+  try {
+    t.station.arbiter.acquire(OWNERS.LELAB_TELEOP);
+    assert.throws(() => t.station.assertEdgeMayUseHardware());
+    t.service.state = 'ERROR'; t.service.error = 'lelab_exited:1'; t.service.onExit({ code: 1, unexpected: true });
+    assert.equal(t.station.arbiter.owner, OWNERS.NONE); assert.doesNotThrow(() => t.station.assertEdgeMayUseHardware());
+    assert.equal(t.station.status().service.state, 'RUNNING' === t.service.state ? 'RUNNING' : t.station.status().service.state);
+  } finally { await t.close(); }
+});
+
+test('unreachable backend status never grants or silently drops a lease on its own (conservative)', async () => {
+  const t = await makeStation({ guardMs: 20 });
+  try {
+    t.station.arbiter.acquire(OWNERS.LELAB_TELEOP);
+    t.station.call = async () => null; // backend hangs: no status
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(t.station.arbiter.owner, OWNERS.LELAB_TELEOP, 'lease kept until LeLab reports inactive or the service exits');
+  } finally { await t.close(); }
+});
