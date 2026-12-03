@@ -71,6 +71,7 @@
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false
     },
+    "asarUnpack": ["lelab-guard/**/*"],
     "files": [
       "main.js",
       "preload.js",
@@ -79,6 +80,8 @@
       "iot-policy.js",
       "lelab-policy.js",
       "lelab-service.js",
+      "lelab-guard/vista_action_guard.py",
+      "lelab-guard/sitecustomize.py",
       "lelab-gateway.js",
       "lelab-station.js",
       "operator-auth.js",

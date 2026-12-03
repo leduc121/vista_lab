@@ -79,6 +79,7 @@ test('procPortHolders finds a process holding the device open (fake /proc)', POS
 });
 
 // ---- service lifecycle --------------------------------------------------------------------------------------------------------------------------
+const GUARD_DIR = path.join(__dirname, '..', 'lelab-guard');
 function fakeSpawn() {
   const calls = []; const spawn = (cmd, args, opts) => { const child = new EventEmitter(); child.pid = 99999; child.kill = () => child.emit('exit', 0, 'SIGTERM'); calls.push({ cmd, args, opts, child }); return child; };
   return { spawn, calls };
@@ -86,14 +87,35 @@ function fakeSpawn() {
 test('service: Unix socket only (no TCP listener), minimal env, no browser, one instance, clean stop', POSIX_ONLY, async () => {
   const py = path.join(os.tmpdir(), 'fake-python'); fs.writeFileSync(py, '');
   const { spawn, calls } = fakeSpawn();
-  const svc = new LeLabService({ python: py, spawn, probe: async () => true, pickPort: async () => 45123, killTree: (child) => child.emit('exit', 0, 'SIGTERM') });
+  const svc = new LeLabService({ python: py, guardDir: GUARD_DIR, readGuardStatus: () => ({ installed: true, version: 1 }), spawn, probe: async () => true, pickPort: async () => 45123, killTree: (child) => child.emit('exit', 0, 'SIGTERM') });
   const [a, b] = await Promise.all([svc.start(), svc.start()]);
   assert.equal(a.state, 'RUNNING'); assert.ok(a.transport.startsWith('unix-socket')); assert.equal(svc.target().socketPath.endsWith('lelab.sock'), true); assert.equal(fs.statSync(path.dirname(svc.target().socketPath)).mode & 0o777, 0o700); assert.equal(calls.length, 1, 'a second start does not spawn a second instance');
   assert.deepEqual(calls[0].args.slice(0, 3), ['-m', 'uvicorn', 'lelab.server:app']); assert.ok(calls[0].args.includes('--uds')); assert.ok(!calls[0].args.includes('--port') && !calls[0].args.includes('--host'), 'no TCP listener'); const sockDir = path.dirname(svc.target().socketPath);
   assert.equal(calls[0].opts.env.HF_HUB_OFFLINE, '1'); assert.equal(calls[0].opts.env.HF_TOKEN, undefined);
+  assert.equal(calls[0].opts.env.PYTHONPATH, GUARD_DIR, 'the action guard is on the interpreter path'); assert.ok(calls[0].opts.env.VISTA_GUARD_STATUS.endsWith('guard-status.json')); assert.equal(a.guard.installed, true);
   assert.equal((await svc.stop()).state, 'STOPPED'); assert.equal(svc.target(), null); assert.equal(fs.existsSync(sockDir), false, 'socket directory removed');
-  const missing = new LeLabService({ python: '/nonexistent/python', spawn });
+  const missing = new LeLabService({ python: '/nonexistent/python', guardDir: GUARD_DIR, spawn });
   await assert.rejects(() => missing.start(), /lelab_python_missing/); assert.equal(missing.state, 'ERROR');
+});
+
+test('service: the action guard is mandatory - missing guard files, or a healthy backend that did not install it, never reach RUNNING (fail closed)', POSIX_ONLY, async () => {
+  const py = path.join(os.tmpdir(), 'fake-python'); fs.writeFileSync(py, '');
+  const noGuard = new LeLabService({ python: py, spawn: fakeSpawn().spawn, probe: async () => true });
+  await assert.rejects(() => noGuard.start(), /lelab_guard_missing/); assert.equal(noGuard.state, 'ERROR');
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-guard-'));
+  await assert.rejects(() => new LeLabService({ python: py, guardDir: emptyDir, spawn: fakeSpawn().spawn, probe: async () => true }).start(), /lelab_guard_missing/);
+  for (const status of [null, { installed: false, error: 'ImportError' }, { installed: 'yes' }]) {
+    const { spawn, calls } = fakeSpawn(); let killed = false;
+    const svc = new LeLabService({ python: py, guardDir: GUARD_DIR, readGuardStatus: () => status, spawn, probe: async () => true, killTree: (child) => { killed = true; child.emit('exit', 0, 'SIGKILL'); } });
+    await assert.rejects(() => svc.start(), /lelab_guard_not_installed/);
+    assert.equal(svc.state, 'ERROR'); assert.equal(killed, true, 'the unguarded process is killed'); assert.equal(calls.length, 1);
+  }
+});
+test('service: the guard directory ships with the app and is unpacked from asar (an external Python cannot read app.asar)', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).build;
+  assert.ok(pkg.files.includes('lelab-guard/vista_action_guard.py') && pkg.files.includes('lelab-guard/sitecustomize.py'));
+  assert.ok(pkg.asarUnpack.some((g) => g.startsWith('lelab-guard')));
+  assert.match(fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8'), /app\.asar\.unpacked/);
 });
 
 // ---- gateway + station against a fake LeLab backend -----------------------------------------------------------------------------------------------

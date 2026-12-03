@@ -472,7 +472,7 @@ app.whenReady().then(() => {
     operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
     staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
-    service: new LeLabService({ python: lelabPython, logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
+    service: new LeLabService({ python: lelabPython, guardDir: path.join(__dirname, 'lelab-guard').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`), // an external Python cannot read inside app.asar logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
     loadPair: () => loadPairConfig(pairConfigPath), log: stationLog,
     edgeBusy: async () => {
       try {
