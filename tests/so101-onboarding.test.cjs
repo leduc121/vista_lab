@@ -65,7 +65,7 @@ test('full fresh-user flow: assign roles -> calibration pending (teleop refused)
   assert.throws(() => ob.saveDevicesConfig(w.devicesFile, { leaderSerial: LEADER, followerSerial: FOLLOWER, calibrationRoot: w.root, adapters, organizationId: 'not-a-uuid' }), /operator_organization_invalid/);
   assert.equal(fs.existsSync(w.devicesFile), false);
   assert.equal(ob.saveDevicesConfig(w.devicesFile, { leaderSerial: LEADER, followerSerial: FOLLOWER, calibrationRoot: w.root, adapters, organizationId: ORG, roleCodes: ['instructor'] }).state, 'DEVICES_SAVED_CALIBRATION_PENDING');
-  assert.equal(fs.statSync(w.devicesFile).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(w.devicesFile).mode & 0o777, 0o600);   // POSIX permission bits do not exist on Windows
   const pending = ob.loadPairOrDevices(w.pairFile, w.devicesFile);
   assert.equal(pending.calibrationPending, true); assert.equal(pending.operatorOrganizationId, ORG);
   const body = { leader_port: path.join(w.tty, 'ttyACM0'), follower_port: path.join(w.tty, 'ttyACM1'), leader_config: 'x.json', follower_config: 'y.json' };
@@ -135,11 +135,12 @@ test('disconnected adapters are reported after the mapping is saved', () => {
 });
 
 test('LeLab interpreter resolution: explicit env, then the per-user venv, then the uv tool location', () => {
-  const home = '/h', userData = '/u'; const has = (set) => (p) => set.includes(p);
-  assert.equal(ob.resolveLeLabPython({ env: { VISTA_LELAB_PYTHON: '/e/py' }, home, userData, exists: has(['/e/py', '/u/lelab-venv/bin/python']) }), '/e/py');
-  assert.equal(ob.resolveLeLabPython({ env: {}, home, userData, exists: has(['/u/lelab-venv/bin/python']) }), '/u/lelab-venv/bin/python');
-  assert.equal(ob.resolveLeLabPython({ env: {}, home, userData, exists: has([]) }), '/h/.local/share/uv/tools/lelab/bin/python');
-  assert.equal(ob.defaultCalibrationRoot({}, '/h'), '/h/.cache/huggingface/lerobot/calibration');
+  const home = path.join(path.sep, 'h'), userData = path.join(path.sep, 'u'); const has = (set) => (p) => set.includes(p);
+  const explicit = path.join(path.sep, 'e', 'py'), venv = path.join(userData, 'lelab-venv', 'bin', 'python'), uv = path.join(home, '.local', 'share', 'uv', 'tools', 'lelab', 'bin', 'python');
+  assert.equal(ob.resolveLeLabPython({ env: { VISTA_LELAB_PYTHON: explicit }, home, userData, exists: has([explicit, venv]) }), explicit);
+  assert.equal(ob.resolveLeLabPython({ env: {}, home, userData, exists: has([venv]) }), venv);
+  assert.equal(ob.resolveLeLabPython({ env: {}, home, userData, exists: has([]) }), uv);
+  assert.equal(ob.defaultCalibrationRoot({}, home), path.join(home, '.cache', 'huggingface', 'lerobot', 'calibration'));
 });
 
 test('nothing developer-specific is hardcoded and the packaged app ships the module', () => {
