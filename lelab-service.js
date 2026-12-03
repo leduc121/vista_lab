@@ -41,7 +41,7 @@ class LeLabService {
   }
   /** Where the gateway reaches the backend. Unix socket in an owner-only (0700) directory when available. */
   target() { return this.socketPath ? { socketPath: this.socketPath } : this.port ? { host: '127.0.0.1', port: this.port } : null; }
-  status() { return { guard: this.guard ? { installed: this.guard.installed === true, version: this.guard.version ?? null } : null, state: this.state, transport: this.socketPath ? 'unix-socket (no TCP listener)' : this.port ? 'loopback-tcp' : null, port: this.port, pid: this.child?.pid ?? null, startedAt: this.startedAt, error: this.error, python: this.python ? path.basename(path.dirname(path.dirname(this.python))) : null }; }
+  status() { const live = this.guardStatus() || this.guard; return { guard: live ? { installed: live.installed === true, version: live.version ?? null, refusals: Number.isInteger(live.refusals) ? live.refusals : 0, lastRefusal: live.lastRefusal?.code ?? null } : null, state: this.state, transport: this.socketPath ? 'unix-socket (no TCP listener)' : this.port ? 'loopback-tcp' : null, port: this.port, pid: this.child?.pid ?? null, startedAt: this.startedAt, error: this.error, python: this.python ? path.basename(path.dirname(path.dirname(this.python))) : null }; }
 
   async start() {
     if (this.state === STATES.RUNNING) return this.status();
