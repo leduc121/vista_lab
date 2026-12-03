@@ -5,7 +5,8 @@
  *  - The access token is kept in memory only (never written to disk, never handed to the renderer or to the Student API client).
  *  - Authorization is decided by the Education API (`GET /me/permissions`, which validates the JWT): exact permission code `robot.control`,
  *    in an ACTIVE membership of the organisation pinned in so101-pair.json (`operatorOrganizationId`) whose role is an allow-listed STAFF role
- *    (`operatorRoleCodes`, default instructor + school_admin). A Student holds robot.control in production too — the role allow-list is what keeps Students out.
+ *    (`operatorRoleCodes`, default instructor + school_admin).
+ *  - The Supabase refresh token (memory only) renews the access token shortly before expiry; every refresh is followed by a fresh permission check. A failed refresh fails closed. A Student holds robot.control in production too — the role allow-list is what keeps Students out.
  *    `robot.manage` and `learning.experiment.execute` NEVER satisfy it.
  *  - It is re-verified on a timer and at every guarded operation; token expiry, logout, lost permission or a changed organisation revoke it
  *    (onRevoked fires so the station can stop motion and disarm).
@@ -32,9 +33,10 @@ function evaluatePermissions(perms, requiredOrganizationId, allowedRoles = DEFAU
 }
 
 class OperatorAuth {
-  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, onRevoked = () => {}, log = () => {} }) {
-    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, onRevoked, log });
-    this.session = null;       // { token, expiresAt }
+  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, log = () => {} }) {
+    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, log });
+    this.session = null;       // { token, refreshToken, expiresAt } — memory only; the refresh token is never logged, persisted or returned by status()
+    this._refreshing = null;
     this.verified = null;      // { at, ok, reason, organizationId, scope }
     this.timer = null;
   }
@@ -59,7 +61,7 @@ class OperatorAuth {
     } catch { throw new Error('operator_login_denied'); }
     this._revoke('relogin'); // drop any previous operator before adopting the new token
     const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
-    this.session = { token: data.access_token, expiresAt };
+    this.session = { token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt };
     await this.verify(true);
     if (!this.verified?.ok) { const reason = this.verified?.reason || 'denied'; this._revoke(reason); throw new Error(`operator_access_denied:${reason}`); }
     this.timer = setInterval(() => { this.verify(true).catch(() => {}); }, this.recheckMs); this.timer.unref?.();
@@ -67,10 +69,40 @@ class OperatorAuth {
     return this.status();
   }
 
+  /** Supabase refresh-token grant (anon key only). Rotates both tokens. Any failure revokes (fail closed); the caller must sign in again. Never re-arms motors. */
+  _refresh() {
+    if (this._refreshing) return this._refreshing;
+    const sess = this.session;
+    this._refreshing = (async () => {
+      try {
+        if (!sess?.refreshToken) throw new Error('no_refresh_token');
+        const cfg = this.getConfig();
+        const url = `${trustedBase(cfg.supabaseUrl, '', 'VISTA_SUPABASE_URL')}/auth/v1/token?grant_type=refresh_token`;
+        const r = await this.fetchImpl(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', apikey: cfg.supabaseAnonKey }, body: JSON.stringify({ refresh_token: sess.refreshToken }), signal: AbortSignal.timeout(8000) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string') throw new Error('refresh_denied');
+        if (this.session !== sess) return false; // logged out / re-logged in while refreshing: drop the result
+        const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
+        if (!(expiresAt > this.now())) throw new Error('refresh_invalid_expiry');
+        this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt };
+        this.log({ event: 'operator_token_refreshed' });
+        return true;
+      } catch {
+        if (this.session === sess) this._revoke('refresh_failed');
+        return false;
+      } finally { this._refreshing = null; }
+    })();
+    return this._refreshing;
+  }
+
   /** Re-asks the Education API. A network failure is NOT treated as "still authorized": it fails closed. */
   async verify(force = false) {
     if (!this.session) return this.verified || { ok: false, reason: 'not_signed_in' };
-    if (this.now() >= this.session.expiresAt) { this._revoke('token_expired'); return this.verified; }
+    if (this.now() >= this.session.expiresAt - this.refreshSkewMs) {
+      if (this.session.refreshToken) { await this._refresh(); if (!this.session) return this.verified; force = true; } // new token is re-verified below
+      else if (this.now() >= this.session.expiresAt) { this._revoke('token_expired'); return this.verified; }
+    }
+    if (!this.session) return this.verified || { ok: false, reason: 'not_signed_in' };
     if (!force && this.verified?.ok && this.now() - this.verified.at < this.recheckMs) return this.verified;
     const cfg = this.getConfig();
     let result;

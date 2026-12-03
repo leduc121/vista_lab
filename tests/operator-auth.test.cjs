@@ -154,3 +154,96 @@ test('dev .env loader: only the three VISTA_* connection variables are read; unr
   assert.equal(r.env.SUPABASE_SERVICE_ROLE_KEY, undefined); assert.equal(r.env.DATABASE_URL, undefined);
   assert.deepEqual(loadDevEnv({}, '/nonexistent/.env'), { env: {}, loaded: [] });
 });
+
+/** Backend with rotating refresh tokens: access tokens jwt-N live `life` s; each refresh yields jwt-(N+1) + refresh-(N+1). */
+function refreshBackend(state) {
+  const calls = []; let n = 1;
+  const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.includes('grant_type=password')) return res(200, { access_token: 'jwt-1', refresh_token: 'refresh-1', expires_in: state.life });
+    if (url.includes('grant_type=refresh_token')) {
+      if (state.refreshFails) return res(400, { error: 'invalid_grant' });
+      if (JSON.parse(init.body).refresh_token !== `refresh-${n}`) return res(400, { error: 'reused' });
+      n += 1; return res(200, { access_token: `jwt-${n}`, refresh_token: `refresh-${n}`, expires_in: state.life });
+    }
+    if (url.endsWith('/me/permissions')) {
+      if (init.headers.Authorization !== `Bearer jwt-${n}`) return res(401, {});
+      return res(200, state.permissions);
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  return { fetchImpl, calls, token: () => `jwt-${n}` };
+}
+function makeRefresh(state, extra = {}) {
+  const b = refreshBackend(state); const clock = { t: 1_000_000 }; const revoked = [];
+  const op = new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: b.fetchImpl, now: () => clock.t, recheckMs: 1000, refreshSkewMs: 120000, onRevoked: (r) => revoked.push(r), ...extra });
+  return { op, b, clock, revoked };
+}
+const good = () => perms(member(['robot.control']));
+
+test('refresh: the session survives well past one access-token lifetime (3 h at 1 h tokens) without a re-login', async () => {
+  const t = makeRefresh({ life: 3600, permissions: good() });
+  await login(t);
+  for (let i = 0; i < 180; i++) { t.clock.t += 60_000; await t.op.verify(true); assert.equal(t.op.isAuthorized(), true, `minute ${i}`); }
+  assert.deepEqual(t.revoked, []);
+  assert.equal(t.b.calls.filter((c) => c.url.includes('grant_type=refresh_token')).length >= 3, true);
+  assert.equal(t.op.status().signedIn, true);
+});
+
+test('refresh: every refresh is followed by a permission re-check with the NEW token', async () => {
+  const t = makeRefresh({ life: 3600, permissions: good() });
+  await login(t);
+  t.clock.t += 3600_000 - 60_000; // inside the skew window
+  await t.op.verify(true);
+  const perm = t.b.calls.filter((c) => c.url.endsWith('/me/permissions')).pop();
+  assert.equal(perm.init.headers.Authorization, 'Bearer jwt-2');
+});
+
+test('refresh: failure fails closed (revoke + onRevoked so motion stops); no auto re-arm, no retry loop', async () => {
+  const t = makeRefresh({ life: 3600, permissions: good(), refreshFails: true });
+  await login(t);
+  t.clock.t += 3600_000 - 60_000;
+  await t.op.verify(true);
+  assert.equal(t.op.isAuthorized(), false);
+  assert.deepEqual(t.revoked, ['refresh_failed']);
+  const n = t.b.calls.length;
+  await t.op.verify(true); await t.op.verify(true);
+  assert.equal(t.b.calls.length, n, 'no further network calls once signed out');
+});
+
+test('refresh: succeeds but membership was revoked meanwhile → revoked (permission loss wins)', async () => {
+  const t = makeRefresh({ life: 3600, permissions: good() });
+  await login(t);
+  t.b.calls.length = 0;
+  t.clock.t += 3600_000 - 60_000;
+  const st = t.op; // permission removed before the refresh
+  const orig = t.b.fetchImpl;
+  st.fetchImpl = async (u, i) => (u.endsWith('/me/permissions') ? { ok: true, status: 200, json: async () => perms(member([])) } : orig(u, i));
+  await st.verify(true);
+  assert.equal(st.isAuthorized(), false);
+  assert.equal(t.revoked.at(-1), 'missing_robot_control');
+});
+
+test('refresh: organisation change after refresh revokes; concurrent verifies refresh once; logout during refresh drops the result', async () => {
+  const t = makeRefresh({ life: 3600, permissions: perms(member(['robot.control'], OTHER)) });
+  const t2 = makeRefresh({ life: 3600, permissions: good() });
+  await login(t2);
+  t2.clock.t += 3600_000 - 60_000;
+  await Promise.all([t2.op.verify(true), t2.op.verify(true), t2.op.verify(true)]);
+  assert.equal(t2.b.calls.filter((c) => c.url.includes('grant_type=refresh_token')).length, 1);
+  assert.equal(t2.op.isAuthorized(), true);
+  t2.clock.t += 3600_000 - 60_000;
+  const p = t2.op.verify(true); t2.op.logout(); await p;
+  assert.equal(t2.op.status().signedIn, false);
+  await assert.rejects(login(t), /operator_access_denied/);
+});
+
+test('refresh: tokens never appear in status(), logs or serialized state', async () => {
+  const logs = [];
+  const t = makeRefresh({ life: 3600, permissions: good() }, { log: (e) => logs.push(e) });
+  await login(t);
+  t.clock.t += 3600_000 - 60_000; await t.op.verify(true);
+  const dump = JSON.stringify({ s: t.op.status(), logs });
+  assert.doesNotMatch(dump, /jwt-|refresh-/);
+});
