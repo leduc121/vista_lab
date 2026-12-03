@@ -668,6 +668,57 @@ async function dashboardView() {
    Opening this screen never moves a motor. The embedded view is a separate sandboxed WebContents; the main process validates every
    motor-moving request (serials, calibration hashes, exclusive ownership) before LeLab sees it.
    ========================================================================== */
+
+/* SO-101 first-run onboarding (new computer): discover adapters -> assign Leader/Follower -> import or create calibration -> pin it. Never opens a port or moves a motor. */
+function so101OnboardingPanel(onChanged) {
+  const box = h('div', { class: 'onboarding-body', style: 'padding:8px 12px;display:grid;gap:10px' });
+  let ob = null, msg = '';
+  const field = (label, control) => h('label', { style: 'display:grid;gap:2px;font-size:12px' }, label, control);
+  const run = async (fn) => { try { await fn(); msg = ''; } catch (error) { msg = error.message || String(error); } await load(); onChanged?.(); };
+  async function load() { try { ob = await bridge.onboardingStatus(); } catch (error) { msg = error.message; } draw(); }
+  function draw() {
+    if (!ob) { box.replaceChildren('Đang kiểm tra…'); return; }
+    const adapters = ob.adapters?.adapters || [];
+    const kids = [];
+    kids.push(h('div', { class: 'faint' }, `Trạng thái: ${({ NO_CONFIG: 'CHƯA CẤU HÌNH', DEVICES_SAVED_CALIBRATION_PENDING: 'ĐÃ GÁN LEADER/FOLLOWER · CHỜ HIỆU CHUẨN', PAIR_READY: 'SẴN SÀNG', CONFIG_ERROR: `LỖI CẤU HÌNH (${ob.error})` })[ob.state] || ob.state}`),
+      h('div', { class: 'faint' }, `LeLab: ${ob.checks.lelabPython ? 'đã cài' : 'CHƯA CÀI — cài LeLab (uv tool install, xem docs/DESKTOP_FRESH_MACHINE_ONBOARDING.md) hoặc đặt VISTA_LELAB_PYTHON'} · Action guard: ${ob.checks.guard ? 'có' : 'THIẾU'} · Thư mục hiệu chuẩn: ${ob.calibrationRoot}`));
+    kids.push(h('div', {}, h('b', {}, `Bộ chuyển USB đang cắm (${adapters.length}) `), h('button', { class: 'ghost', onclick: load }, 'Làm mới'),
+      adapters.length ? h('ul', { style: 'margin:4px 0 0 16px' }, ...adapters.map((a) => h('li', {}, `${a.serial} · ${a.label}${a.usbVendorId ? ` · USB ${a.usbVendorId}:${a.usbProductId}` : ''} · hiện ở ${a.device}${a.so101Candidate ? '' : ' · KHÔNG nhận dạng là bo SO-101 (vẫn có thể chọn thủ công)'}`)))
+        : h('div', { class: 'faint' }, ob.adapters?.platformSupported === false ? 'Hệ điều hành này không có /dev/serial/by-id: chưa hỗ trợ tự phát hiện.' : 'Chưa thấy bộ chuyển nào. Cắm cáp USB/nguồn của Leader và Follower rồi bấm Làm mới.')));
+    if (ob.state === 'NO_CONFIG' || ob.state === 'CONFIG_ERROR') {
+      const opt = (placeholder) => [h('option', { value: '' }, placeholder), ...adapters.map((a) => h('option', { value: a.serial }, `${a.serial} (${a.device})`))];
+      const leader = h('select', {}, ...opt('— chọn Leader —')), follower = h('select', {}, ...opt('— chọn Follower —'));
+      const org = h('input', { type: 'text', placeholder: 'UUID tổ chức của Operator (từ quản trị Education)', style: 'min-width:340px' });
+      kids.push(h('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:end' },
+        field('Leader (tay điều khiển)', leader), field('Follower (tay robot)', follower), field('Tổ chức Operator', org),
+        h('button', { class: 'primary', onclick: () => run(() => { if (!leader.value || !follower.value) throw new Error('Hãy tự chọn Leader và Follower — hệ thống không đoán.'); return bridge.onboardingSaveDevices({ leaderSerial: leader.value, followerSerial: follower.value, organizationId: org.value.trim() || undefined, roleCodes: ['instructor', 'school_admin'], replace: ob.state === 'CONFIG_ERROR' }); }) }, 'Lưu gán thiết bị')),
+        h('div', { class: 'faint' }, 'Mẹo: rút một cáp, bấm Làm mới, xem bộ chuyển nào biến mất để biết đó là tay nào.'));
+    }
+    if (ob.state === 'DEVICES_SAVED_CALIBRATION_PENDING') {
+      const cp = ob.configuredPair;
+      kids.push(h('div', {}, `Leader ${cp.leaderSerial}: ${cp.leaderPresent ? 'đang cắm' : 'KHÔNG thấy'} · Follower ${cp.followerSerial}: ${cp.followerPresent ? 'đang cắm' : 'KHÔNG thấy'}`));
+      const pick = {};
+      for (const role of ['leader', 'follower']) {
+        const files = cp.calibration[role] || [];
+        const sel = h('select', {}, h('option', { value: '' }, files.length ? '— chọn hiệu chuẩn hợp lệ —' : '— chưa có file —'), ...files.filter((f) => f.ok).map((f) => h('option', { value: f.file }, `${f.file}${f.conventionalName ? ' (tên chuẩn)' : ''}`)));
+        pick[role] = sel;
+        const path = h('input', { type: 'text', placeholder: 'đường dẫn tuyệt đối tới file hiệu chuẩn .json để nhập', style: 'min-width:340px' });
+        kids.push(h('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:end' }, field(`Hiệu chuẩn ${role === 'leader' ? 'Leader' : 'Follower'}`, sel), field('Nhập từ file', path),
+          h('button', { class: 'ghost', onclick: () => run(() => bridge.onboardingImportCalibration({ role, sourcePath: path.value.trim() })) }, 'Nhập (không ghi đè)')),
+          ...files.filter((f) => !f.ok).map((f) => h('div', { class: 'faint', style: 'color:#e57373' }, `${role}: ${f.file} không dùng được (${f.error})`)));
+      }
+      kids.push(h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' },
+        h('button', { class: 'primary', onclick: () => run(async () => { if (!pick.leader.value || !pick.follower.value) throw new Error('Chọn file hiệu chuẩn cho cả hai tay.'); if (!window.confirm('Ghim hiệu chuẩn đã chọn (SHA-256) cho cặp SO-101 này? Tên file không chứng minh nó thuộc đúng tay — hãy chắc chắn.')) return; await bridge.onboardingFinalize({ confirmed: true, leaderConfig: pick.leader.value, followerConfig: pick.follower.value }); }) }, 'Hoàn tất cấu hình'),
+        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → "Cho phép điều khiển motor" → dùng LeLab Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
+    }
+    if (ob.state === 'PAIR_READY') kids.push(h('div', { class: 'faint' }, 'Cặp SO-101 đã cấu hình và hiệu chuẩn đã được ghim; được nạp lại sau khi khởi động lại ứng dụng.'));
+    if (msg) kids.push(h('div', { role: 'alert', style: 'color:#e57373' }, `Lỗi: ${msg}`));
+    box.replaceChildren(...kids);
+  }
+  load();
+  return { el: box, reload: load };
+}
+
 async function robotControlStationView() {
   let status = null, notice = '', busy = false;
   const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:0;border-top:1px solid var(--line,#333);background:#000;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
@@ -679,6 +730,8 @@ async function robotControlStationView() {
   const chip = (label, value, tone = '') => h('span', { class: `station-chip ${tone}`, title: label }, h('b', {}, label), ' ', value);
   const noticeEl = h('div', { class: 'faint', 'aria-live': 'polite' });
   const panel = h('div', { class: 'station-chips', role: 'list' });
+  const onboarding = so101OnboardingPanel(() => refresh());
+  const onboardingEl = h('details', { class: 'station-onboarding' }, h('summary', {}, 'Thiết lập SO-101 trên máy này (phát hiện cổng, gán Leader/Follower, hiệu chuẩn)'), onboarding.el);
   const startBtn = h('button', { class: 'primary', onclick: async () => {
     if (busy) return; busy = true; render();
     try {
@@ -720,13 +773,13 @@ async function robotControlStationView() {
     titleMode.textContent = modeLabel();
   }
   const titleMode = h('span', { class: 'mode-label' }, 'DISCONNECTED');
-  async function refresh() { try { status = await bridge.lelabStatus(); } catch (error) { notice = error.message; } render(); }
+  async function refresh() { try { status = await bridge.lelabStatus(); } catch (error) { notice = error.message; } if (status && !status.pair && !onboardingEl.open) onboardingEl.open = true; render(); }
   sheetEl.style.overflow = 'hidden'; // one surface: the embedded view fills the content area, no nested scrolling
   sheetEl.replaceChildren(h('div', { class: 'station-page' },
     h('div', { class: 'station-bar' },
       h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
       panel),
-    noticeEl, mount));
+    noticeEl, onboardingEl, mount));
   const relayout = () => { if (status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
   window.addEventListener('resize', relayout);
   sheetEl.addEventListener('scroll', relayout, { passive: true }); // the native LeLab view does not scroll with the DOM

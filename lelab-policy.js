@@ -91,7 +91,16 @@ function loadPairConfig(file) {
 }
 
 const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const byIdPath = (serial) => `/dev/serial/by-id/usb-1a86_USB_Single_Serial_${serial}-if00`;
+/** /dev/serial/by-id entry of a USB serial, found by scanning the directory so ANY adapter vendor/product string works (no hardcoded name). Falls back to the
+ *  historical CH34x name only when the directory cannot be listed (tests with an injected realpath, other hosts); the caller then fails closed on realpath. */
+function byIdPath(serial, deps = {}) {
+  const dir = deps.byIdDir || '/dev/serial/by-id';
+  try {
+    const hits = (deps.readdir || fs.readdirSync)(dir).filter((n) => /^usb-.+_[A-Za-z0-9]{6,32}-if\d{2}$/.test(n) && n.replace(/-if\d{2}$/, '').endsWith(`_${serial}`)).sort();
+    if (hits.length) return path.join(dir, hits[0]);
+  } catch { /* directory missing */ }
+  return `/dev/serial/by-id/usb-1a86_USB_Single_Serial_${serial}-if00`;
+}
 
 /**
  * Validates a start request against the pair config. Returns the list of safe facts to show the operator, or throws an Error whose message is a
@@ -103,10 +112,11 @@ function validateTeleopRequest(body, pair, deps = {}) {
   const holders = deps.portHolders || (() => []);
   if (!body || typeof body !== 'object') throw new Error('body_invalid');
   for (const key of ['leader_port', 'follower_port', 'leader_config', 'follower_config']) if (typeof body[key] !== 'string' || !body[key] || body[key].length > 300) throw new Error(`field_invalid:${key}`);
+  if (pair.calibrationPending) throw new Error('calibration_pending');   // devices saved, calibration not finalized: teleoperation stays refused
   if (body.leader_port === body.follower_port) throw new Error('leader_and_follower_share_a_port');
   const resolve = (serial, port) => {
     let expected, actual;
-    try { expected = realpath(byIdPath(serial)); } catch { throw new Error(`device_not_present:${serial}`); }
+    try { expected = realpath(byIdPath(serial, deps)); } catch { throw new Error(`device_not_present:${serial}`); }
     try { actual = realpath(port); } catch { throw new Error(`port_not_present:${port}`); }
     if (expected !== actual) throw new Error(`port_does_not_match_serial:${serial}`);
     return actual;
@@ -142,7 +152,7 @@ function validateCalibrationRequest(body, pair, deps = {}) {
   if (side.acceptedConfigNames.includes(name)) throw new Error('refusing_to_overwrite_working_calibration');
   if (!/^[A-Za-z0-9_.-]{3,96}$/.test(name)) throw new Error('config_name_invalid');
   let expected, actual;
-  try { expected = realpath(byIdPath(side.usbSerial)); actual = realpath(body.port); } catch { throw new Error('port_or_device_not_present'); }
+  try { expected = realpath(byIdPath(side.usbSerial, deps)); actual = realpath(body.port); } catch { throw new Error('port_or_device_not_present'); }
   if (expected !== actual) throw new Error('port_does_not_match_serial');
   const h = holders(actual);
   if (h.length) throw new Error(`serial_port_in_use:${actual}:${h.join(',')}`);

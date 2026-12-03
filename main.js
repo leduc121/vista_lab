@@ -18,6 +18,7 @@ const { PolicyActionRecorder } = require('./policy-action-recorder');
 const { LeLabService } = require('./lelab-service');
 const { RobotControlStation } = require('./lelab-station');
 const { loadPairConfig } = require('./lelab-policy');
+const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
 
 const defaults = {
@@ -457,14 +458,18 @@ app.whenReady().then(() => {
   });
 
   // ---- Robot Control Station (embedded Hugging Face LeLab, Apache-2.0). The service/gateway/arbiter live in lelab-*.js; here only the Electron glue. ----
-  const lelabPython = process.env.VISTA_LELAB_PYTHON || path.join(require('node:os').homedir(), '.local', 'share', 'uv', 'tools', 'lelab', 'bin', 'python');
+  const lelabPython = onboarding.resolveLeLabPython({ userData: app.getPath('userData') });
   const pairConfigPath = process.env.VISTA_SO101_PAIR || path.join(app.getPath('userData'), 'so101-pair.json');
+  const devicesConfigPath = path.join(path.dirname(pairConfigPath), 'so101-devices.json');   // first-run state: roles assigned, calibration pending
+  const calibrationRoot = onboarding.defaultCalibrationRoot();
+  const guardDirRun = path.join(__dirname, 'lelab-guard').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  const loadStationPair = () => onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
   const stationLog = (entry) => { try { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true, mode: 0o700 }); fs.appendFileSync(path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }); } catch { /* logging must never block safety */ } };
   // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
   const operatorAuth = new OperatorAuth({
     getConfig: () => config,
-    getOrganizationId: () => { try { return loadPairConfig(pairConfigPath).operatorOrganizationId; } catch { return null; } },
-    getAllowedRoles: () => { try { return loadPairConfig(pairConfigPath).operatorRoleCodes || undefined; } catch { return undefined; } },
+    getOrganizationId: () => { try { return loadStationPair().operatorOrganizationId; } catch { return null; } },
+    getAllowedRoles: () => { try { return loadStationPair().operatorRoleCodes || undefined; } catch { return undefined; } },
     log: stationLog,
     onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
   });
@@ -472,8 +477,9 @@ app.whenReady().then(() => {
     operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
     staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
-    service: new LeLabService({ python: lelabPython, guardDir: path.join(__dirname, 'lelab-guard').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`), // an external Python cannot read inside app.asar logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
-    loadPair: () => loadPairConfig(pairConfigPath), log: stationLog,
+    service: new LeLabService({ python: lelabPython, guardDir: guardDirRun, // an external Python cannot read inside app.asar: guardDirRun points at app.asar.unpacked
+      logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
+    loadPair: loadStationPair, log: stationLog,
     edgeBusy: async () => {
       try {
         const physical = await edgeSupervisor.request('physical_status');
@@ -507,6 +513,27 @@ app.whenReady().then(() => {
     const n = (v) => (Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0);
     return { x: n(b?.x), y: n(b?.y), width: Math.max(1, n(b?.width)), height: Math.max(1, n(b?.height)) };
   };
+  // ---- SO-101 onboarding (first run on a new computer). None of these opens a serial port or moves a motor; they read /dev/serial/by-id and write the owner's own config files. ----
+  const onboardingEnv = () => ({ pairFile: pairConfigPath, devicesFile: devicesConfigPath, calibrationRoot, python: lelabPython, guardDir: guardDirRun });
+  const resetPair = () => { robotStation.pair = null; robotStation.pairError = null; };
+  registerHandle('onboarding:status', () => onboarding.onboardingStatus(onboardingEnv()));
+  registerHandle('onboarding:save-devices', (req) => {
+    const adapters = onboarding.discoverAdapters().adapters;
+    const result = onboarding.saveDevicesConfig(devicesConfigPath, { leaderSerial: req?.leaderSerial, followerSerial: req?.followerSerial, calibrationRoot, organizationId: req?.organizationId, roleCodes: req?.roleCodes, adapters }, { replace: req?.replace === true });
+    resetPair(); stationLog({ event: 'onboarding_devices_saved' }); return result;
+  });
+  registerHandle('onboarding:import-calibration', (req) => {
+    const st = onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
+    const serial = req?.role === 'leader' ? st.leader.usbSerial : req?.role === 'follower' ? st.follower.usbSerial : null;
+    if (!serial) throw new Error('role_invalid');
+    const result = onboarding.importCalibration({ src: req?.sourcePath, role: req.role, serial, root: calibrationRoot });
+    stationLog({ event: 'onboarding_calibration_imported', role: req.role }); return result;
+  });
+  registerHandle('onboarding:finalize', (req) => {
+    if (req?.confirmed !== true) throw new Error('confirmation_required');
+    const result = onboarding.finalizePair(pairConfigPath, devicesConfigPath, { leaderConfig: req?.leaderConfig, followerConfig: req?.followerConfig }, { replace: req?.replace === true });
+    resetPair(); stationLog({ event: 'onboarding_pair_finalized' }); return result;
+  });
   registerHandle('lelab:status', () => robotStation.status());
   // Every handler that can lead to motor power requires a CURRENTLY verified Operator (re-asked from the Education API at the moment of the call).
   // Stop / disarm / hide / status stay open on purpose: nobody may be locked out of stopping the robot.

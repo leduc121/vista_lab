@@ -1,0 +1,33 @@
+# Desktop — SO-101 onboarding on a new computer
+
+**Status: `ONBOARDING IMPLEMENTED + TESTED IN AN ISOLATED ENVIRONMENT`. NOT `Desktop Onboarding Accepted`:** no installation on a second, clean computer has been performed, no real arm was used, no motor moved. The packaged build was checked only by listing its contents.
+
+## Audit of the existing implementation (before this change)
+| Capability | State | Evidence |
+|---|---|---|
+| Serial discovery / stable USB identity | **PARTIAL** — only `/dev/serial/by-id` resolution of a *configured* serial; no way to list adapters; the by-id file name was hardcoded to the CH34x string `usb-1a86_USB_Single_Serial_<serial>-if00` (another adapter vendor string would never match) | `lelab-policy.js` `byIdPath` (old) |
+| Leader/Follower mapping | **MISSING** as a user flow — `so101-pair.json` was *owner-written by hand*; absent ⇒ the station refused to start | `lelab-station.js start()`, `docs/ROBOT_CONTROL_STATION.md` |
+| Calibration discovery / import / validation | **MISSING** — no scan, no import, no structural validation | — |
+| First-time calibration | **BLOCKED by a deadlock** — the gateway gated `/start-calibration` behind the pair file, and the pair file required the SHA-256 of an already-existing calibration | `parsePairConfig` + gateway gate |
+| Calibration storage / reload | COMPLETE — LeLab writes to `~/.cache/huggingface/lerobot/calibration/...`; the pair file pins SHA-256 and is reloaded at start | `lelab-policy.js` |
+| Safety Guard, ownership arbiter, operator arming, calibration backup before recalibration | **COMPLETE** — unchanged | `lelab-guard/` (18 Python tests), `lelab-station.test.cjs` |
+| LeLab runtime (Python venv with `lelab` + `lerobot`) | **PARTIAL / EXTERNAL** — not bundled; default path was developer-specific (`~/.local/share/uv/tools/lelab/bin/python`) | `main.js` (old) |
+| Installer packaging | COMPLETE for the app; the LeLab venv is **not** part of the installer | `package.json` build files |
+
+## What was added (smallest safe change)
+* `so101-onboarding.js` (new): `discoverAdapters` (reads `/dev/serial/by-id` + `udevadm info`; never opens a port), `saveDevicesConfig` (operator-confirmed roles; **never guessed**; both serials must be plugged in; distinct), `scanCalibrations` / `importCalibration` (structural validation of the 6-joint LeRobot file; copy with `wx` — **never overwrites**, a different file with the same name is refused), `finalizePair` (pins SHA-256 into the **unchanged** strict `vista.so101.pair.v1`, self-checked with the production parser, atomic write mode 0600, replacement keeps a timestamped backup), `onboardingStatus`, `resolveLeLabPython` (env → `<userData>/lelab-venv` → uv tool path).
+* **Deadlock fixed** with a new first-run file `so101-devices.json` (`vista.so101.devices.v1`): roles assigned, calibration **pending**. The station loads it as a pair with *no accepted calibration*: calibration may start (still gated by Operator + one-shot arming + port/serial match + backup), **teleoperation is refused** (`calibration_pending`) until `finalizePair` pins a calibration. Thresholds and the strict parser are unchanged.
+* `lelab-policy.js`: `byIdPath` now scans the directory (any vendor string), with the old name only as a fail-closed fallback; `validateTeleopRequest` refuses while calibration is pending.
+* `main.js` / `preload.js` / `renderer/app.js`: IPC `onboarding:*` (no motor, no port) and a panel in **Robot Control Station → "Thiết lập SO-101 trên máy này"**. Also fixed a **syntax error that broke `main.js` on the PR #16 branch** (a `//` comment had swallowed `logPath`; the app could not start; `typecheck` would have caught it — the check list now also covers the `lelab-*`, `operator-auth` and onboarding files) and added the new module to the packaged `files`.
+
+## Steps for a new user
+1. Install VISTA Desktop. 2. Install LeLab once (external, not bundled): `uv tool install` of `https://github.com/huggingface/leLab.git` at commit `9b5afaee33baa1d773e499937564f3831d25de22` (the command line is the documented intent; **it was not executed in this session**), or point `VISTA_LELAB_PYTHON` at a venv containing `lelab`. 3. Plug in the Leader and Follower (USB + power). 4. Open **Robot Control Station → Thiết lập SO-101**: the plugged-in adapters are listed with their USB serial. Unplug one cable and press *Làm mới* to see which arm it is, then choose Leader and Follower yourself and enter the Operator organisation UUID; **Lưu gán thiết bị**. 5. Calibration: either import an existing valid calibration file (absolute path; no overwrite), or sign in as Operator, start the station, arm once and use LeLab *Calibration* — **the motors move; a supervisor must be at the power switch** (requires the owner's approval for each physical session). 6. Select the calibration files and **Hoàn tất cấu hình** (pins SHA-256; a file name does not prove which arm it came from — confirm). 7. Restart the app: the pair and pinned calibration reload; teleoperation is validated against serials, calibration hashes, guard and exclusive ownership.
+
+## Tests (isolated: temp HOME/userData, fake `/dev/serial/by-id`; never the developer's directories, never `/dev`, never a port)
+`node --test tests/so101-onboarding.test.cjs`: **9/9** — first launch (nothing configured/plugged), vendor-agnostic discovery by USB serial, plug-order swap cannot swap arms, full fresh-user flow (roles → pending → teleop refused → import → finalize → "restart" reload → validation passes; later calibration change and swapped ports refused), calibration problems (corrupt / wrong joints / bad ranges / duplicate ids / missing / different file same name never overwritten), replacement backups, disconnected adapters reported, interpreter resolution, no developer-specific constants, `main.js` parses and the module is packaged. Whole Desktop suite `npm test`: **all pass**; `npm run typecheck` and `npm run smoke` pass; Python guard tests 18/18.
+
+## Not verified / limits
+* Not installed on a clean second computer; **no physical test**; the Electron-rendered embedded LeLab view cannot run on this host (AppArmor).
+* Packaged build: `electron-builder --linux dir` succeeds and `app.asar` contains `so101-onboarding.js`, `lelab-policy.js`, `main.js`, renderer bundle, with `lelab-guard/*.py` unpacked; the edge-runtime resource (`build:edge-runtime`) was not built here; the AppImage/DEB were not produced or launched.
+* Windows/macOS: serial discovery is `/dev/serial/by-id` only (Linux); other platforms report "not supported" instead of guessing.
+* Calibration ownership cannot be proven from the file (it carries no serial): the operator confirms, and the SHA-256 is then pinned.

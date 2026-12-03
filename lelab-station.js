@@ -43,7 +43,7 @@ class RobotControlStation {
   /** Read-only facts for the forked UI (served at /__vista/state). Role -> USB serial -> current ttyACM is resolved through /dev/serial/by-id; nothing opens a port. */
   vistaState() {
     const st = this.status(); const realpath = this.deviceDeps.realpath || require('node:fs').realpathSync;
-    const side = (s) => { if (!s) return null; let device = null; try { device = realpath(byIdPath(s.usbSerial)); } catch { /* unplugged */ } return { serial: s.usbSerial, device, present: Boolean(device), acceptedConfigNames: s.acceptedConfigNames }; };
+    const side = (s) => { if (!s) return null; let device = null; try { device = realpath(byIdPath(s.usbSerial, this.deviceDeps)); } catch { /* unplugged */ } return { serial: s.usbSerial, device, present: Boolean(device), acceptedConfigNames: s.acceptedConfigNames }; };
     return { armed: st.armed, armedUntil: st.armedUntil, mode: st.mode, hardware: st.hardware, deleteAllowed: false, lastRefusal: st.lastRefusal,
       leader: side(this.pair?.leader), follower: side(this.pair?.follower), pairError: st.pairError };
   }
