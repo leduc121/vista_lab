@@ -6,10 +6,14 @@ on:
       source_sha:
         description: Full source commit to build (must already be merged and reviewed)
         required: true
-        default: 80aef01eca657fa8a2dbe3340bac27e048619b11
+        type: string
+      version:
+        description: Release version, X.Y.Z; must equal package.json at source_sha (tag, asset names and notes file are derived from it)
+        required: true
+        default: 0.1.1
         type: string
       create_draft:
-        description: Attach verified same-run artifacts to a GitHub Draft Release v0.1.0
+        description: Attach verified same-run artifacts to a GitHub Draft Release v<version>
         required: true
         default: true
         type: boolean
@@ -43,6 +47,16 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
 
+      - name: Validate version (format, and equal to package.json at the source commit)
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z" >&2; exit 1; }
+          actual="$(node -p "require('./package.json').version")"
+          [[ "$actual" == "$VERSION" ]] || { echo "package.json at source_sha is $actual, not $VERSION; refusing" >&2; exit 1; }
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -65,6 +79,7 @@ jobs:
       - run: npm run build:edge-runtime
         shell: bash
       - run: npm run build:renderer
+      - run: npm run build:lelab-ui
       - run: npx electron-builder ${{ matrix.target }} --publish never
 
       - name: Scan native package contents into CycloneDX
@@ -103,7 +118,13 @@ jobs:
     if: ${{ inputs.create_draft }}
     needs: build
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
+      - name: Validate version format
+        shell: bash
+        run: '[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z" >&2; exit 1; }'
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -133,13 +154,13 @@ jobs:
                 source-sha.txt|platform-architecture.txt) continue ;;
               esac
               case "$basename" in
-                'VISTA Lab Station-0.1.0-amd64.deb'|runtime-python-sbom.cdx.json|*-binary-sbom.cdx.json|*-THIRD_PARTY_LICENSES.zip) ;;
+                "VISTA Lab Station-${VERSION}-amd64.deb"|runtime-python-sbom.cdx.json|*-binary-sbom.cdx.json|*-THIRD_PARTY_LICENSES.zip) ;;
                 *.exe|*.AppImage|*.dmg) continue ;;
               esac
               if [[ "$basename" == runtime-python-sbom.cdx.json ]]; then
                 cp "$file" "release-assets/final/${platform}-runtime-python-sbom.cdx.json"
-              elif [[ "$basename" == 'VISTA Lab Station-0.1.0-amd64.deb' ]]; then
-                cp "$file" release-assets/final/VISTA.Lab.Station-0.1.0-amd64.deb
+              elif [[ "$basename" == "VISTA Lab Station-${VERSION}-amd64.deb" ]]; then
+                cp "$file" release-assets/final/VISTA.Lab.Station-${VERSION}-amd64.deb
               else
                 cp "$file" release-assets/final/
               fi
@@ -148,22 +169,22 @@ jobs:
           [[ $(find release-assets/platforms -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 1 ]]
           platform_dir="$(find release-assets/platforms -mindepth 1 -maxdepth 1 -type d -print -quit)"
           [[ "$(cat "$platform_dir/platform-architecture.txt")" == ubuntu-x64 ]]
-          [[ $(find release-assets/final -maxdepth 1 -type f -name 'VISTA.Lab.Station-0.1.0-amd64.deb' | wc -l) -eq 1 ]]
+          [[ $(find release-assets/final -maxdepth 1 -type f -name "VISTA.Lab.Station-${VERSION}-amd64.deb" | wc -l) -eq 1 ]]
           [[ $(find release-assets/final -maxdepth 1 -type f \( -iname '*.exe' -o -iname '*.appimage' -o -iname '*.dmg' \) | wc -l) -eq 0 ]]
           cp release-metadata/docs/desktop/DESKTOP_DISTRIBUTION_SBOM.cdx.json release-assets/final/SOURCE-INPUT-SBOM.cdx.json
           cp release-metadata/docs/desktop/THIRD_PARTY_NOTICES.md release-assets/final/THIRD_PARTY_NOTICES.md
-          cp release-metadata/docs/desktop/RELEASE_NOTES_0.1.0.md release-assets/final/RELEASE_NOTES_0.1.0.md
+          cp release-metadata/docs/desktop/RELEASE_NOTES_${VERSION}.md release-assets/final/RELEASE_NOTES_${VERSION}.md
           printf 'source_sha=%s\nworkflow_run_id=%s\nworkflow_run_url=%s\n' "$SOURCE_SHA" "$RUN_ID" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > release-assets/final/BUILD_PROVENANCE.txt
-          deb='VISTA.Lab.Station-0.1.0-amd64.deb'
+          deb="VISTA.Lab.Station-${VERSION}-amd64.deb"
           deb_sha="$(sha256sum "release-assets/final/$deb" | cut -d' ' -f1)"
           deb_size="$(stat -c '%s' "release-assets/final/$deb")"
-          deb_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v0.1.0/$deb"
+          deb_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v${VERSION}/$deb"
           cat > release-assets/final/INSTALL_UBUNTU.md <<EOF
-          # VISTA Lab Station 0.1.0 — Ubuntu amd64
+          # VISTA Lab Station ${VERSION} — Ubuntu amd64
 
           This Draft contains the Ubuntu/Debian amd64 DEB only. Windows and macOS downloads are Coming Soon. The download URL below is not public until the owner publishes the Release.
 
-          - Version: 0.1.0
+          - Version: ${VERSION}
           - Architecture: amd64
           - File: $deb
           - Size: $deb_size bytes
@@ -185,7 +206,7 @@ jobs:
           sudo apt purge vista-lab-station
           \`\`\`
           EOF
-          (cd release-assets/final && sha256sum -- *.deb *.cdx.json *-THIRD_PARTY_LICENSES.zip THIRD_PARTY_NOTICES.md RELEASE_NOTES_0.1.0.md BUILD_PROVENANCE.txt INSTALL_UBUNTU.md > SHA256SUMS)
+          (cd release-assets/final && sha256sum -- *.deb *.cdx.json *-THIRD_PARTY_LICENSES.zip THIRD_PARTY_NOTICES.md RELEASE_NOTES_${VERSION}.md BUILD_PROVENANCE.txt INSTALL_UBUNTU.md > SHA256SUMS)
           (cd release-assets/final && sha256sum -c SHA256SUMS)
 
       - name: Create Draft Release only
@@ -195,21 +216,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view v0.1.0 --json isDraft >/dev/null 2>&1; then
-            echo 'A v0.1.0 release already exists; refusing to modify or replace it.' >&2
+          if gh release view "v${VERSION}" --json isDraft >/dev/null 2>&1; then
+            echo 'A v${VERSION} release already exists; refusing to modify or replace it.' >&2
             exit 1
           fi
-          tag_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v0.1.0" --jq '.object.sha' 2>/dev/null || true)"
+          tag_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${VERSION}" --jq '.object.sha' 2>/dev/null || true)"
           if [[ -n "$tag_ref" ]]; then
-            object_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v0.1.0" --jq '.object.type')"
+            object_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${VERSION}" --jq '.object.type')"
             if [[ "$object_type" == tag ]]; then
               tag_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/$tag_ref" --jq '.object.sha')"
             fi
             if [[ "$tag_ref" != "$SOURCE_SHA" ]]; then
-              echo "Existing v0.1.0 tag points to $tag_ref, not $SOURCE_SHA; refusing to move it." >&2
+              echo "Existing v${VERSION} tag points to $tag_ref, not $SOURCE_SHA; refusing to move it." >&2
               exit 1
             fi
           fi
-          gh release create v0.1.0 release-assets/final/* \
-            --draft --target "$SOURCE_SHA" --title 'VISTA Lab Station 0.1.0' \
-            --notes-file release-assets/final/RELEASE_NOTES_0.1.0.md
+          gh release create "v${VERSION}" release-assets/final/* \
+            --draft --target "$SOURCE_SHA" --title "VISTA Lab Station ${VERSION}" \
+            --notes-file release-assets/final/RELEASE_NOTES_${VERSION}.md

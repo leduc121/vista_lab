@@ -51,3 +51,33 @@ test('robotics profile is not ready until the physical follower is connected and
   assert.equal(connected.profileReady, true);
   assert.equal(connected.physicalFollowerReady, true);
 });
+
+test('the physical profile path is handed to the Edge Runtime only when configured', () => {
+  for (const [configured, expected] of [['/tmp/vista-profile-test/physical-profile.json', '/tmp/vista-profile-test/physical-profile.json'], ['', undefined]]) {
+    let seenEnv = null;
+    const fakeChild = { stdin: { write() {}, end() {} }, stdout: { on() {} }, stderr: { on() {} }, on() {}, once() {}, kill() {}, pid: 1 };
+    const supervisor = new EdgeSupervisor({ app: { isPackaged: false }, physicalProfilePath: configured, logPath: path.join(os.tmpdir(), 'vista-physical-env.log'),
+      spawnImpl: (_cmd, _args, options) => { seenEnv = options.env; return fakeChild; } });
+    supervisor.start();
+    assert.equal(seenEnv.VISTA_PHYSICAL_PROFILE, expected === undefined ? process.env.VISTA_PHYSICAL_PROFILE : expected);
+  }
+});
+
+test('physical commissioning is locked by default: status says NOT_COMMISSIONED, hardware disabled, and arming is refused', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-edge-physical-'));
+  const supervisor = new EdgeSupervisor({ app: { isPackaged: false }, logPath: path.join(temp, 'edge.log'), physicalProfilePath: path.join(temp, 'physical-profile.json') });
+  try {
+    assert.equal(supervisor.start(), true);
+    const status = await supervisor.request('physical_status');
+    assert.equal(status.state, 'NOT_COMMISSIONED');
+    assert.equal(status.hardwareEnabled, false);
+    assert.ok(status.reasons.includes('profile_missing'));
+    assert.ok(status.reasons.includes('follower_not_connected'));
+    await assert.rejects(supervisor.request('physical_arm', { ttlSeconds: 60, confirmed: true }), /physical_not_ready/);
+    await assert.rejects(supervisor.request('physical_arm', { ttlSeconds: 60, confirmed: true, extra: 1 }), /unsupported fields/);
+    assert.equal((await supervisor.request('safety_status')).hardwareEnabled, false);
+  } finally {
+    await supervisor.stop();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

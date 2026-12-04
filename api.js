@@ -261,4 +261,4 @@ function mockClient() {
   };
 }
 
-module.exports = { TERMINAL, createClient: (cfg = {}) => cfg.mock ? mockClient() : realClient(cfg) };
+module.exports = { trustedBase, TERMINAL, createClient: (cfg = {}) => cfg.mock ? mockClient() : realClient(cfg) };

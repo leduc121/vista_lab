@@ -333,6 +333,7 @@ async function loginView(prefillUsername) {
       forgotBtn
     ),
     h('div', { style: 'margin-top: 12px;' }, setupBtn),
+    h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => operatorLoginView() }, 'Đăng nhập người vận hành (Operator)')),
     cfg.persistentSession === false
       ? h('div', { class: 'faint', style: 'margin-top: 10px;' }, 'Lưu phiên an toàn chưa khả dụng trên thiết bị này; bạn sẽ cần đăng nhập lại khi đóng ứng dụng.')
       : false,
@@ -432,6 +433,77 @@ function accountCodeView(mode, initialSchool = '', initialStudent = '') {
   fSchool.focus();
 }
 
+
+/* ==========================================================================
+   Operator mode: independent of the Student login. Only the Robot Control Station is reachable; authorization (`robot.control`) is decided
+   by the Education API and re-checked by the main process on every guarded call. No password is stored.
+   ========================================================================== */
+function operatorLoginView(message) {
+  clearTimers();
+  user = null;
+  const fEmail = h('input', { type: 'email', placeholder: 'Email người vận hành', autocomplete: 'username' });
+  const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
+  const err = h('div', { class: 'err', role: 'alert' }, message || '');
+  const btn = h('button', { style: 'width: 100%; margin-top: 16px;' }, 'Đăng nhập Operator');
+  const REASONS = {
+    operator_login_denied: 'Email hoặc mật khẩu không đúng.',
+    operator_auth_not_configured: 'Desktop chưa cấu hình Supabase (VISTA_SUPABASE_URL / VISTA_SUPABASE_ANON_KEY).',
+    'operator_access_denied:missing_robot_control': 'Truy cập bị từ chối: tài khoản chưa được cấp quyền robot.control.',
+    'operator_access_denied:role_not_operator': 'Truy cập bị từ chối: vai trò của tài khoản không phải nhân sự vận hành (instructor/school_admin). Học sinh không thể vận hành robot.',
+    'operator_access_denied:organization_not_configured': 'Bị chặn: so101-pair.json chưa khai báo operatorOrganizationId.',
+    'operator_access_denied:wrong_organization_or_inactive': 'Truy cập bị từ chối: quyền robot.control không thuộc tổ chức được cấu hình hoặc membership không hoạt động.',
+    'operator_access_denied:verification_unavailable': 'Không xác minh được quyền với Education API (kiểm tra mạng/VISTA_EDUCATION_API).'
+  };
+  const go = async () => {
+    err.textContent = ''; btn.disabled = true; btn.textContent = 'Đang xác thực…';
+    try {
+      await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value });
+      fPass.value = '';
+      operatorShell();
+    } catch (e) {
+      const raw = String(e?.message || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+      err.textContent = REASONS[raw] || `Truy cập bị từ chối (${raw || 'lỗi không xác định'}).`;
+      btn.disabled = false; btn.textContent = 'Đăng nhập Operator';
+    }
+  };
+  btn.onclick = go;
+  [fEmail, fPass].forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); }));
+  root.replaceChildren(h('div', { class: 'login-view' },
+    h('div', { class: 'login-brand-panel' },
+      h('div', { class: 'login-brand-head' }, h('h1', {}, 'VISTA Lab Station'), h('span', { class: 'pill-tag neutral' }, 'Operator mode')),
+      h('div', { class: 'login-robot-art' }, robotSvg()),
+      h('div', { class: 'login-brand-foot' }, h('h2', {}, 'Robot Control Station'), h('p', {}, 'Chỉ dành cho người vận hành được ủy quyền (robot.control). Quyền được kiểm tra với máy chủ, không lưu mật khẩu trên thiết bị.'))),
+    h('div', { class: 'login-form-panel' }, h('div', { class: 'login-sheet' },
+      h('h2', {}, 'Đăng nhập người vận hành'),
+      h('div', { class: 'subtitle' }, 'Tài khoản nhân sự (Supabase Auth). Không cần đăng nhập học sinh.'),
+      h('label', { class: 'f-label' }, 'Email'), fEmail,
+      h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
+      err, btn,
+      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => loginView() }, '← Đăng nhập học sinh'))))));
+  fEmail.focus();
+}
+
+function operatorShell() {
+  clearTimers();
+  sheetEl = h('div', { class: 'work-sheet' });
+  const state = h('div', { class: 'profile-meta' }, 'Operator · robot.control');
+  root.replaceChildren(h('div', { class: 'app-shell' },
+    h('aside', { class: 'app-sidebar' },
+      h('div', { class: 'sidebar-brand' }, h('div', { class: 'sidebar-brand-title' }, 'VISTA'), h('p', {}, 'Operator mode')),
+      h('nav', { class: 'sidebar-nav' }, h('button', { class: 'active' }, 'Robot Control Station')),
+      h('div', { style: 'flex: 1;' }),
+      h('div', { class: 'sidebar-profile' },
+        h('div', { class: 'profile-info' }, h('div', { class: 'profile-name' }, 'Người vận hành'), state),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Thoát'))),
+    sheetEl));
+  // authorization can end at any time (token expiry, revoked permission): fall back to the Operator login and stop showing the station
+  every(async () => {
+    const st = await bridge.operatorStatus().catch(() => null);
+    if (!st?.authorized) { await bridge.lelabHide?.().catch(() => {}); try { await bridge.lelabDisarm(); } catch { /* none */ } operatorLoginView('Phiên Operator đã hết hạn hoặc bị thu hồi. Đăng nhập lại để tiếp tục.'); }
+  }, 5000);
+  robotControlStationView();
+}
+
 /* ==========================================================================
    Shell: Framed-Sheet Architecture
    ========================================================================== */
@@ -518,6 +590,9 @@ function shell() {
     } else if (k === 'setup') {
       sidebarCoursesEl.hidden = true;
       setupWizardView();
+    } else if (k === 'station') {
+      sidebarCoursesEl.hidden = true;
+      robotControlStationView();
     } else if (k === 'robot') {
       sidebarCoursesEl.hidden = true;
       robotStationView();
@@ -587,6 +662,134 @@ async function dashboardView() {
     h('p', { class: 'robot-meta' }, `Runtime kind: ${runtimeKind} · physical motion disabled · diagnostics refreshed ${new Date().toLocaleTimeString()}`)));
 }
 
+
+/* ==========================================================================
+   Robot Control Station — embedded Hugging Face LeLab (Apache-2.0, commit 9b5afae, unmodified) behind the VISTA Desktop gateway.
+   Opening this screen never moves a motor. The embedded view is a separate sandboxed WebContents; the main process validates every
+   motor-moving request (serials, calibration hashes, exclusive ownership) before LeLab sees it.
+   ========================================================================== */
+
+/* SO-101 first-run onboarding (new computer): discover adapters -> assign Leader/Follower -> import or create calibration -> pin it. Never opens a port or moves a motor. */
+function so101OnboardingPanel(onChanged) {
+  const box = h('div', { class: 'onboarding-body', style: 'padding:8px 12px;display:grid;gap:10px' });
+  let ob = null, msg = '';
+  const field = (label, control) => h('label', { style: 'display:grid;gap:2px;font-size:12px' }, label, control);
+  const run = async (fn) => { try { await fn(); msg = ''; } catch (error) { msg = error.message || String(error); } await load(); onChanged?.(); };
+  async function load() { try { ob = await bridge.onboardingStatus(); } catch (error) { msg = error.message; } draw(); }
+  function draw() {
+    if (!ob) { box.replaceChildren('Đang kiểm tra…'); return; }
+    const adapters = ob.adapters?.adapters || [];
+    const kids = [];
+    kids.push(h('div', { class: 'faint' }, `Trạng thái: ${({ NO_CONFIG: 'CHƯA CẤU HÌNH', DEVICES_SAVED_CALIBRATION_PENDING: 'ĐÃ GÁN LEADER/FOLLOWER · CHỜ HIỆU CHUẨN', PAIR_READY: 'SẴN SÀNG', CONFIG_ERROR: `LỖI CẤU HÌNH (${ob.error})` })[ob.state] || ob.state}`),
+      h('div', { class: 'faint' }, `LeLab: ${ob.checks.lelabPython ? 'đã cài' : 'CHƯA CÀI — cài LeLab (uv tool install, xem docs/DESKTOP_FRESH_MACHINE_ONBOARDING.md) hoặc đặt VISTA_LELAB_PYTHON'} · Action guard: ${ob.checks.guard ? 'có' : 'THIẾU'} · Thư mục hiệu chuẩn: ${ob.calibrationRoot}`));
+    kids.push(h('div', {}, h('b', {}, `Bộ chuyển USB đang cắm (${adapters.length}) `), h('button', { class: 'ghost', onclick: load }, 'Làm mới'),
+      adapters.length ? h('ul', { style: 'margin:4px 0 0 16px' }, ...adapters.map((a) => h('li', {}, `${a.serial} · ${a.label}${a.usbVendorId ? ` · USB ${a.usbVendorId}:${a.usbProductId}` : ''} · hiện ở ${a.device}${a.so101Candidate ? '' : ' · KHÔNG nhận dạng là bo SO-101 (vẫn có thể chọn thủ công)'}`)))
+        : h('div', { class: 'faint' }, ob.adapters?.platformSupported === false ? 'Hệ điều hành này không có /dev/serial/by-id: chưa hỗ trợ tự phát hiện.' : 'Chưa thấy bộ chuyển nào. Cắm cáp USB/nguồn của Leader và Follower rồi bấm Làm mới.')));
+    if (ob.state === 'NO_CONFIG' || ob.state === 'CONFIG_ERROR') {
+      const opt = (placeholder) => [h('option', { value: '' }, placeholder), ...adapters.map((a) => h('option', { value: a.serial }, `${a.serial} (${a.device})`))];
+      const leader = h('select', {}, ...opt('— chọn Leader —')), follower = h('select', {}, ...opt('— chọn Follower —'));
+      const org = h('input', { type: 'text', placeholder: 'UUID tổ chức của Operator (từ quản trị Education)', style: 'min-width:340px' });
+      kids.push(h('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:end' },
+        field('Leader (tay điều khiển)', leader), field('Follower (tay robot)', follower), field('Tổ chức Operator', org),
+        h('button', { class: 'primary', onclick: () => run(() => { if (!leader.value || !follower.value) throw new Error('Hãy tự chọn Leader và Follower — hệ thống không đoán.'); return bridge.onboardingSaveDevices({ leaderSerial: leader.value, followerSerial: follower.value, organizationId: org.value.trim() || undefined, roleCodes: ['instructor', 'school_admin'], replace: ob.state === 'CONFIG_ERROR' }); }) }, 'Lưu gán thiết bị')),
+        h('div', { class: 'faint' }, 'Mẹo: rút một cáp, bấm Làm mới, xem bộ chuyển nào biến mất để biết đó là tay nào.'));
+    }
+    if (ob.state === 'DEVICES_SAVED_CALIBRATION_PENDING') {
+      const cp = ob.configuredPair;
+      kids.push(h('div', {}, `Leader ${cp.leaderSerial}: ${cp.leaderPresent ? 'đang cắm' : 'KHÔNG thấy'} · Follower ${cp.followerSerial}: ${cp.followerPresent ? 'đang cắm' : 'KHÔNG thấy'}`));
+      const pick = {};
+      for (const role of ['leader', 'follower']) {
+        const files = cp.calibration[role] || [];
+        const sel = h('select', {}, h('option', { value: '' }, files.length ? '— chọn hiệu chuẩn hợp lệ —' : '— chưa có file —'), ...files.filter((f) => f.ok).map((f) => h('option', { value: f.file }, `${f.file}${f.conventionalName ? ' (tên chuẩn)' : ''}`)));
+        pick[role] = sel;
+        const path = h('input', { type: 'text', placeholder: 'đường dẫn tuyệt đối tới file hiệu chuẩn .json để nhập', style: 'min-width:340px' });
+        kids.push(h('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:end' }, field(`Hiệu chuẩn ${role === 'leader' ? 'Leader' : 'Follower'}`, sel), field('Nhập từ file', path),
+          h('button', { class: 'ghost', onclick: () => run(() => bridge.onboardingImportCalibration({ role, sourcePath: path.value.trim() })) }, 'Nhập (không ghi đè)')),
+          ...files.filter((f) => !f.ok).map((f) => h('div', { class: 'faint', style: 'color:#e57373' }, `${role}: ${f.file} không dùng được (${f.error})`)));
+      }
+      kids.push(h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' },
+        h('button', { class: 'primary', onclick: () => run(async () => { if (!pick.leader.value || !pick.follower.value) throw new Error('Chọn file hiệu chuẩn cho cả hai tay.'); if (!window.confirm('Ghim hiệu chuẩn đã chọn (SHA-256) cho cặp SO-101 này? Tên file không chứng minh nó thuộc đúng tay — hãy chắc chắn.')) return; await bridge.onboardingFinalize({ confirmed: true, leaderConfig: pick.leader.value, followerConfig: pick.follower.value }); }) }, 'Hoàn tất cấu hình'),
+        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → "Cho phép điều khiển motor" → dùng LeLab Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
+    }
+    if (ob.state === 'PAIR_READY') kids.push(h('div', { class: 'faint' }, 'Cặp SO-101 đã cấu hình và hiệu chuẩn đã được ghim; được nạp lại sau khi khởi động lại ứng dụng.'));
+    if (msg) kids.push(h('div', { role: 'alert', style: 'color:#e57373' }, `Lỗi: ${msg}`));
+    box.replaceChildren(...kids);
+  }
+  load();
+  return { el: box, reload: load };
+}
+
+async function robotControlStationView() {
+  let status = null, notice = '', busy = false;
+  const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:0;border-top:1px solid var(--line,#333);background:#000;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
+  const rect = () => { const r = mount.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
+  const modeLabel = () => {
+    const mode = status?.mode || 'DISCONNECTED';
+    return mode === 'MANUAL_TELEOPERATION' ? 'MANUAL TELEOPERATION · LIVE HARDWARE' : mode === 'CALIBRATION' ? 'CALIBRATION · LIVE HARDWARE' : mode.startsWith('IDLE') ? 'IDLE · no motor owner' : 'DISCONNECTED';
+  };
+  const chip = (label, value, tone = '') => h('span', { class: `station-chip ${tone}`, title: label }, h('b', {}, label), ' ', value);
+  const noticeEl = h('div', { class: 'faint', 'aria-live': 'polite' });
+  const panel = h('div', { class: 'station-chips', role: 'list' });
+  const onboarding = so101OnboardingPanel(() => refresh());
+  const onboardingEl = h('details', { class: 'station-onboarding' }, h('summary', {}, 'Thiết lập SO-101 trên máy này (phát hiện cổng, gán Leader/Follower, hiệu chuẩn)'), onboarding.el);
+  const startBtn = h('button', { class: 'primary', onclick: async () => {
+    if (busy) return; busy = true; render();
+    try {
+      status = await bridge.lelabStart(true);
+      await bridge.lelabShow(rect()); mount.replaceChildren(); notice = 'LeLab đã sẵn sàng. Chưa có motor nào được bật.';
+    } catch (error) { notice = `Không khởi động được: ${error.message}`; }
+    busy = false; await refresh();
+  } }, 'Khởi động (không điều khiển motor)');
+  const stopBtn = h('button', { class: 'ghost', onclick: async () => {
+    if (busy) return; busy = true; render();
+    try { status = await bridge.lelabStop(); mount.replaceChildren('Đã dừng.'); notice = 'Đã dừng LeLab và giải phóng cổng serial. Nếu teleoperation đang chạy, torque Follower đã tắt (arm có thể sụp xuống).'; } catch (error) { notice = `Lỗi khi dừng: ${error.message}`; }
+    busy = false; await refresh();
+  } }, 'Dừng & ngắt kết nối');
+  const armBtn = h('button', { class: 'danger-action', onclick: async () => {
+    if (busy) return;
+    if (!window.confirm('CHO PHÉP LeLab điều khiển motor trong 60 giây?\n\nTrang Teleoperation/Calibration của LeLab bật torque Follower ngay khi mở. Đặt Leader và Follower cùng tư thế giữa, có người giám sát và sẵn sàng cắt nguồn motor Follower. Quyền chỉ dùng được một lần.')) return;
+    busy = true; render();
+    try { status = await bridge.lelabArm(true); notice = 'Đã cho phép MỘT lần bắt đầu điều khiển trong 60 giây. Mở trang Teleoperation/Calibration ngay bây giờ.'; } catch (error) { notice = `Lỗi: ${error.message}`; }
+    busy = false; await refresh();
+  } }, 'Cho phép điều khiển motor (60 s, một lần)');
+  function render() {
+    const svc = status?.service;
+    const armed = Boolean(status?.armed), owner = status?.hardware?.owner || 'NONE';
+    panel.replaceChildren(
+      chip('Service', svc ? svc.state : 'STOPPED', svc?.state === 'RUNNING' ? 'ok' : svc?.state === 'ERROR' ? 'bad' : ''),
+      chip('Chế độ', modeLabel(), owner === 'NONE' ? '' : 'warn'),
+      chip('SO-101', status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? 'ok' : 'bad'),
+      chip('Cho phép motor', armed ? 'ĐÃ CHO PHÉP (một lần, 60 giây)' : 'CHƯA', armed ? 'warn' : ''),
+      chip('Action guard', svc?.guard ? (svc.guard.installed ? `ĐANG BẬT · đã từ chối ${svc.guard.refusals} lệnh${svc.guard.lastRefusal ? ` (gần nhất: ${svc.guard.lastRefusal})` : ''}` : 'CHƯA CÀI — không điều khiển') : 'chưa chạy', svc?.guard?.installed ? (svc.guard.refusals ? 'warn' : 'ok') : svc?.state === 'RUNNING' ? 'bad' : ''),
+      chip('Operator', status?.operator?.authorized ? (status.operator.expiresAt ? `đã xác thực · phiên làm mới tự động (token còn ${Math.max(0, Math.round((status.operator.expiresAt - Date.now()) / 60000))} phút)` : 'đã xác thực') : `CHƯA XÁC THỰC (${status?.operator?.reason || 'đăng nhập Operator'})`, status?.operator?.authorized ? 'ok' : 'bad'),
+      chip('Quyền robot', owner),
+      chip('Camera', 'NOT CONNECTED'),
+      status?.lastRefusal ? chip('Từ chối', `${status.lastRefusal.gate}: ${status.lastRefusal.reason}`, 'bad') : ''
+    );
+    startBtn.disabled = busy || svc?.state === 'RUNNING' || svc?.state === 'STARTING';
+    stopBtn.disabled = busy || !svc || svc.state === 'STOPPED';
+    armBtn.disabled = busy || svc?.state !== 'RUNNING' || Boolean(status?.armed);
+    noticeEl.textContent = notice;
+    titleMode.textContent = modeLabel();
+  }
+  const titleMode = h('span', { class: 'mode-label' }, 'DISCONNECTED');
+  async function refresh() { try { status = await bridge.lelabStatus(); } catch (error) { notice = error.message; } if (status && !status.pair && !onboardingEl.open) onboardingEl.open = true; render(); }
+  sheetEl.style.overflow = 'hidden'; // one surface: the embedded view fills the content area, no nested scrolling
+  sheetEl.replaceChildren(h('div', { class: 'station-page' },
+    h('div', { class: 'station-bar' },
+      h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
+      panel),
+    noticeEl, onboardingEl, mount));
+  const relayout = () => { if (status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
+  window.addEventListener('resize', relayout);
+  sheetEl.addEventListener('scroll', relayout, { passive: true }); // the native LeLab view does not scroll with the DOM
+  const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(relayout) : null; observer?.observe(mount);
+  timers.push(() => { window.removeEventListener('resize', relayout); sheetEl.removeEventListener('scroll', relayout); sheetEl.style.overflow = ''; observer?.disconnect(); bridge.lelabHide().catch(() => {}); bridge.lelabDisarm?.().catch(() => {}); });
+  await refresh();
+  if (status?.service?.state === 'RUNNING') { await bridge.lelabShow(rect()).catch((error) => { notice = error.message; }); mount.replaceChildren(); }
+  every(refresh, 1500);
+}
+
 async function robotStationView() {
   const armSlots = ['leader-a', 'follower-a', 'leader-b', 'follower-b'];
   const armRole = (slot) => slot.startsWith('leader-') ? 'leader' : 'follower';
@@ -627,6 +830,9 @@ async function robotStationView() {
   let cartesianTarget = [0.20, 0.00, 0.15];
   let cartesianStatus = 'Experimental simulation only · checkIk URDF and MuJoCo gripper-frame offset differs by about 19.9 mm; targets are rejected above 20 mm.';
   let cartesianBusy = false;
+  let physical = null;            // physical commissioning status from the Edge Runtime (null = no physical capability reported)
+  let armTtlSeconds = 300;
+  let armConfirmed = false;
   let twinViewer = null;
   let twinCancel = null;
   let twinMounting = false;
@@ -765,6 +971,7 @@ async function robotStationView() {
           || roles[slot].status;
       }
     } catch {}
+    try { physical = bridge.physicalCommissioningStatus ? await bridge.physicalCommissioningStatus() : null; } catch { physical = null; }
     try { calibration = await bridge.edgeCalibrationStatus(); } catch (error) { calibration = { status: 'unavailable', error: error.message }; }
     try {
       const profileResult = await bridge.edgeCalibrationProfiles(armRole(calibrationRole));
@@ -959,6 +1166,41 @@ async function robotStationView() {
           } }, twinViewer ? 'Twin loaded' : twinMounting ? 'Loading Twin…' : 'Load SO-101 Twin')),
         h('div', { class: 'teleop-twin-viewport', 'data-fake-twin': true }),
         h('p', { class: 'robot-meta', 'data-follower-feedback': true, 'aria-live': 'polite' }, Object.entries(teleopState.feedback || {}).map(([name, value]) => `${name.replaceAll('_', ' ')} ${Number(value).toFixed(3)} rad`).join(' · ') || 'Follower feedback will appear after an accepted fake command.')));
+    // Physical commissioning: operator arming of ONE follower. Locked unless the Edge reports READY (owner-verified profile, connected and calibrated follower).
+    const physicalLabel = () => {
+      if (!physical) return { text: 'SIMULATION', state: 'SIMULATION' };
+      const mock = physical.kind === 'MOCK';
+      if (physical.state === 'FAULT') return { text: mock ? 'MOCK — FAULT' : 'PHYSICAL — FAULT', state: 'FAULT' };
+      if (physical.state === 'ARMED') return { text: `${mock ? 'MOCK' : 'PHYSICAL'} — ARMED · ${Math.round(physical.armed?.expiresInSeconds ?? 0)} s left`, state: 'ARMED' };
+      if (physical.state === 'READY') return { text: mock ? 'MOCK — READY (test follower)' : 'PHYSICAL — READY', state: 'READY' };
+      return { text: 'PHYSICAL — NOT COMMISSIONED', state: 'NOT_COMMISSIONED' };
+    };
+    const physicalPanel = h('section', { class: 'robot-teleop-panel', 'aria-label': 'Physical commissioning', 'data-physical-panel': physicalLabel().state },
+      h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Physical commissioning · operator arming'),
+        h('p', {}, 'Hardware stays locked until you arm it here, at the robot. Arming is bound to this follower, expires on its own (max 10 minutes), is never saved, and is cancelled by E-stop, a fault, or a lost connection. It never re-arms itself.')),
+        h('span', { class: 'robot-state', 'data-state': physicalLabel().state }, physicalLabel().text)),
+      physical && physical.reasons?.length ? h('ul', { class: 'robot-meta', 'data-physical-reasons': true }, ...physical.reasons.map((reason) => h('li', {}, `Blocked: ${reason}`))) : null,
+      physical && physical.profile ? h('p', { class: 'robot-meta' }, `Verified profile: ${physical.profile.loaded ? `loaded (arm ${physical.profile.arm}, stop ${physical.profile.safeStop}, verified by ${physical.profile.verifiedBy})` : `not loaded (${physical.profile.problem || 'missing'})`} · Follower: ${physical.follower?.connected ? 'connected' : 'not connected'}${physical.follower?.calibrated ? ', calibrated' : ''}${physical.lastDisarm ? ` · last disarm: ${physical.lastDisarm}` : ''}`) : h('p', { class: 'robot-empty' }, 'The Edge Runtime reports no physical capability.'),
+      h('div', { class: 'robot-actions' },
+        h('label', { class: 'robot-field' }, 'Arming time',
+          h('select', { 'aria-label': 'Arming time', onchange: (event) => { armTtlSeconds = Number(event.target.value); } },
+            ...[[60, '1 minute'], [300, '5 minutes'], [600, '10 minutes (maximum)']].map(([value, label]) => h('option', { value: String(value), selected: armTtlSeconds === value }, label)))),
+        h('label', { class: 'robot-consent' }, h('input', { type: 'checkbox', checked: armConfirmed, onchange: (event) => { armConfirmed = event.target.checked; render(); } }),
+          ' I am at the robot, the workspace is clear, and a second person is at the emergency stop.'),
+        h('button', { class: 'primary', 'data-physical-arm': true, disabled: busy || !physical || physical.state !== 'READY' || !armConfirmed, onclick: async () => {
+          try {
+            if (!window.confirm(`Arm the follower for ${Math.round(armTtlSeconds / 60)} minute(s)? Motion becomes possible.`)) return;
+            await bridge.physicalCommissioningArm(armTtlSeconds, true); armConfirmed = false; setNotice('Follower armed. It disarms by itself when time runs out.', 'status'); await loadState(); render();
+          } catch (error) { setNotice(`Arming refused: ${error.message}`, 'error'); }
+        } }, 'Arm follower'),
+        h('button', { class: 'ghost', 'data-physical-disarm': true, disabled: !physical || physical.state !== 'ARMED', onclick: async () => {
+          try { await bridge.physicalCommissioningDisarm(); setNotice('Follower disarmed.', 'status'); await loadState(); render(); }
+          catch (error) { setNotice(`Disarm request failed: ${error.message}`, 'error'); }
+        } }, 'Disarm'),
+        h('button', { class: 'danger-action', 'data-physical-estop': true, onclick: async () => {
+          try { await bridge.safetyEmergencyStop(); await loadState(); render(); }
+          catch (error) { setNotice(`Emergency stop request failed: ${error.message}`, 'error'); }
+        } }, 'Emergency stop')));
     const cartesianPanel = h('section', { class: 'robot-teleop-panel', 'aria-label': 'Cartesian SO-101 simulation control' },
       h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Experimental Cartesian · checkIk FK/IK'), h('p', {}, 'Simulation only. URDF-based 5-axis IK uses checkIk base_link metres; the gripper holds its simulation value. A systematic 19.9 mm end-effector frame offset is still under review.')),
         h('span', { class: 'robot-state', 'data-state': 'SIMULATION' }, 'SIMULATION')),
@@ -978,13 +1220,13 @@ async function robotStationView() {
       h('p', { class: 'robot-meta', role: 'status', 'aria-live': 'polite' }, cartesianStatus));
     sheetEl.replaceChildren(h('div', { class: 'sheet-container robot-station' },
       h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'SO-101 connection & calibration'), h('p', { class: 'view-subline' }, 'LeLab-inspired Leader/Follower setup, adapted to VISTA’s local Edge Runtime and security boundaries.'))),
-      h('div', { class: 'setup-summary', 'aria-label': 'Physical teleoperation safety lock', 'data-physical-motion-lock': 'disabled' }, h('span', { class: 'setup-badge' }, 'MOTION DISABLED'), ' Physical teleoperation is disabled. Connection and calibration require direct operator confirmation. Fake-device teleoperation runs only in simulation; no physical follower command path is available.'),
+      h('div', { class: 'setup-summary', 'aria-label': 'Physical teleoperation safety lock', 'data-physical-motion-lock': 'disabled' }, h('span', { class: 'setup-badge' }, physical && physical.state === 'ARMED' ? 'FOLLOWER ARMED' : 'MOTION DISABLED'), ' Physical teleoperation is disabled. Connection and calibration require direct operator confirmation. Fake-device teleoperation runs only in simulation; no physical follower command path is available.'),
       notice ? h('p', { class: noticeKind === 'error' ? 'robot-error' : 'setup-notice', role: noticeKind === 'error' ? 'alert' : 'status' }, notice) : null,
       h('div', { class: 'robot-section-title' }, h('div', {}, h('h2', {}, 'Connection'), h('p', {}, 'Scan actual OS serial ports, then assign different explicit ports to the Leader and Follower.')),
         h('button', { class: 'ghost', disabled: busy, onclick: scanPorts }, busy ? 'Working…' : 'Scan serial ports')),
       ports.length ? h('p', { class: 'robot-meta' }, `${ports.length} port(s) discovered by pyserial. “Likely robot” is a USB description heuristic, not device verification.`) : h('p', { class: 'robot-empty' }, scanned ? 'No serial ports are currently available. Connect the arm’s USB adapters and scan again.' : 'No device discovery has been run. Scanning does not fabricate ports or open a serial connection.'),
       h('div', { class: 'robot-role-grid' }, ...armSlots.map(rolePanel)),
-      calControls, policyPanel, cartesianPanel, fakeTeleop,
+      physicalPanel, calControls, policyPanel, cartesianPanel, fakeTeleop,
       h('button', { class: 'robot-twin-link', onclick: () => document.querySelector('[data-k="twin"]')?.click() }, 'Open the existing authorized SO-101 Digital Twin')));
   };
   render();
@@ -1016,7 +1258,7 @@ async function setupWizardView() {
       setupCard('MuJoCo simulation', health.simulation?.available ? 'READY' : (driver('mujoco') === 'READY' ? 'ACTION REQUIRED' : 'BLOCKED'), health.simulation?.available ? `MuJoCo ${health.simulation.engine} · ${health.simulation.model} · mô hình sáu khớp đã xác thực.` : (health.simulation?.error || 'MuJoCo chưa có trong Edge Runtime này. Schematic không được xem là mô phỏng vật lý.')),
       setupCard('Device provisioning', provisioning?.state === 'ACTIVE' ? 'READY' : (provisioning?.state === 'KEY_READY' ? 'ACTION REQUIRED' : 'NOT PROVISIONED'),
         provisioning?.state === 'ACTIVE' ? `Backend xác nhận ACTIVE · ${provisioning.deviceId} · SHA-256 ${provisioning.fingerprint?.slice(0, 16) || 'n/a'}…` : (provisioning?.state === 'KEY_READY' ? `Khóa Ed25519 được mã hoá trong kho hệ điều hành · SHA-256 ${provisioning.fingerprint?.slice(0, 16) || 'n/a'}… Nhập mã dùng một lần do quản trị viên VISTA cấp.` : 'Tạo khóa cục bộ, sau đó nhập mã enrollment dùng một lần do quản trị viên VISTA cấp.')),
-      setupCard('MQTT connectivity', 'BLOCKED', 'Cần provisioning và chứng thư AWS IoT; không kết nối Production AWS.'),
+      setupCard('MQTT connectivity', 'DISABLED', 'Mặc định TẮT. Chỉ bật theo xác nhận rõ ràng trong Cài đặt (cần VISTA_IOT_ENABLED=true khi khởi động). Kết nối không có nghĩa robot sẵn sàng.'),
       setupCard('Final readiness', robotStatus?.connected && robotStatus.calibrated ? 'SIMULATION ONLY' : 'SIMULATION ONLY', 'Chỉ simulation được phép. Chuyển động vật lý bị tắt trong driver.')
     );
     if (notice) rows.prepend(h('p', { class: 'setup-notice', role: 'status' }, notice));
@@ -1136,9 +1378,38 @@ async function settingsView() {
     const iotState = h('p', { class: 'faint', role: 'status', 'aria-live': 'polite' });
     renderIot();
     const updateIotState = () => { iotState.textContent = iot.certificateReady
-      ? 'Credential files are present; MQTT remains disabled. The key stays on disk and only its file reference is shown here.'
+      ? 'Credential files are present. MQTT stays disabled until the operator confirms below. The key stays on disk and only its file reference is shown here.'
       : 'BLOCKED · chưa đủ CA/certificate/private key do chủ dự án cấp. MQTT chưa kết nối.'; };
     updateIotState();
+    const iotFactsBox = h('div', { class: 'station-status-list', role: 'list' });
+    const iotMessage = h('p', { class: 'faint', role: 'status', 'aria-live': 'polite' });
+    const iotConfirm = h('input', { type: 'checkbox', id: 'iot-connect-confirm' });
+    const iotConnect = h('button', { class: 'primary', disabled: true, onclick: async () => {
+      iotConnect.disabled = true; iotMessage.textContent = 'Đang kết nối AWS IoT (chỉ trạng thái, không điều khiển robot)…';
+      try { iot = await bridge.connectIotRuntime(iotConfirm.checked); iotMessage.textContent = 'Đã kết nối MQTT. Robot KHÔNG tự động sẵn sàng: xem bốn trạng thái bên trên.'; }
+      catch (error) { iotMessage.textContent = `Không kết nối: ${error.message}`; }
+      iotConfirm.checked = false; renderFacts();
+    } }, 'Kết nối AWS IoT');
+    const iotDisconnect = h('button', { class: 'ghost', onclick: async () => {
+      try { iot = await bridge.disconnectIotRuntime(); iotMessage.textContent = 'Đã ngắt kết nối. Shadow được cập nhật offline.'; }
+      catch (error) { iotMessage.textContent = `Không ngắt được: ${error.message}`; }
+      renderFacts();
+    } }, 'Ngắt kết nối');
+    const renderFacts = () => {
+      const f = iot.facts || {};
+      const mc = f.mqttConnectivity || { state: 'DISABLED', connected: false };
+      const yn = (v) => (v ? 'YES' : 'NO');
+      const row = (label, value, detail) => h('section', { class: 'station-status-row', role: 'listitem' }, h('div', {}, h('h2', {}, label), h('p', {}, detail)), h('span', { class: 'station-state is-neutral' }, value));
+      iotFactsBox.replaceChildren(
+        row('1 · MQTT connectivity', mc.state, mc.policyEnabled ? 'Chính sách vận hành: VISTA_IOT_ENABLED=true.' : 'VISTA_IOT_ENABLED chưa đặt khi khởi động: kết nối bị khóa theo chính sách vận hành.'),
+        row('2 · Hardware detected', yn(f.hardwareDetected), 'Một SO-101 follower thật đã kết nối vào Edge Runtime (follower giả không tính).'),
+        row('3 · Hardware commissioned', yn(f.hardwareCommissioned), 'Profile cơ khí đã xác minh, calibration khớp, không lỗi.'),
+        row('4 · Physical execution authorized', yn(f.physicalExecutionAuthorized), 'Người vận hành đã arm follower này tại máy (còn hạn) và MQTT đang kết nối.'));
+      iotConnect.disabled = !(iot.policyEnabled && iot.certificateReady && iotConfirm.checked && !mc.connected);
+      iotDisconnect.disabled = !(mc.connected || mc.optedIn);
+    };
+    iotConfirm.onchange = renderFacts;
+    renderFacts();
     const cloudRows = h('div', { class: 'station-status-list', role: 'list' }, h('p', { class: 'robot-meta' }, 'Đang kiểm tra API và runtime…'));
     const refreshCloud = async () => {
       const rows = [];
@@ -1152,7 +1423,8 @@ async function settingsView() {
       } catch (error) { rows.push(['Robot entitlement', 'UNVERIFIED', error.message]); }
       try { const diag = await bridge.edgeDiagnostics(); rows.push(['Runtime readiness', diag.state || 'UNVERIFIED', diag.error || `Local Edge ${diag.health?.version || 'unavailable'}`]); }
       catch (error) { rows.push(['Runtime readiness', 'UNVERIFIED', error.message]); }
-      rows.push(['AWS IoT connection', 'DISABLED', 'VISTA_IOT_ENABLED is not set; production dispatch remains OFF.']);
+      try { iot = await bridge.iotProvisioningStatus(); } catch {}
+      { const mc = iot.facts?.mqttConnectivity; rows.push(['AWS IoT connection', mc?.state || 'DISABLED', mc?.connected ? 'MQTT connected (connectivity only; not hardware readiness).' : (mc?.policyEnabled ? 'Chưa kết nối; cần xác nhận của người vận hành.' : 'VISTA_IOT_ENABLED is not set; production dispatch remains OFF.')]); }
       rows.push(['Certificate status', iot.certificateReady ? 'FILES PRESENT · NOT VERIFIED' : 'MISSING', 'File presence does not establish certificate validity or AWS attachment.']);
       rows.push(['Last heartbeat / command / acknowledgement', 'NOT AVAILABLE', 'No connected device session or MQTT event has been verified.']);
       cloudRows.replaceChildren(...rows.map(([label, stateText, detail]) => h('section', { class: 'station-status-row', role: 'listitem' }, h('div', {}, h('h2', {}, label), h('p', {}, detail)), h('span', { class: 'station-state is-neutral' }, stateText))));
@@ -1178,8 +1450,12 @@ async function settingsView() {
         h('p', {}, `${iot.endpoint}:${iot.port} · Thing ${iot.thingName}`),
         h('p', { class: 'faint' }, `Database robot UUID ${iot.robotId} · ${iot.topicPrefix}/{robotId}/[commands|ack|status|telemetry]`),
         iotFiles, iotState,
-        h('p', { class: 'faint' }, 'Mutual TLS · QoS 1 · production dispatch OFF. Desktop không tạo certificate, không dùng AWS access key, không gửi message thử nghiệm.'),
-        h('p', { class: 'faint' }, 'MQTT chưa được kết nối cho đến khi có certificate và tích hợp runtime qua safety gate được chấp nhận trên môi trường cô lập.')),
+        h('p', { class: 'faint' }, 'Mutual TLS · QoS 1 · Desktop không tạo certificate, không dùng AWS access key, không gửi message thử nghiệm.'),
+        h('h2', {}, 'Kết nối AWS IoT (opt-in, chỉ báo trạng thái)'),
+        h('p', { class: 'faint' }, 'Mặc định TẮT và không tự kết nối khi khởi động. Kết nối chỉ báo trạng thái Edge; nó không arm robot, không bật torque và không cho phép lệnh chuyển động (các cổng M1–M6 vẫn áp dụng riêng).'),
+        iotFactsBox,
+        h('label', { class: 'robot-consent' }, iotConfirm, 'Tôi là người vận hành tại máy này và xác nhận kết nối Desktop tới AWS IoT cho một phiên (không lưu lại).'),
+        h('div', { class: 'button-row' }, iotConnect, iotDisconnect), iotMessage),
       h('section', { class: 'detail-panel', 'aria-label': 'Cloud connection diagnostics' },
         h('h2', {}, 'Cloud connection diagnostics'),
         h('button', { class: 'ghost', onclick: refreshCloud }, 'Làm mới trạng thái'), cloudRows),

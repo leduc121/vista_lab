@@ -57,6 +57,7 @@ jobs:
       - run: npm run build:edge-runtime
         shell: bash
       - run: npm run build:renderer
+      - run: npm run build:lelab-ui
       - run: npx electron-builder ${{ matrix.target }} --publish never
       - run: npm run release:checksums
       - name: Record build provenance

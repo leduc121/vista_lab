@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, dialog, ipcMain, safeStorage, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -13,7 +13,13 @@ const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
 const { RecordingManager } = require('./recording-manager');
+const { assertMayConnect, connectivityFacts } = require('./iot-policy');
 const { PolicyActionRecorder } = require('./policy-action-recorder');
+const { LeLabService } = require('./lelab-service');
+const { RobotControlStation } = require('./lelab-station');
+const { loadPairConfig } = require('./lelab-policy');
+const onboarding = require('./so101-onboarding');
+const { OperatorAuth } = require('./operator-auth');
 
 const defaults = {
   mock: process.env.VISTA_DESKTOP_DEMO === '1',
@@ -71,7 +77,11 @@ const loadConfig = () => {
 let config;
 let client;
 let mainWindow;
+let robotStation;
 let activeDraftOwner = null;
+// MQTT connectivity is OFF at every start. It is switched on only by an explicit local confirmation (IPC iot:runtime-connect), only when the
+// operator launched the app with VISTA_IOT_ENABLED=true, and it is never saved to disk. It does not arm, enable torque or authorize motion.
+let iotOptIn = false;
 const edgeRuntime = new EdgeRobotRuntime();
 let edgeSupervisor;
 let deviceProvisioning;
@@ -151,7 +161,8 @@ app.whenReady().then(() => {
   config = loadConfig();
   client = createClient(config);
   edgeSupervisor = new EdgeSupervisor({ app, logPath: path.join(app.getPath('userData'), 'logs', 'edge-runtime.jsonl'), modelPath: config.mujocoModelPath,
-    runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython, roboticsSource: config.roboticsSource });
+    runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython, roboticsSource: config.roboticsSource,
+    physicalProfilePath: path.join(app.getPath('userData'), 'physical-profile.json') });
   deviceProvisioning = new DeviceProvisioning({ safeStorage, storageDir: path.join(app.getPath('userData'), 'device-identity') });
   const recordings = new RecordingManager(path.join(app.getPath('userData'), 'recordings'));
   let recordingTimer = null;
@@ -166,7 +177,7 @@ app.whenReady().then(() => {
     deviceMappings: config.deviceMappings,
     educationApi: config.educationApi,
     deviceProvisioningEnabled: config.deviceProvisioningEnabled,
-    iot: { endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName, robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: false },
+    iot: { endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName, robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: iotOptIn },
     twinWsUrl: config.twinWsUrl,
     twinWsConfigurationError: config.twinWsConfigurationError,
     twinWsManagedByEnvironment: Boolean(process.env.VISTA_TWIN_WS_URL),
@@ -238,6 +249,7 @@ app.whenReady().then(() => {
       config.roboticsPython = python; config.roboticsSource = source;
     }
     await edgeSupervisor.stop();
+    iotOptIn = false; // the Edge process (and its MQTT session) is gone: connectivity must be re-enabled explicitly
     edgeSupervisor.runtimeProfile = profile;
     edgeSupervisor.roboticsPython = config.roboticsPython;
     edgeSupervisor.roboticsSource = config.roboticsSource;
@@ -338,6 +350,7 @@ app.whenReady().then(() => {
   registerHandle('edge:ports', async () => { requireLocalSession(); return edgeSupervisor.request('ports'); });
   registerHandle('edge:connect', async (selection = {}) => {
     requireLocalSession();
+    robotStation.assertEdgeMayUseHardware(); // LeLab teleoperation/calibration and the Edge never own the arms at the same time
     if (!selection || typeof selection.port !== 'string' || typeof selection.deviceId !== 'string') throw new Error('Choose a discovered serial port and robot ID.');
     const roles = { 'leader-a': 'leader', 'follower-a': 'follower', 'leader-b': 'leader', 'follower-b': 'follower' };
     const slot = selection.slot || (selection.role === 'leader' ? 'leader-a' : 'follower-a');
@@ -366,6 +379,7 @@ app.whenReady().then(() => {
   });
   registerHandle('edge:calibration-start', async (params = {}) => {
     requireLocalSession();
+    robotStation.assertEdgeMayUseHardware();
     if (!params || typeof params !== 'object') throw new Error('Calibration selection is invalid.');
     const expectedRole = params.slot?.startsWith?.('leader-') ? 'leader' : params.slot?.startsWith?.('follower-') ? 'follower' : params.role;
     if (params.slot && (!['leader-a', 'follower-a', 'leader-b', 'follower-b'].includes(params.slot) || params.role !== expectedRole)) throw new Error('Calibration role does not match the selected arm slot.');
@@ -378,6 +392,17 @@ app.whenReady().then(() => {
   registerHandle('edge:calibration-stop', async () => { requireLocalSession(); return edgeSupervisor.request('calibration_stop', {}, 10000); });
   registerHandle('edge:teleop-status', async () => { requireLocalSession(); return edgeSupervisor.request('teleop_status'); });
   registerHandle('edge:safety-status', async () => { requireLocalSession(); return edgeSupervisor.request('safety_status'); });
+  // Physical commissioning (operator arming). Status/arming need the local session; disarming and e-stop are always available.
+  registerHandle('edge:physical-status', async () => { requireLocalSession(); return edgeSupervisor.request('physical_status'); });
+  registerHandle('edge:physical-arm', async (ttlSeconds, confirmed) => {
+    requireLocalSession();
+    robotStation.assertEdgeMayUseHardware();
+    if (confirmed !== true) throw new Error('Arming requires explicit operator confirmation at the robot.');
+    const ttl = Number(ttlSeconds);
+    if (!Number.isFinite(ttl) || ttl < 1 || ttl > 600) throw new Error('Arming lasts at most 10 minutes.');
+    return edgeSupervisor.request('physical_arm', { ttlSeconds: ttl, confirmed: true });
+  });
+  registerHandle('edge:physical-disarm', async () => edgeSupervisor.request('physical_disarm', {}));
   // A stop request is always safe and must remain available after session expiry.
   registerHandle('edge:safety-estop', async () => edgeSupervisor.request('safety_estop', {}));
   registerHandle('edge:safety-reset', async (confirmed) => {
@@ -431,6 +456,110 @@ app.whenReady().then(() => {
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select a fake simulation pair.');
     return edgeSupervisor.request('teleop_disconnect', { pairId });
   });
+
+  // ---- Robot Control Station (embedded Hugging Face LeLab, Apache-2.0). The service/gateway/arbiter live in lelab-*.js; here only the Electron glue. ----
+  const lelabPython = onboarding.resolveLeLabPython({ userData: app.getPath('userData') });
+  const pairConfigPath = process.env.VISTA_SO101_PAIR || path.join(app.getPath('userData'), 'so101-pair.json');
+  const devicesConfigPath = path.join(path.dirname(pairConfigPath), 'so101-devices.json');   // first-run state: roles assigned, calibration pending
+  const calibrationRoot = onboarding.defaultCalibrationRoot();
+  const guardDirRun = path.join(__dirname, 'lelab-guard').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  const loadStationPair = () => onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
+  const stationLog = (entry) => { try { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true, mode: 0o700 }); fs.appendFileSync(path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }); } catch { /* logging must never block safety */ } };
+  // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
+  const operatorAuth = new OperatorAuth({
+    getConfig: () => config,
+    getOrganizationId: () => { try { return loadStationPair().operatorOrganizationId; } catch { return null; } },
+    getAllowedRoles: () => { try { return loadStationPair().operatorRoleCodes || undefined; } catch { return undefined; } },
+    log: stationLog,
+    onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
+  });
+  robotStation = new RobotControlStation({
+    operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
+    staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
+    calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
+    service: new LeLabService({ python: lelabPython, guardDir: guardDirRun, // an external Python cannot read inside app.asar: guardDirRun points at app.asar.unpacked
+      logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
+    loadPair: loadStationPair, log: stationLog,
+    edgeBusy: async () => {
+      try {
+        const physical = await edgeSupervisor.request('physical_status');
+        if (physical?.follower?.connected) return 'follower_connected';
+        if (physical?.armed || physical?.state === 'ARMED' || physical?.state === 'EXECUTING') return 'physical_armed';
+      } catch { /* Edge not running: it holds nothing */ }
+      return null;
+    }
+  });
+  let lelabView = null;
+  const detachLeLabView = () => { if (lelabView) { try { mainWindow.contentView.removeChildView(lelabView); } catch { /* already detached */ } try { lelabView.webContents.close(); } catch { /* closed */ } lelabView = null; } };
+  const attachLeLabView = (bounds) => {
+    const origin = robotStation.origin(); const entry = robotStation.entryUrl();
+    if (!origin || !entry) throw new Error('Robot Control Station chưa chạy.');
+    if (!lelabView) {
+      lelabView = new WebContentsView({ webPreferences: { partition: 'vista-lelab-station', contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, allowRunningInsecureContent: false } });
+      const wc = lelabView.webContents;
+      wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+      wc.on('will-navigate', (event, url) => { if (!url.startsWith(origin + '/')) event.preventDefault(); });
+      wc.on('will-redirect', (event, url) => { if (!url.startsWith(origin + '/')) event.preventDefault(); });
+      wc.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+      wc.session.setPermissionCheckHandler(() => false);
+      // Nothing outside the local gateway may load into the embedded view (no CDN, no Hugging Face, no telemetry).
+      wc.session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !(details.url.startsWith(origin + '/') || details.url.startsWith(origin.replace('http:', 'ws:') + '/') || details.url.startsWith('data:') || details.url.startsWith('blob:')) }));
+      mainWindow.contentView.addChildView(lelabView);
+      wc.loadURL(entry);
+    }
+    lelabView.setBounds(clampBounds(bounds));
+  };
+  const clampBounds = (b) => {
+    const n = (v) => (Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0);
+    return { x: n(b?.x), y: n(b?.y), width: Math.max(1, n(b?.width)), height: Math.max(1, n(b?.height)) };
+  };
+  // ---- SO-101 onboarding (first run on a new computer). None of these opens a serial port or moves a motor; they read /dev/serial/by-id and write the owner's own config files. ----
+  const onboardingEnv = () => ({ pairFile: pairConfigPath, devicesFile: devicesConfigPath, calibrationRoot, python: lelabPython, guardDir: guardDirRun });
+  const resetPair = () => { robotStation.pair = null; robotStation.pairError = null; };
+  registerHandle('onboarding:status', () => onboarding.onboardingStatus(onboardingEnv()));
+  registerHandle('onboarding:save-devices', (req) => {
+    const adapters = onboarding.discoverAdapters().adapters;
+    const result = onboarding.saveDevicesConfig(devicesConfigPath, { leaderSerial: req?.leaderSerial, followerSerial: req?.followerSerial, calibrationRoot, organizationId: req?.organizationId, roleCodes: req?.roleCodes, adapters }, { replace: req?.replace === true });
+    resetPair(); stationLog({ event: 'onboarding_devices_saved' }); return result;
+  });
+  registerHandle('onboarding:import-calibration', (req) => {
+    const st = onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
+    const serial = req?.role === 'leader' ? st.leader.usbSerial : req?.role === 'follower' ? st.follower.usbSerial : null;
+    if (!serial) throw new Error('role_invalid');
+    const result = onboarding.importCalibration({ src: req?.sourcePath, role: req.role, serial, root: calibrationRoot });
+    stationLog({ event: 'onboarding_calibration_imported', role: req.role }); return result;
+  });
+  registerHandle('onboarding:finalize', (req) => {
+    if (req?.confirmed !== true) throw new Error('confirmation_required');
+    const result = onboarding.finalizePair(pairConfigPath, devicesConfigPath, { leaderConfig: req?.leaderConfig, followerConfig: req?.followerConfig }, { replace: req?.replace === true });
+    resetPair(); stationLog({ event: 'onboarding_pair_finalized' }); return result;
+  });
+  registerHandle('lelab:status', () => robotStation.status());
+  // Every handler that can lead to motor power requires a CURRENTLY verified Operator (re-asked from the Education API at the moment of the call).
+  // Stop / disarm / hide / status stay open on purpose: nobody may be locked out of stopping the robot.
+  registerHandle('operator:login', async (credentials) => {
+    // an Operator never inherits (or leaves behind) a Student session
+    try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
+    return operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+  });
+  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  registerHandle('operator:status', () => operatorAuth.status());
+  registerHandle('lelab:start', async (confirmed) => {
+    await operatorAuth.assertAuthorized();
+    if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng để khởi động Robot Control Station (không điều khiển motor).');
+    const started = await robotStation.start();
+    return started.status;
+  });
+  registerHandle('lelab:arm', async (confirmed) => {
+    await operatorAuth.assertAuthorized();
+    if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng của người vận hành trước khi cho phép LeLab điều khiển motor.');
+    return robotStation.armHardware();
+  });
+  registerHandle('lelab:disarm', () => robotStation.disarmHardware());
+  registerHandle('lelab:show', async (bounds) => { await operatorAuth.assertAuthorized(); attachLeLabView(bounds); return { shown: true }; });
+  registerHandle('lelab:bounds', (bounds) => { if (!operatorAuth.isAuthorized()) { detachLeLabView(); throw new Error('operator_required'); } if (lelabView) lelabView.setBounds(clampBounds(bounds)); return { ok: true }; });
+  registerHandle('lelab:hide', () => { detachLeLabView(); return { shown: false }; });
+  registerHandle('lelab:stop', async () => { detachLeLabView(); return robotStation.stop(); });
   registerHandle('simulation:select-model', async () => {
     requireLocalSession();
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -468,7 +597,7 @@ app.whenReady().then(() => {
     if (certificateReady) {
       try {
         runtimeStatus = await edgeSupervisor.request('mqtt_status');
-        if (!runtimeStatus.initialized) {
+        if (iotOptIn && !runtimeStatus.initialized) {
           await edgeSupervisor.request('mqtt_initialize', {
             host: config.iot.endpoint, thingName: config.iot.thingName, robotId: config.iot.robotId,
             caFile: config.iot.caPath, certFile: config.iot.certificatePath, keyFile: config.iot.privateKeyPath,
@@ -479,9 +608,13 @@ app.whenReady().then(() => {
         }
       } catch (error) { runtimeStatus = { initialized: false, connected: false, error: error.message }; }
     }
+    let physical = null;
+    try { physical = await edgeSupervisor.request('physical_status'); } catch { physical = null; }
+    const envEnabled = process.env.VISTA_IOT_ENABLED === 'true';
     return {
     endpoint: config.iot.endpoint, port: config.iot.port, thingName: config.iot.thingName,
-    robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: false,
+    robotId: config.iot.robotId, topicPrefix: config.iot.topicPrefix, enabled: iotOptIn, policyEnabled: envEnabled,
+    facts: connectivityFacts({ envEnabled, optedIn: iotOptIn, certificateReady, mqtt: runtimeStatus, physical }),
     certificateReady, runtime: runtimeStatus,
     caFile: config.iot.caPath ? path.basename(config.iot.caPath) : null,
     certificateFile: config.iot.certificatePath ? path.basename(config.iot.certificatePath) : null,
@@ -490,14 +623,27 @@ app.whenReady().then(() => {
     };
   };
   registerHandle('iot:status', iotProvisioningStatus);
-  registerHandle('iot:runtime-connect', async () => {
-    requireLocalSession();
-    if (config.iot.enabled !== true || process.env.VISTA_IOT_ENABLED !== 'true') throw new Error('Production MQTT is disabled by operator policy.');
-    const status = await iotProvisioningStatus();
-    if (!status.certificateReady) throw new Error('Provision valid externally issued IoT certificates before connecting.');
-    return edgeSupervisor.request('mqtt_connect');
+  registerHandle('iot:runtime-connect', async (request) => {
+    // Explicit, per-connection opt-in. Deny by default: operator policy (env) + local session + confirmation + credentials.
+    const before = await iotProvisioningStatus();
+    assertMayConnect({ envEnabled: process.env.VISTA_IOT_ENABLED === 'true', confirmed: request?.confirmed === true,
+      certificateReady: before.certificateReady, localSession: (() => { try { requireLocalSession(); return true; } catch { return false; } })() });
+    iotOptIn = true;
+    try {
+      await iotProvisioningStatus(); // initializes the transport now that the operator opted in (it does not connect)
+      const result = await edgeSupervisor.request('mqtt_connect');
+      return { ...(await iotProvisioningStatus()), connectResult: result };
+    } catch (error) {
+      iotOptIn = false;
+      try { await edgeSupervisor.request('mqtt_disconnect', {}, 1500); } catch {}
+      throw error;
+    }
   });
-  registerHandle('iot:runtime-disconnect', async () => edgeSupervisor.request('mqtt_disconnect'));
+  registerHandle('iot:runtime-disconnect', async () => {
+    requireLocalSession();
+    try { await edgeSupervisor.request('mqtt_disconnect'); } finally { iotOptIn = false; }
+    return iotProvisioningStatus();
+  });
   registerHandle('iot:select-file', async (kind) => {
     const key = { ca: 'caPath', certificate: 'certificatePath', privateKey: 'privateKeyPath' }[kind];
     if (!key) throw new Error('Select a supported certificate file role.');
@@ -584,6 +730,7 @@ app.whenReady().then(() => {
       'experimentArtifacts', 'digitalTwinAvailability', 'issueTwinViewerScope', 'requestRecordingUpload', 'experimentRecordings', 'recordingDownload'
     ]);
     if (!allowed.has(method) || typeof client[method] !== 'function') return { ok: false, error: 'Method not allowed' };
+    if (['login', 'setupStudent', 'logout'].includes(method) && typeof operatorAuth !== 'undefined') operatorAuth.logout(); // a Student sign-in/out always ends any Operator session
     try {
       const data = await client[method](...args);
       if (method === 'submitAttempt') { edgeRuntime.revokeAuthorization(); void edgeSupervisor.request('cancel_simulation').catch(() => {}); void edgeSupervisor.request('disconnect').catch(() => {}); }
@@ -657,5 +804,5 @@ app.on('before-quit', (event) => {
   if (edgeShutdownStarted || !edgeSupervisor) return;
   event.preventDefault();
   edgeShutdownStarted = true;
-  void edgeSupervisor.stop().finally(() => app.quit());
+  void Promise.resolve(robotStation?.stop?.()).catch(() => {}).then(() => edgeSupervisor.stop()).finally(() => app.quit());
 });

@@ -24,6 +24,8 @@ try:
     from edge.teleoperation import LIMITS as TELEOP_LIMITS, MAX_VELOCITY as TELEOP_MAX_VELOCITY
     from edge.policy_manager import PolicyManager
     from edge.safety_controller import LocalSafetyController
+    from edge.physical_commissioning import PhysicalCommissioning, FOLLOWER_SLOT
+    from edge import physical_attestation
     from edge.checkik_kinematics import SO101Kinematics, solve_ik
     from edge.mqtt_transport import MqttTransport
 except ModuleNotFoundError:
@@ -36,6 +38,8 @@ except ModuleNotFoundError:
     from teleoperation import LIMITS as TELEOP_LIMITS, MAX_VELOCITY as TELEOP_MAX_VELOCITY
     from policy_manager import PolicyManager
     from safety_controller import LocalSafetyController
+    from physical_commissioning import PhysicalCommissioning, FOLLOWER_SLOT
+    import physical_attestation
     from checkik_kinematics import SO101Kinematics, solve_ik
     from mqtt_transport import MqttTransport
 
@@ -304,7 +308,8 @@ class EdgeRuntime:
                  mqtt_transport_factory: Any = MqttTransport,
                  mqtt_authorizer: Any = None, mqtt_command_executor: Any = None,
                  hardware_authorizer: Any = None, hardware_connect_authorizer: Any = None,
-                 allow_local_mqtt_test: bool = False) -> None:
+                 allow_local_mqtt_test: bool = False, physical_profile_path: Any = None,
+                 physical_attestation_signer: Any = None) -> None:
         self.simulated = simulated or SimulatedSO101()
         self.arms: dict[str, LeRobotSO101Adapter | Adapter] = {
             "leader-a": leader or LeRobotSO101Adapter("leader", "leader-a"),
@@ -334,11 +339,14 @@ class EdgeRuntime:
         self._stop = threading.Event()
         self._mujoco_safety_sequence = 0
         self._hardware_sequences: dict[str, int] = {}
-        self._hardware_authorizer = hardware_authorizer or (lambda _slot: False)
+        # Physical commissioning (operator arming, profile, authorizer, executor, attestation) lives in one component; hardware stays locked until a person arms it.
+        self.commissioning = PhysicalCommissioning(self, profile_path=physical_profile_path if physical_profile_path is not None else os.environ.get("VISTA_PHYSICAL_PROFILE"),
+                                                   signer=physical_attestation_signer if physical_attestation_signer is not None else physical_attestation.load_signer())
+        self._hardware_authorizer = hardware_authorizer or self.commissioning.armed_for
         self._hardware_connect_authorizer = hardware_connect_authorizer or (lambda _slot: False)
         self._physical_teleop: dict[str, dict[str, Any]] = {}
         self._mqtt_factory = mqtt_transport_factory
-        self._mqtt_authorizer = mqtt_authorizer or (lambda _envelope: False)
+        self._mqtt_authorizer = mqtt_authorizer or self._default_mqtt_authorizer
         self._mqtt_executor = mqtt_command_executor
         self._allow_local_mqtt_test = allow_local_mqtt_test
         self.mqtt_transport = None
@@ -346,6 +354,12 @@ class EdgeRuntime:
         self._mqtt_last_execution: dict[str, Any] | None = None
         self._mqtt_active_run_id: str | None = None
         self._mqtt_last_command_sequence = 0
+
+    def _default_mqtt_authorizer(self, envelope: dict[str, Any]) -> bool:
+        """Physical mode: the real authorizer (operator arming, identities, calibration, readiness). Any other mode: deny, as before."""
+        if (self._mqtt_config or {}).get("runtimeKind") == "PHYSICAL_ROBOT":
+            return self.commissioning.authorize_envelope(envelope)
+        return False
 
     def initialize_mqtt(self, config: dict[str, Any]) -> dict[str, Any]:
         allowed = {"host", "thingName", "robotId", "caFile", "certFile", "keyFile", "dedupePath", "port", "topicPrefix", "runtimeKind"}
@@ -370,6 +384,9 @@ class EdgeRuntime:
             port=config.get("port", 8883), topic_prefix=config.get("topicPrefix", "vista/demo/robots"),
             runtime_kind=runtime_kind, allow_local_test=self._allow_local_mqtt_test,
             shadow_state=self._mqtt_shadow_state,
+            **(dict(execute_with_cancel=self._execute_mqtt_envelope, on_cancel=lambda _run: self.commissioning.stop_run(),
+                    on_connection_lost=self.commissioning.on_connection_lost, on_terminal=self.commissioning.after_terminal, async_execution=True)
+               if runtime_kind == "PHYSICAL_ROBOT" and self._mqtt_executor is None else {}),
         )
         return self.mqtt_status()
 
@@ -377,19 +394,23 @@ class EdgeRuntime:
         safety = self.safety.status()
         physical = self.arms["follower-a"].status()
         physical_mode = self._mqtt_config is not None and self._mqtt_config.get("runtimeKind") == "PHYSICAL_ROBOT"
-        runtime_fault = safety.get("fault") or physical.get("error")
         owners = safety.get("owners") if isinstance(safety.get("owners"), dict) else {}
         executing = any(isinstance(owner, dict) and owner.get("state") == "EXECUTING" for owner in owners.values())
+        fault = safety.get("fault") or physical.get("error")
+        fake = physical_mode and self.commissioning.is_fake()
+        readiness = self.commissioning.readiness(install=False) if physical_mode else None
         return {
             "hardwareEnabled": bool(safety.get("hardwareEnabled")) if physical_mode else False,
             "stopped": self._mqtt_active_run_id is None and not executing,
             "activeRunId": self._mqtt_active_run_id,
             "lastCommandSequence": self._mqtt_last_command_sequence,
-            "adapterMode": physical.get("adapterMode", "so101_follower") if physical_mode else "mujoco",
-            "armed": safety.get("state") in {"ARMED", "EXECUTING"},
-            "calibrationReady": (bool(physical.get("calibrated")) and bool(safety.get("physicalCalibrationReady")))
-                if physical_mode else bool(safety.get("calibrationReady")),
-            "fault": runtime_fault,
+            # Honest adapter mode: a follower that is not connected is NOT reported as "so101_follower" (a declared physical mode), so a Shadow that
+            # only says "the Desktop Edge is online" can never be mistaken for "a physical SO-101 is present".
+            "adapterMode": (("fake_follower" if fake else (physical.get("adapterMode", "so101_follower") if physical.get("connected") else "so101_disconnected"))) if physical_mode else "mujoco",
+            # armed means: a person armed THIS follower on this machine and the arming has not expired; never inferred from a lease
+            "armed": bool(safety.get("armed")) if physical_mode else safety.get("state") in {"ARMED", "EXECUTING"},
+            "calibrationReady": bool(readiness and not readiness["reasons"]) if physical_mode else bool(safety.get("calibrationReady")),
+            "fault": (str(fault)[:80] if fault else None) if physical_mode else fault,
         }
 
     def connect_mqtt(self) -> dict[str, Any]:
@@ -411,7 +432,7 @@ class EdgeRuntime:
                 "productionEnabled": False if self._allow_local_mqtt_test else os.environ.get("VISTA_IOT_ENABLED") == "true",
                 "lastExecution": self._mqtt_last_execution}
 
-    def _execute_mqtt_envelope(self, envelope: dict[str, Any]) -> Any:
+    def _execute_mqtt_envelope(self, envelope: dict[str, Any], cancel: threading.Event | None = None) -> Any:
         self._mqtt_active_run_id = envelope.get("payload", {}).get("runId")
         self._mqtt_last_command_sequence = envelope.get("sequence", self._mqtt_last_command_sequence)
         if self.mqtt_transport is not None:
@@ -419,6 +440,9 @@ class EdgeRuntime:
         try:
             if self._mqtt_executor is not None:
                 result = self._mqtt_executor(envelope, self)
+            elif self._mqtt_config.get("runtimeKind") == "PHYSICAL_ROBOT" and cancel is not None:
+                # Cancel-aware physical executor; every gate (arming, identities, calibration, profile) is re-checked inside.
+                result = self.commissioning.execute(envelope, cancel)
             else:
                 if not self._allow_local_mqtt_test or self._mqtt_config.get("runtimeKind") != "SIMULATION":
                     raise PermissionError("Physical MQTT command execution is not commissioned in this runtime.")
@@ -464,7 +488,7 @@ class EdgeRuntime:
 
     def _physical_action(self, slot: str, positions: list[float], sequence: int, occurred_at: float,
                          *, source: str = "manual-control", acquire: bool = True,
-                         hardware_authorized: bool = False) -> dict[str, Any]:
+                         hardware_authorized: bool = False, robot_id: str | None = None) -> dict[str, Any]:
         adapter = self.arms.get(slot)
         if not isinstance(adapter, LeRobotSO101Adapter) or adapter.role != "follower":
             raise PermissionError("Physical action requires an assigned LeRobot follower adapter.")
@@ -475,7 +499,7 @@ class EdgeRuntime:
                 hardware_authorized=hardware_authorized, device_role="follower")
         def authorize(*, positions_rad, sequence, occurred_at, hardware_authorized, sink):
             return self.safety.validate_joint_action(resource=resource, source=source,
-                robot_id=str(adapter.device_id), joint_names=JOINTS, positions=positions_rad,
+                robot_id=robot_id or str(adapter.device_id), joint_names=JOINTS, positions=positions_rad,
                 unit="rad", position_limits=adapter.position_limits_rad or {}, sequence=sequence,
                 occurred_at=occurred_at, runtime_kind="PHYSICAL_ROBOT",
                 calibrated=adapter.calibration_ready, hardware_authorized=hardware_authorized,
@@ -589,8 +613,11 @@ class EdgeRuntime:
     def _latch_emergency_stop(self, reason: str) -> dict[str, Any]:
         status = self.safety.emergency_stop(reason)
         self._physical_teleop.clear()
+        self.commissioning.cancel_all(f"estop:{reason}")
         # Invoke only an adapter-supplied stop operation whose behavior has
         # been explicitly configured; never guess torque-off semantics.
+        try: self.commissioning.ensure_stop_handler()
+        except Exception: logger.exception("could not install the verified stop strategy")
         for slot in ("follower-a", "follower-b"):
             adapter = self.arms.get(slot)
             if adapter and adapter.status().get("connected") and callable(getattr(adapter, "safe_stop", None)):
@@ -672,6 +699,13 @@ class EdgeRuntime:
             return {"activeMode": self.active, "simulation": self.mujoco.status(), "robotSimulation": self.simulated.status(), "arms": arm_status,
                     "physical": arm_status["follower-a"], "leader": arm_status["leader-a"],
                     "motionEnabled": False, "teleoperation": self._teleop_snapshot(), "safety": self.safety.status()}
+        if method == "physical_status":
+            return self.commissioning.readiness()
+        if method == "physical_arm":
+            if set(params) - {"ttlSeconds", "confirmed"}: raise ValueError("Arming request contains unsupported fields.")
+            return self.commissioning.arm(ttl_seconds=params.get("ttlSeconds"), confirmed=params.get("confirmed"))
+        if method == "physical_disarm":
+            return self.commissioning.disarm("operator")
         if method == "safety_status":
             return self.safety.status()
         if method == "mqtt_status":

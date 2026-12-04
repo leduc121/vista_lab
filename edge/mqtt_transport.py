@@ -44,7 +44,13 @@ class MqttTransport:
                  runtime_kind: str = "PHYSICAL_ROBOT",
                  allow_local_test: bool = False,
                  on_command_envelope: Callable[[dict], Any] | None = None,
-                 shadow_state: Callable[[], dict[str, Any]] | None = None) -> None:
+                 shadow_state: Callable[[], dict[str, Any]] | None = None,
+                 execute_with_cancel: Callable[[dict, threading.Event], Any] | None = None,
+                 on_cancel: Callable[[dict], Any] | None = None,
+                 on_connection_lost: Callable[[], Any] | None = None,
+                 on_terminal: Callable[[dict, str, str | None, Any], Any] | None = None,
+                 async_execution: bool = False,
+                 stop_timeout_seconds: float = 5.0) -> None:
         if not isinstance(host, str) or not host or len(host) > 253 or any(c in host for c in "/@ "):
             raise ValueError("A valid AWS IoT endpoint hostname is required.")
         if not THING_RE.fullmatch(thing_name) or not ROBOT_ID_RE.fullmatch(robot_id):
@@ -64,6 +70,13 @@ class MqttTransport:
         self.ca_file, self.cert_file, self.key_file = map(str, (ca_file, cert_file, key_file))
         self.authorize, self.safety_ready, self.on_command = authorize, safety_ready, on_command
         self.on_command_envelope = on_command_envelope
+        self.execute_with_cancel, self.on_cancel = execute_with_cancel, on_cancel
+        self.on_connection_lost, self.on_terminal = on_connection_lost, on_terminal
+        # A run executes on its own thread when async_execution is set, so the network loop stays free to receive a `cancel` for it.
+        self.async_execution, self.stop_timeout_seconds = bool(async_execution), float(stop_timeout_seconds)
+        self._active_runs: dict[str, dict[str, Any]] = {}
+        self._physical_telemetry_counts: dict[str, int] = {}
+        self._physical_telemetry_last: dict[str, float] = {}
         self.shadow_state = shadow_state
         self.safety_controller = safety_controller
         self.dedupe_path, self.client_factory = str(dedupe_path), client_factory
@@ -190,6 +203,9 @@ class MqttTransport:
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
         self.connected.clear(); self._cancel_heartbeat()
         if int(getattr(reason_code, "value", reason_code)) != 0: self.last_error = "MQTT connection lost; commands are not queued."
+        if callable(self.on_connection_lost):
+            try: self.on_connection_lost()
+            except Exception: self.last_error = "Connection-loss safety handler failed; runtime must be treated as FAULT."
 
     def _event(self, command_id: str, kind: str, status: str, sequence: int, occurred: int, code: str | None = None) -> dict[str, Any]:
         event = {"schemaVersion": 1, "kind": kind, "robotId": self.robot_id, "commandId": command_id,
@@ -208,6 +224,12 @@ class MqttTransport:
         event = self._event(command_id, "ack", "rejected", sequence, now, code)
         self._publish_events([event])
 
+    REJECT_CODES = {"command_invalid", "command_invalid_json", "command_identity_invalid", "command_payload_invalid", "command_expired", "command_replayed",
+                    "runtime_rejected", "runtime_not_ready", "hardware_not_commissioned", "hardware_disabled", "hardware_not_authorized", "calibration_required",
+                    "estop_latched", "execution_owned_by_another_source", "runtime_fault_latched", "not_armed", "arming_expired", "robot_identity_mismatch",
+                    "run_identity_mismatch", "calibration_mismatch", "profile_missing", "operation_not_allowed", "physical_not_ready",
+                    "cancel_not_supported", "cancel_target_unknown", "cancel_target_mismatch", "cancel_target_finished"}
+
     def _on_message(self, client, userdata, message):
         command_id, sequence = "", 0
         resource = None
@@ -223,10 +245,14 @@ class MqttTransport:
             UUID(command_id)
             now = int(time.time() * 1000)
             issued, expires = envelope.get("issuedAtMs"), envelope.get("expiresAtMs")
-            if (envelope.get("schemaVersion") != 1 or envelope.get("kind") != "run" or envelope.get("robotId") != self.robot_id
+            kind = envelope.get("kind")
+            if (envelope.get("schemaVersion") != 1 or kind not in {"run", "cancel"} or envelope.get("robotId") != self.robot_id
                     or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1): raise ValueError("command_identity_invalid")
             if (isinstance(issued, bool) or not isinstance(issued, int) or isinstance(expires, bool) or not isinstance(expires, int)
                     or issued > now + 5_000 or expires <= now or expires <= issued or expires - issued > MAX_COMMAND_TTL_MS): raise ValueError("command_expired")
+            if kind == "cancel":
+                self._handle_cancel(envelope, command_id, sequence)
+                return
             payload = envelope.get("payload")
             program = payload.get("program") if isinstance(payload, dict) else None
             if (not isinstance(payload, dict) or set(payload) != {"runId", "robotId", "programVersionId", "profile", "program"}
@@ -288,23 +314,15 @@ class MqttTransport:
             self.seen_started[command_id] = occurred
             self._persist_seen(); self._publish_events(events)
             self._active_telemetry_commands.add(command_id)
-            try:
-                result = self.on_command_envelope(envelope) if self.on_command_envelope else self.on_command(payload)
-                if result is False: raise RuntimeError("runtime_rejected")
-                terminal, code = "completed", None
-            except Exception as error:
-                terminal, code = "failed", str(error)[:80] or "runtime_rejected"
-            finally:
-                self._active_telemetry_commands.discard(command_id)
-                self.safety_controller.release(resource, reason="command_finished")
-                lease_acquired = False
-            finished = int(time.time() * 1000)
-            terminal_sequence = max(sequence + 2, self._command_event_sequences.get(command_id, sequence + 1) + 1)
-            events.append(self._event(command_id, "status", terminal, terminal_sequence, finished, code))
-            self._command_event_sequences[command_id] = terminal_sequence
-            self.seen[command_id] = events
-            self.seen_started[command_id] = finished
-            self._persist_seen(); self._publish_events([events[-1]])
+            active = {"commandId": command_id, "runId": payload["runId"], "cancel": threading.Event(), "cancelCommandId": None,
+                      "stopOutcome": None, "thread": None, "finished": False}
+            with self.lock: self._active_runs[command_id] = active
+            lease_acquired = False   # from here on the execution routine owns (and releases) the lease
+            if self.async_execution:
+                thread = threading.Thread(target=self._execute_command, args=(envelope, command_id, sequence, resource, events, active), daemon=True, name=f"mqtt-run-{command_id[:8]}")
+                active["thread"] = thread; thread.start()
+            else:
+                self._execute_command(envelope, command_id, sequence, resource, events, active)
         except Exception as error:
             if lease_acquired and resource is not None and self.safety_controller is not None:
                 try: self.safety_controller.release(resource, reason="command_rejected")
@@ -314,7 +332,93 @@ class MqttTransport:
                 with self.lock:
                     if command_id in self.seen and not self.seen[command_id]:
                         self.seen.pop(command_id, None); self.seen_started.pop(command_id, None); self._persist_seen()
-                self._reject(command_id, sequence, str(error) if str(error) in {"command_invalid", "command_invalid_json", "command_identity_invalid", "command_payload_invalid", "command_expired", "command_replayed", "runtime_rejected", "runtime_not_ready", "hardware_not_commissioned", "hardware_disabled", "hardware_not_authorized", "calibration_required", "estop_latched", "execution_owned_by_another_source", "runtime_fault_latched"} else "command_invalid")
+                self._reject(command_id, sequence, str(error) if str(error) in self.REJECT_CODES else "command_invalid")
+
+    def _execute_command(self, envelope: dict[str, Any], command_id: str, sequence: int, resource: str, events: list[dict[str, Any]], active: dict[str, Any]) -> None:
+        payload = envelope["payload"]
+        result: Any = None
+        try:
+            try:
+                if self.execute_with_cancel is not None: result = self.execute_with_cancel(envelope, active["cancel"])
+                elif self.on_command_envelope: result = self.on_command_envelope(envelope)
+                else: result = self.on_command(payload)
+                if result is False: raise RuntimeError("runtime_rejected")
+                terminal, code = "completed", None
+            except Exception as error:
+                terminal, code = "failed", str(error)[:80] or "runtime_rejected"
+            if active["cancel"].is_set():
+                # A cancel was requested: nothing may be reported `completed`, and the target is terminal only after the robot is CONFIRMED stopped.
+                confirmed = self._confirm_stop(active)
+                terminal, code = "failed", ("cancelled" if confirmed else "stop_unconfirmed")
+                if not confirmed:
+                    self.last_error = "Stop could not be confirmed; runtime latched in FAULT."
+        finally:
+            self._active_telemetry_commands.discard(command_id)
+            try: self.safety_controller.release(resource, reason="command_finished")
+            except Exception: pass
+        finished = int(time.time() * 1000)
+        with self.lock:
+            terminal_sequence = max(sequence + 2, self._command_event_sequences.get(command_id, sequence + 1) + 1)
+            events.append(self._event(command_id, "status", terminal, terminal_sequence, finished, code))
+            self._command_event_sequences[command_id] = terminal_sequence
+            self.seen[command_id] = events
+            self.seen_started[command_id] = finished
+            active["finished"] = True
+            self._persist_seen()
+        try: self._publish_events([events[-1]])
+        except Exception: self.last_error = "Terminal status could not be published."
+        if callable(self.on_terminal):
+            try: self.on_terminal(envelope, terminal, code, result)
+            except Exception: self.last_error = "Post-run handler failed."
+        with self.lock: self._active_runs.pop(command_id, None)
+        self.end_physical_telemetry_run(command_id)
+
+    def _confirm_stop(self, active: dict[str, Any]) -> bool:
+        """Calls the runtime's safe-stop with a deadline. True ONLY when the runtime itself confirmed that the robot is stopped."""
+        if active.get("stopOutcome") is not None: return bool(active["stopOutcome"])
+        outcome: dict[str, Any] = {"ok": False}
+        def work():
+            try: outcome["ok"] = self.on_cancel is not None and self.on_cancel({"commandId": active["commandId"], "runId": active["runId"]}) is True
+            except Exception: outcome["ok"] = False
+        thread = threading.Thread(target=work, daemon=True, name="mqtt-safe-stop"); thread.start(); thread.join(self.stop_timeout_seconds)
+        confirmed = (not thread.is_alive()) and outcome["ok"] is True
+        active["stopOutcome"] = confirmed
+        return confirmed
+
+    def _handle_cancel(self, envelope: dict[str, Any], command_id: str, sequence: int) -> None:
+        """Stop Execution for ONE run. Bound to this robot, to the target command and to its run id. The ack only says the request was accepted; the
+        stop is reported solely by the target's own terminal status, published after the stop is confirmed (never `completed`)."""
+        payload = envelope.get("payload")
+        if (not isinstance(payload, dict) or set(payload) != {"targetCommandId", "runId", "reason"}
+                or not all(isinstance(payload[k], str) and 0 < len(payload[k]) <= 128 and all(ord(c) >= 32 for c in payload[k]) for k in payload)
+                or not RUN_ID_RE.fullmatch(payload["runId"])):
+            raise ValueError("command_payload_invalid")
+        try: UUID(payload["targetCommandId"])
+        except ValueError as error: raise ValueError("command_payload_invalid") from error
+        with self.lock:
+            prior = self.seen.get(command_id)
+            if prior is not None:
+                if prior: self._publish_events(prior)
+                else: self._reject(command_id, sequence, "command_replayed")
+                return
+            if any(e.get("robotId") == self.robot_id and e.get("sequence", 0) >= sequence for events in self.seen.values() for e in events): raise ValueError("command_replayed")
+            target = self._active_runs.get(payload["targetCommandId"])
+            finished = payload["targetCommandId"] in self.seen and target is None
+        now = int(time.time() * 1000)
+        def answer(status: str, code: str | None = None) -> None:
+            ack = self._event(command_id, "ack", status, sequence, now, code)
+            with self.lock:
+                self.seen[command_id] = [ack]; self.seen_started[command_id] = now; self._persist_seen()
+            self._publish_events([ack])
+        if self.on_cancel is None: answer("rejected", "cancel_not_supported"); return
+        if target is None: answer("rejected", "cancel_target_finished" if finished else "cancel_target_unknown"); return
+        if target["runId"] != payload["runId"]: answer("rejected", "cancel_target_mismatch"); return
+        first = not target["cancel"].is_set()
+        if first: target["cancelCommandId"] = command_id
+        target["cancel"].set()     # idempotent: a second cancel for the same run changes nothing
+        answer("accepted")
+        if first and not self.async_execution:
+            self._confirm_stop(target)
 
     def _persist_seen(self):
         path = Path(self.dedupe_path); path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -340,6 +444,9 @@ class MqttTransport:
         if not isinstance(runtime, dict) or required - runtime.keys():
             raise RuntimeError("Runtime Shadow status is incomplete; refusing to publish readiness.")
         runtime_kind = "MOCK_RUNTIME" if self.runtime_kind == "SIMULATION" else self.runtime_kind
+        # The Education API reads exactly "connected" as online (lab-session / physical-execution services; contract EDGE_CONTRACT_HANDOFF_20261126,
+        # same vocabulary as R1). Anything else is offline, so "online"/"offline" would make a connected Desktop Edge look permanently offline.
+        connection = {"online": "connected", "offline": "disconnected"}.get(connection, connection)
         return {"schemaVersion": 1, "connection": connection, "runtimeKind": runtime_kind,
                 **{key: runtime[key] for key in required}, "reportedAtMs": int(time.time()*1000)}
 
@@ -405,6 +512,52 @@ class MqttTransport:
             self._telemetry_run_last_publish[command_id] = now
         return published
 
+    def publish_physical_telemetry(self, *, command_id: str, adapter_mode: str, observation: dict[str, float], measured_at: str) -> bool:
+        """`physical_telemetry` status event (contract of the Education API's IotPhysicalTelemetryBridge): arm joints in degrees, gripper in percent. At most
+        2 Hz and 120 frames per command. Carries nothing but the six measurements. Never used for simulation frames."""
+        try: UUID(command_id)
+        except (ValueError, TypeError, AttributeError) as error: raise ValueError("Physical telemetry requires a correlated command UUID.") from error
+        if command_id not in self._active_telemetry_commands: raise ValueError("Physical telemetry is accepted only while its command is executing.")
+        if adapter_mode not in {"so101_follower", "fake_follower"}: raise ValueError("Physical telemetry adapter mode is invalid.")
+        if not isinstance(measured_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", measured_at): raise ValueError("measuredAt must be ISO-8601 with a timezone.")
+        expected = [f"{name}.pos" for name in JOINTS]
+        if not isinstance(observation, dict) or list(observation) != expected: raise ValueError("Observation must hold the six ordered SO-101 joints.")
+        for key, value in observation.items():
+            limit = 100.0 if key == "gripper.pos" else 180.0
+            low = 0.0 if key == "gripper.pos" else -180.0
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= limit: raise ValueError("Observation value is outside the contract range.")
+        if not self.client or not self.connected.is_set(): return False
+        now = time.monotonic(); count = self._physical_telemetry_counts.get(command_id, 0); last = self._physical_telemetry_last.get(command_id)
+        if count >= 120 or (last is not None and now - last < 0.5): return False
+        with self.lock:
+            last_sequence = self._command_event_sequences.get(command_id)
+            if last_sequence is None: raise ValueError("Physical telemetry requires an active command lifecycle.")
+            sequence = last_sequence + 1; self._command_event_sequences[command_id] = sequence
+        event = {"schemaVersion": 1, "kind": "status", "status": "physical_telemetry", "robotId": self.robot_id, "commandId": command_id,
+                 "eventId": f"{command_id}:physical_telemetry:{sequence}", "sequence": sequence, "occurredAtMs": int(time.time() * 1000),
+                 "adapterMode": adapter_mode, "measuredAt": measured_at, "observation": {k: round(float(v), 4) for k, v in observation.items()}}
+        published = int(self.client.publish(self.topics["status"], json.dumps(event, separators=(",", ":")), qos=1, retain=False).rc) == 0
+        if published:
+            self._physical_telemetry_counts[command_id] = count + 1; self._physical_telemetry_last[command_id] = now
+        return published
+
+    def publish_physical_attestation(self, event_fields: dict[str, Any], *, command_id: str) -> bool:
+        """Signed `physical_attestation` status event, published once after the run's terminal `completed`. The fields are produced and signed by
+        physical_attestation.py; the transport only adds the envelope and refuses anything that is not a complete signed object."""
+        required = {"runId", "result", "kid", "runtimeIdentity", "attestation", "signature"}
+        if not isinstance(event_fields, dict) or set(event_fields) != required: raise ValueError("Physical attestation fields are incomplete.")
+        if not self.client or not self.connected.is_set(): return False
+        with self.lock:
+            sequence = max(self._command_event_sequences.get(command_id, 0), 0) + 1; self._command_event_sequences[command_id] = sequence
+        now = int(time.time() * 1000)
+        event = {"schemaVersion": 1, "kind": "status", "status": "physical_attestation", "robotId": self.robot_id, "commandId": command_id,
+                 "eventId": f"{command_id}:physical_attestation", "sequence": sequence, "occurredAtMs": now, "atMs": now, **event_fields}
+        return int(self.client.publish(self.topics["status"], json.dumps(event, separators=(",", ":")), qos=1, retain=False).rc) == 0
+
+    def end_physical_telemetry_run(self, command_id: str) -> None:
+        self._physical_telemetry_counts.pop(command_id, None)
+        self._physical_telemetry_last.pop(command_id, None)
+
     def end_telemetry_run(self, command_id: str) -> None:
         self._telemetry_run_counts.pop(command_id, None)
         self._telemetry_run_last_publish.pop(command_id, None)
@@ -427,7 +580,7 @@ class MqttTransport:
         client = self.client
         if client and self.connected.is_set():
             try:
-                self.publish_status({"connection": "offline", "state": "offline", "hardwareEnabled": False})
+                self.publish_status({"connection": "disconnected", "state": "offline", "hardwareEnabled": False})
                 self._publish_shadow("offline")
             except Exception:
                 self.last_error = "Could not publish the graceful offline state."

@@ -1639,6 +1639,11 @@ button.btn-row-action:disabled {
 .station-state.is-neutral { color:var(--muted); }
 .safety-dashboard-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
 .safety-dashboard-actions .danger-action { min-height:38px; }
+/* Robot Control Station: compact status so the embedded LeLab view gets most of the window height. */
+.station-status-compact { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 24px; margin-top:8px; }
+.station-status-compact .station-status-row { grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; padding:8px 4px; }
+.station-status-compact .station-status-row small { grid-column:1 / -1; font-size:11px; }
+@media (max-width:1100px) { .station-status-compact { grid-template-columns:1fr; } }
 @media (max-width:700px) { .station-status-row { grid-template-columns:1fr; gap:8px; } .station-state { justify-self:start; text-align:left; } }
 .setup-state-panel { display:flex; align-items:flex-start; gap:12px; padding:12px 14px; border-radius:10px; background:#172021; }
 .setup-state-panel p,.setup-controls p { margin:0; color:var(--muted); font-size:13px; line-height:1.5; }
@@ -1758,3 +1763,15 @@ button.btn-row-action:disabled {
 .recording-timeline input { flex:1; }
 .recording-frame { max-height:240px; overflow:auto; padding:12px; background:rgba(0,0,0,.12); font-size:11px; }
 @media(max-width:1100px) { .twin-local-grid { grid-template-columns:minmax(0,1fr); } .recordings-layout { grid-template-columns:minmax(0,1fr); } }
+
+/* Robot Control Station: one slim control bar + the embedded VISTA/LeLab view filling the rest of the content area. */
+.station-page { display:flex; flex-direction:column; height:100%; min-height:0; }
+.station-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 12px; flex-wrap:wrap; }
+.station-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.station-actions button { padding:6px 12px; font-size:12px; }
+.station-chips { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+.station-chip { font-size:11px; padding:3px 8px; border:1px solid var(--rule); border-radius:999px; color:var(--muted); white-space:nowrap; }
+.station-chip b { color:var(--text,#dfe); font-weight:600; }
+.station-chip.ok { border-color:#1f7a63; } .station-chip.warn { border-color:#b8872a; color:#e8c57a; } .station-chip.bad { border-color:#a33; color:#f0a0a0; }
+.station-page > .faint { padding:0 12px 6px; font-size:12px; min-height:0; }
+.station-page > .faint:empty { display:none; }

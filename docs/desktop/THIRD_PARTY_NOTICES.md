@@ -6892,3 +6892,7 @@ The final binary SBOM's Ubuntu-origin bundled native components whose license fi
 The DEB's APT `Depends` (`libgtk-3-0`, `libnotify4`, `libnss3`, `libxss1`, `libxtst6`, `xdg-utils`, `libatspi2.0-0`, `libuuid1`, `libsecret-1-0`) are host-provided and are not bundled by this package. The build Python SBOM is an environment inventory; the artifact-specific reconciliation records which distributions are present in the final frozen tree and which are not. See `UBUNTU_THIRD_PARTY_RECONCILIATION.md` for the component mapping, placement, and limitations.
 
 The first-party VISTA application component retains `NOASSERTION`; no project-wide license is assigned here. The checkIk owner authorization remains as recorded in the first-party permission section above.
+
+
+## Hugging Face LeLab (Robot Control Station)
+Apache-2.0 · https://github.com/huggingface/leLab · v0.1.0 (commit 9b5afae) · run unmodified as a managed local service; not redistributed by this repository. Full attribution and the change-notice rule for any future bundling: `third_party/lelab/NOTICE.md`, license text: `third_party/lelab/LICENSE`.
