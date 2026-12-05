@@ -1,5 +1,5 @@
 import * as Blockly from 'blockly';
-import { canSubmitPythonJob, pythonJobRequest, restorePythonSource, withClassContext } from './python-assignment-model.mjs';
+import { canSubmitPythonJob, jobToRestore, pythonJobRequest, restorePythonSource, withClassContext } from './python-assignment-model.mjs';
 import { mountCodeEditor } from './python-highlight.mjs';
 import 'blockly/blocks';
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
@@ -428,8 +428,7 @@ async function renderPythonWorkspace(sheet, lab, attempt, assignment, existingPr
     try {
       jobs = await call('pythonJobs');
       renderHistory();
-      const linkedJob = existingWorkspace.jobId ? jobs.find((job) => job.id === existingWorkspace.jobId) : null;
-      const lastForAssignment = linkedJob || jobs.find((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId);
+      const lastForAssignment = jobToRestore(jobs, { jobId: existingWorkspace.jobId, classroomAssignmentId, editable });
       saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft';
       if (lastForAssignment) await refreshJob(lastForAssignment.id);
     } catch (e) { historyEl.textContent = 'Run history is unavailable.'; saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft'; }

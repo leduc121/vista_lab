@@ -83,3 +83,19 @@ test('an installed app reads its execution settings from execution.json', () => 
   assert.ok(fromEnvironment({}, { arbiter, exists: () => true, configFile: '/u/execution.json', readFile }));
   assert.equal(fromEnvironment({}, { arbiter, exists: () => true, configFile: '/u/execution.json', readFile: () => 'not json' }), null);
 });
+
+test('the executor is told where the SO-101 model is: configured path first, else the one the Edge installer put beside the agent', () => {
+  const arbiter = new HardwareArbiter();
+  const base = { agentDir: '/app/agent', python: '/p', identity: '/i' };
+  const built = (saved, exists, env = {}) => fromEnvironment(env, { arbiter, exists, configFile: '/u/execution.json', readFile: () => JSON.stringify(saved) });
+  assert.equal(built(base, () => true).modelDir, require('node:path').join('/app', 'model', 'so101'));
+  assert.equal(built({ ...base, modelDir: '/m/so101' }, () => true).modelDir, '/m/so101');
+  assert.equal(built(base, () => true, { VISTA_SO101_MODEL_DIR: '/env/so101' }).modelDir, '/env/so101');
+  assert.equal(built(base, (p) => !p.includes('model')).modelDir, '');
+  let env;
+  const spawn = (cmd, args, options) => { env = options.env; return { stdout: { on() {} }, stderr: { on() {} }, on() {} }; };
+  const program = built(base, () => true); program.spawn = spawn; program._spawn(['--list'], () => {});
+  assert.equal(env.VISTA_SO101_MODEL_DIR, program.modelDir);
+  const bare = built(base, (p) => !p.includes('model')); bare.spawn = spawn; bare._spawn(['--list'], () => {});
+  assert.equal('VISTA_SO101_MODEL_DIR' in env, false);
+});

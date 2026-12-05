@@ -8,6 +8,12 @@ export function restorePythonSource(programWorkspace, localWorkspace, starter) {
   return starter;
 }
 
+/** Which run the workspace shows when it opens. An editable attempt never shows a run that an earlier attempt already submitted. */
+export function jobToRestore(jobs, { jobId = null, classroomAssignmentId, editable }) {
+  const linked = jobId ? jobs.find((job) => job.id === jobId) : null;
+  return linked || jobs.find((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId && !(editable && job.submission?.submissionId)) || null;
+}
+
 export function canSubmitPythonJob(job, locked = false) {
   return !locked && job?.state === 'COMPLETED' && !job?.submission?.submissionId;
 }
