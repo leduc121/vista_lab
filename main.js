@@ -602,6 +602,7 @@ app.whenReady().then(() => {
   // Approved Program Execution (second mode, off unless configured). Shares the hardware lease with Teleoperation. Stop is never gated.
   const programs = programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, log: stationLog, configFile: path.join(app.getPath('userData'), 'execution.json') });
   registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
+  registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); return programs ? programs.list() : []; });
   registerHandle('program:preflight', async () => {
     await operatorAuth.assertAuthorized();
@@ -779,7 +780,7 @@ app.whenReady().then(() => {
 
   registerHandle('api', async (method, ...args) => {
     const allowed = new Set([
-      'login', 'setupStudent', 'changeStudentPassword', 'recoverStudent', 'logout', 'me', 'listLabs', 'pythonAssignments', 'pythonJobs', 'pythonJob', 'createPythonJob', 'cancelPythonJob', 'submitPythonJob', 'enrollments', 'learningPath', 'history', 'assignment',
+      'login', 'setupStudent', 'changeStudentPassword', 'recoverStudent', 'logout', 'me', 'listLabs', 'pythonAssignments', 'pythonJobs', 'pythonJob', 'createPythonJob', 'cancelPythonJob', 'submitPythonJob', 'myRobotExecutions', 'enrollments', 'learningPath', 'history', 'assignment',
       'startAttempt', 'getAttempt', 'getProgram', 'createProgram', 'updateProgram',
       'createProgramVersion', 'submitAttempt', 'createSchematicExperiment', 'runSchematic',
       'experimentStatus', 'experimentEvents', 'experimentResult', 'physicalEligibility',

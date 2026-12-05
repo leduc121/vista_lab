@@ -41,3 +41,30 @@ test('a new attempt does not show the previous attempt run as its own', async ()
   assert.equal(jobToRestore(submittedOnly, { classroomAssignmentId: 'a', editable: false }).id, 'old');
   assert.equal(jobToRestore(jobs, { jobId: 'old', classroomAssignmentId: 'a', editable: true }).id, 'old');
 });
+
+test('a new attempt does not restore an unsubmitted run made before it started', async () => {
+  const { jobToRestore } = await import('../renderer/python-assignment-model.mjs');
+  const old = { id: 'old-failed', createdAt: '2026-12-05T08:00:00.000Z', assignmentContext: { classroomAssignmentId: 'a' } };
+  const mine = { id: 'mine', createdAt: '2026-12-05T09:05:00.000Z', assignmentContext: { classroomAssignmentId: 'a' } };
+  const attemptStartedAt = '2026-12-05T09:00:00.000Z';
+  assert.equal(jobToRestore([old], { classroomAssignmentId: 'a', editable: true, attemptStartedAt }), null);
+  assert.equal(jobToRestore([mine, old], { classroomAssignmentId: 'a', editable: true, attemptStartedAt }).id, 'mine');
+  assert.equal(jobToRestore([old], { classroomAssignmentId: 'a', editable: false, attemptStartedAt }).id, 'old-failed');
+  assert.equal(jobToRestore([old], { jobId: 'old-failed', classroomAssignmentId: 'a', editable: true, attemptStartedAt }).id, 'old-failed');
+  assert.equal(jobToRestore([old], { classroomAssignmentId: 'a', editable: true }).id, 'old-failed');
+});
+
+test('a Student sees only the robot runs of this assignment submissions, and a fake follower is never called a real robot', async () => {
+  const { robotRunLines } = await import('../renderer/python-assignment-model.mjs');
+  const jobs = [
+    { assignmentContext: { classroomAssignmentId: 'ca1' }, submission: { submissionId: 's1' } },
+    { assignmentContext: { classroomAssignmentId: 'other' }, submission: { submissionId: 's2' } },
+    { assignmentContext: { classroomAssignmentId: 'ca1' } },
+  ];
+  const run = (over) => ({ id: 'abcdef123456', submissionId: 's1', state: 'COMPLETED', engine: 'fake-follower', physical: false, stepsDone: 2, resultCode: null, createdAt: '2026-12-06T01:00:00Z', ...over });
+  const lines = robotRunLines([run(), run({ submissionId: 's2' }), run({ id: 'fedcba654321', state: 'APPROVED', engine: null, physical: true, stepsDone: null })], jobs, 'ca1');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /abcdef12 · COMPLETED · fake follower \(no real robot moved\) · 2 steps/);
+  assert.match(lines[1], /fedcba65 · APPROVED · approved for the REAL robot/);
+  assert.deepEqual(robotRunLines(null, jobs, 'ca1'), []);
+});

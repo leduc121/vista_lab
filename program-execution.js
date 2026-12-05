@@ -10,17 +10,28 @@ const path = require('node:path');
 const { OWNERS } = require('./lelab-policy');
 
 const PREFLIGHT_VALID_MS = 60000;
+const TELEMETRY_SCHEMA = 'vista.so101.telemetry.v1';
+const JOINTS = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
+
+/** A telemetry line from the Edge executor, reduced to known fields with finite numbers; anything else is dropped (display only). */
+function telemetrySample(m, receivedAt) {
+  if (m?.schema !== TELEMETRY_SCHEMA || !Number.isInteger(m.seq) || !['so101-follower', 'fake-follower'].includes(m.source)) return null;
+  const joints = (value) => Object.fromEntries(JOINTS.filter((name) => Number.isFinite(value?.[name])).map((name) => [name, value[name]]));
+  return { seq: m.seq, t: Number.isFinite(m.t) ? m.t : 0, source: m.source, phase: ['approach', 'program', 'return'].includes(m.phase) ? m.phase : 'program',
+    step: Number.isInteger(m.step) ? m.step : null, measured: joints(m.measured), commanded: joints(m.commanded), receivedAt };
+}
 
 class ProgramExecution {
   constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now }) {
     this.now = now; this.checked = null;
     this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
     this.listed = new Map(); this.child = null; this.running = null; this.program = null; this.lines = []; this.errors = []; this.last = null;
+    this.sample = null; this.startedAt = null; this.stopping = false;
   }
 
   _spawn(extra, onMessage) {
     const child = this.spawn(this.python, ['-m', 'vista_edge.robot_execution', '--identity', this.identity, ...(this.commissioning ? ['--commissioning', this.commissioning] : []), ...extra],
-      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', ...(this.modelDir ? { VISTA_SO101_MODEL_DIR: this.modelDir } : {}), PYTHONUNBUFFERED: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', ...(this.modelDir ? { VISTA_SO101_MODEL_DIR: this.modelDir } : {}), PYTHONUNBUFFERED: '1', ...(extra.includes('--run') ? { VISTA_EXECUTION_TELEMETRY: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
@@ -78,6 +89,7 @@ class ProgramExecution {
     this.checked = null;
     this.arbiter.acquire(OWNERS.APPROVED_PROGRAM, 'approved program');       // throws hardware_busy while Teleoperation or the Edge runtime holds the arms
     this.running = id; this.program = program; this.lines = []; this.errors = []; this.last = null;
+    this.sample = null; this.startedAt = this.now(); this.stopping = false;
     let result = null;
     const finish = (code) => {
       if (this.running !== id) return;
@@ -87,7 +99,7 @@ class ProgramExecution {
       this.log({ event: 'program_finished', id, state: this.last.state });
     };
     try {
-      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
+      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample; else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
     } catch (error) { finish('spawn'); throw error; }
     this.child.once('error', () => finish('error'));
     this.child.once('exit', finish);
@@ -98,10 +110,17 @@ class ProgramExecution {
   stop() {
     if (!this.child) return false;
     this.child.stdin.write('STOP\n');
+    this.stopping = true;
     return true;
   }
 
-  status() { return { enabled: true, commissioned: Boolean(this.commissioning), running: this.running, program: this.running ? this.program : null, lines: this.lines, last: this.last }; }
+  status() { return { enabled: true, commissioned: Boolean(this.commissioning), running: this.running, program: this.running ? this.program : null, stopping: Boolean(this.running && this.stopping), lines: this.lines, last: this.last }; }
+
+  /** Polled often by the execution view, apart from status() so a new sample does not redraw the page. Reads memory only: no process, no port. */
+  telemetry() {
+    const sample = this.sample;
+    return { running: this.running, startedAt: this.startedAt, sample, ageMs: sample ? Math.max(0, this.now() - sample.receivedAt) : null };
+  }
 }
 
 /** Environment variables (development) or `<userData>/execution.json` (installed app). Off unless python, agent directory and identity all exist. */
@@ -118,4 +137,4 @@ function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile
   return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log });
 }
 
-module.exports = { ProgramExecution, fromEnvironment };
+module.exports = { ProgramExecution, fromEnvironment, telemetrySample };

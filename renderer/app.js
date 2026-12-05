@@ -1,7 +1,7 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
-import { preflightText, programFacts, resultText, startBlocker } from './program-panel-model.mjs';
+import { overviewView, programsView, stopBar } from './operator-programs.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -489,21 +489,41 @@ function operatorShell() {
   clearTimers();
   sheetEl = h('div', { class: 'work-sheet' });
   const state = h('div', { class: 'profile-meta' }, 'Operator · robot.control');
+  const stop = stopBar({ h, bridge });
+  const views = [['overview', 'Tổng quan trạm'], ['programs', 'Approved Programs'], ['station', 'Robot Control Station']];
+  const nav = h('nav', { class: 'sidebar-nav' }, views.map(([key, label]) => h('button', { 'data-k': key, onclick: () => go(key) }, label)));
   root.replaceChildren(h('div', { class: 'app-shell' },
     h('aside', { class: 'app-sidebar' },
       h('div', { class: 'sidebar-brand' }, h('div', { class: 'sidebar-brand-title' }, 'VISTA'), h('p', {}, 'Operator mode')),
-      h('nav', { class: 'sidebar-nav' }, h('button', { class: 'active' }, 'Robot Control Station')),
+      nav,
       h('div', { style: 'flex: 1;' }),
+      stop.el,
       h('div', { class: 'sidebar-profile' },
         h('div', { class: 'profile-info' }, h('div', { class: 'profile-name' }, 'Người vận hành'), state),
         h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Thoát'))),
     sheetEl));
-  // authorization can end at any time (token expiry, revoked permission): fall back to the Operator login and stop showing the station
-  every(async () => {
-    const st = await bridge.operatorStatus().catch(() => null);
-    if (!st?.authorized) { await bridge.lelabHide?.().catch(() => {}); try { await bridge.lelabDisarm(); } catch { /* none */ } operatorLoginView('Phiên Operator đã hết hạn hoặc bị thu hồi. Đăng nhập lại để tiếp tục.'); }
-  }, 5000);
-  robotControlStationView();
+  function go(key) {
+    clearTimers();
+    sheetEl.replaceChildren(); sheetEl.scrollTop = 0;
+    nav.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.k === key));
+    watch();
+    const tools = { h, bridge, every, sheet: sheetEl, onDispose: (fn) => timers.push(fn), go };
+    if (key === 'programs') programsView(tools);
+    else if (key === 'station') robotControlStationView();
+    else overviewView(tools);
+  }
+  // Authorization can end at any time (token expiry, revoked permission): fall back to the Operator login. While a program is still running the
+  // screen stays, so that Stop remains in reach; motor permission is withdrawn either way.
+  function watch() {
+    every(async () => {
+      const [st, programs] = await Promise.all([bridge.operatorStatus().catch(() => null), bridge.programStatus?.().catch(() => null)]);
+      stop.update(programs, !st?.authorized);
+      if (st?.authorized) return;
+      await bridge.lelabHide?.().catch(() => {}); try { await bridge.lelabDisarm(); } catch { /* none */ }
+      if (!programs?.running) operatorLoginView('Phiên Operator đã hết hạn hoặc bị thu hồi. Đăng nhập lại để tiếp tục.');
+    }, 1000);
+  }
+  go('overview');
 }
 
 /* ==========================================================================
@@ -722,85 +742,14 @@ function so101OnboardingPanel(onChanged) {
   return { el: box, reload: load };
 }
 
-/** Approved Program Execution (separate from Teleoperation). Hidden unless the Desktop was started with an execution agent configured. */
-function approvedProgramsPanel() {
-  let programs = [], state = { enabled: false }, note = '', loading = false;
-  let preflight = null, preflightAt = 0, supported = false;
-  const posed = () => preflight?.ok === true && Date.now() - preflightAt <= 60000;
-  const el = h('details', { class: 'station-onboarding approved-programs', hidden: true, open: true });
-  const facts = (program) => h('dl', { class: 'program-facts' }, ...programFacts(program).flatMap(([label, value]) => [h('dt', {}, label), h('dd', {}, value)]));
-  const steps = (program) => h('details', {}, h('summary', {}, `Kế hoạch: ${program.steps.length} bước`), h('pre', {}, program.steps.map((s) => JSON.stringify(s)).join('\n')));
-  const load = async () => {
-    loading = true; render();
-    try { programs = await bridge.programList(); note = programs.length ? '' : 'Không có chương trình đã duyệt đang chờ.'; } catch (error) { programs = []; note = `Không tải được danh sách: ${error.message}`; }
-    loading = false; render();
-  };
-  const card = (program) => {
-    const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, posed: posed(), supported });
-    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}` },
-      h('h4', {}, `${program.context?.assignmentTitle || 'Chương trình'} · ${program.id.slice(0, 8)}`),
-      facts(program),
-      h('div', { class: 'program-status' }, `Trạng thái thực thi: ${state.running === program.id ? 'ĐANG CHẠY' : 'Đã duyệt, chờ Operator'}`),
-      steps(program),
-      program.physical && state.commissioned ? h('div', { class: 'program-physical' },
-        h('button', { class: 'ghost', disabled: Boolean(state.running), onclick: async () => {
-          try { preflight = await bridge.programPreflight(); preflightAt = Date.now(); } catch (error) { preflight = { ok: false, code: error.message }; }
-          render();
-        } }, 'Kiểm tra tư thế (torque tắt, chỉ đọc)'),
-        h('div', { role: 'status' }, preflightText(preflight)),
-        h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; render(); } }),
-          ' Tay robot đang được đỡ cơ học (Stop hoặc kết thúc sẽ tắt torque, tay có thể sụp)')) : '',
-      blocker && state.running !== program.id ? h('div', { class: 'program-error', role: 'alert' }, blocker) : '',
-      h('button', { class: 'danger-action', disabled: Boolean(blocker), onclick: async () => {
-        const c = program.context || {};
-        const what = `${c.studentName || '?'} · ${c.assignmentTitle || '?'} · ${c.robot?.name || program.robotId}`;
-        const question = program.physical
-          ? `CHẠY TRÊN ROBOT THẬT?\n\n${what}\n\nTay robot sẽ chuyển động. Bạn đang đứng tại robot, tay robot ở tư thế home, đã sẵn sàng đỡ tay và cắt nguồn. Khi kết thúc hoặc Stop, torque tắt và tay có thể sụp.`
-          : `Chạy trên FOLLOWER GIẢ?\n\n${what}`;
-        if (!window.confirm(question)) return;
-        try { state = await bridge.programStart(program.id, true, supported); note = ''; preflight = null; supported = false; } catch (error) { note = `Không bắt đầu được: ${error.message}`; }
-        render();
-      } }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution'));
-  };
-  const render = () => {
-    el.hidden = !state.enabled;
-    if (!state.enabled) return;
-    const finished = state.last?.program;
-    el.replaceChildren(h('summary', {}, `Approved Programs · ${state.commissioned ? 'máy có file commissioning robot thật' : 'chỉ follower giả'}`),
-      h('div', { class: 'button-row' },
-        h('button', { class: 'ghost', disabled: loading, onclick: load }, loading ? 'Đang tải…' : 'Tải danh sách'),
-        h('button', { class: 'danger-action', disabled: !state.running, onclick: async () => { await bridge.programStop(); } }, 'Stop Execution')),
-      h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      state.running && state.program ? h('article', { class: 'program-card running' }, h('h4', {}, `ĐANG CHẠY ${state.running.slice(0, 8)}`), facts(state.program)) : '',
-      !state.running && state.last ? h('article', { class: 'program-card finished' },
-        h('h4', {}, `Kết quả: ${state.last.state}${finished?.context?.assignmentTitle ? ` · ${finished.context.assignmentTitle}` : ''}`),
-        state.last.code ? h('div', { class: 'program-error', role: 'alert' }, `${state.last.code}: ${resultText(state.last.code)}`) : '',
-        state.last.detail ? h('pre', {}, state.last.detail) : '',
-        finished ? facts(finished) : '') : '',
-      state.lines?.length ? h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), h('pre', {}, state.lines.join('\n'))) : '',
-      ...programs.filter((p) => p.id !== state.running).map(card));
-    window.dispatchEvent(new Event('resize'));   // the embedded LeLab view sits below: move it when this panel changes height
-  };
-  const refresh = async () => {
-    if (!bridge.programStatus) return;
-    const next = await bridge.programStatus().catch(() => state);
-    if (JSON.stringify(next) !== JSON.stringify(state)) {
-      if (state.running && !next.running) programs = programs.filter((p) => p.id !== state.running);  // an execution is used once: never offer Start again
-      state = next; render();
-    }
-  };
-  return { el, refresh };
-}
-
 async function robotControlStationView() {
   let status = null, notice = '', busy = false;
-  const programPanel = approvedProgramsPanel();
   let shown = false, attaching = false, disposed = false, fastPoll = null;
   const mount = h('div', { class: 'station-embed-host', style: 'flex:1;min-height:0;border-top:1px solid var(--line,#333);background:#000;display:flex;align-items:center;justify-content:center;color:#9aa' }, 'Robot Control Station chưa chạy — bấm "Khởi động" (chưa điều khiển motor).');
   const rect = () => { const r = mount.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
   const modeLabel = () => {
     const mode = status?.mode || 'DISCONNECTED';
-    return mode === 'MANUAL_TELEOPERATION' ? 'TELEOPERATION ACTIVE — Stop để kết thúc' : mode === 'CALIBRATION' ? 'CALIBRATION · LIVE HARDWARE' : mode === 'APPROVED_PROGRAM_EXECUTION' ? 'APPROVED PROGRAM ĐANG CHẠY (follower giả)' : mode.startsWith('IDLE') ? 'IDLE · no motor owner' : 'DISCONNECTED';
+    return mode === 'MANUAL_TELEOPERATION' ? 'TELEOPERATION ACTIVE — Stop để kết thúc' : mode === 'CALIBRATION' ? 'CALIBRATION · LIVE HARDWARE' : mode === 'APPROVED_PROGRAM_EXECUTION' ? 'APPROVED PROGRAM ĐANG CHẠY' : mode.startsWith('IDLE') ? 'IDLE · no motor owner' : 'DISCONNECTED';
   };
   const chip = (label, value, tone = '') => h('span', { class: `station-chip ${tone}`, title: label }, h('b', {}, label), ' ', value);
   const noticeEl = h('div', { class: 'faint', 'aria-live': 'polite' });
@@ -871,15 +820,13 @@ async function robotControlStationView() {
     h('div', { class: 'station-bar' },
       h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
       panel),
-    noticeEl, onboardingEl, programPanel.el, mount));
+    noticeEl, onboardingEl, mount));
   const relayout = () => { if (shown && status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
   window.addEventListener('resize', relayout);
   sheetEl.addEventListener('scroll', relayout, { passive: true }); // the native LeLab view does not scroll with the DOM
   const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(relayout) : null; observer?.observe(mount);
   timers.push(() => { disposed = true; clearTimeout(fastPoll); window.removeEventListener('resize', relayout); sheetEl.removeEventListener('scroll', relayout); sheetEl.style.overflow = ''; observer?.disconnect(); bridge.lelabHide().catch(() => {}); bridge.lelabDisarm?.().catch(() => {}); });
   await refresh();
-  await programPanel.refresh();
-  every(programPanel.refresh, 1000);
   if (!status?.service || status.service.state === 'STOPPED' || status.service.state === 'ERROR') bridge.lelabPrewarm?.().then(() => refresh()).catch(() => {});  // background start, no motor
   every(refresh, 1500);
 }

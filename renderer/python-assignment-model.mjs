@@ -8,10 +8,15 @@ export function restorePythonSource(programWorkspace, localWorkspace, starter) {
   return starter;
 }
 
-/** Which run the workspace shows when it opens. An editable attempt never shows a run that an earlier attempt already submitted. */
-export function jobToRestore(jobs, { jobId = null, classroomAssignmentId, editable }) {
+/**
+ * Which run the workspace shows when it opens. Besides the run linked to this attempt's draft, an editable attempt never shows a run that an
+ * earlier attempt submitted, or one made before it started (an earlier attempt's failed run).
+ */
+export function jobToRestore(jobs, { jobId = null, classroomAssignmentId, editable, attemptStartedAt = null }) {
   const linked = jobId ? jobs.find((job) => job.id === jobId) : null;
-  return linked || jobs.find((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId && !(editable && job.submission?.submissionId)) || null;
+  const since = Date.parse(attemptStartedAt);
+  const earlier = (job) => Boolean(job.submission?.submissionId) || Date.parse(job.createdAt) < since;
+  return linked || jobs.find((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId && !(editable && earlier(job))) || null;
 }
 
 export function canSubmitPythonJob(job, locked = false) {
@@ -34,4 +39,19 @@ export function pythonJobRequest(lab, assignment, source, idempotencyKey, lesson
     lessonRef: `${lab.courseTitle || lab.course_title || ''} / ${lessonTitle || ''}`.slice(0, 120),
     source, idempotencyKey, mode: 'simulation'
   };
+}
+
+/** Read-only lines about Instructor-approved robot runs of this assignment's submissions. A fake follower is never worded as a real robot. */
+export function robotRunLines(executions, jobs, classroomAssignmentId) {
+  const mine = new Set((Array.isArray(jobs) ? jobs : [])
+    .filter((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId && job.submission?.submissionId)
+    .map((job) => job.submission.submissionId));
+  return (Array.isArray(executions) ? executions : []).filter((run) => mine.has(run.submissionId)).map((run) => [
+    new Date(run.createdAt).toLocaleString('vi-VN'),
+    String(run.id).slice(0, 8),
+    run.state,
+    run.engine === 'fake-follower' ? 'fake follower (no real robot moved)' : run.engine === 'so101-follower' ? 'REAL robot' : run.physical ? 'approved for the REAL robot' : 'approved for the fake follower',
+    Number.isInteger(run.stepsDone) ? `${run.stepsDone} steps` : '',
+    run.resultCode || ''
+  ].filter(Boolean).join(' · '));
 }

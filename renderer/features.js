@@ -1,5 +1,5 @@
 import * as Blockly from 'blockly';
-import { canSubmitPythonJob, jobToRestore, pythonJobRequest, restorePythonSource, withClassContext } from './python-assignment-model.mjs';
+import { canSubmitPythonJob, jobToRestore, pythonJobRequest, restorePythonSource, withClassContext, robotRunLines } from './python-assignment-model.mjs';
 import { mountCodeEditor } from './python-highlight.mjs';
 import 'blockly/blocks';
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
@@ -341,7 +341,7 @@ async function renderPythonWorkspace(sheet, lab, attempt, assignment, existingPr
       <div class="feature-title-row"><div><div class="eyebrow">PYTHON ASSIGNMENT · SIMULATION ONLY</div><h1>${escapeHtml(assignment.title || lab.title)}</h1><p class="view-subline">${escapeHtml(courseTitle)} · ${escapeHtml(classroomName)} · ${escapeHtml(lessonTitle)}</p><p class="view-subline">${escapeHtml(assignment.instructions || lab.instructions || '')}</p></div><span class="mode-label">NO MOTOR ACCESS</span></div>
       <div class="feature-toolbar"><span class="save-state" data-python-save-state>Loading saved work…</span><button type="button" class="ghost" data-python-save ${editable ? '' : 'disabled'}>Save Draft</button><button type="button" class="primary-action" data-python-run ${editable ? '' : 'disabled'}>Run Simulation</button><button type="button" class="ghost" data-python-submit disabled>Submit Assignment</button></div>
       <div class="feature-error" role="alert" data-python-error hidden></div>
-      <div class="feature-grid python-workspace-grid"><section class="feature-panel"><label for="python-assignment-source" class="panel-heading"><h2>Python code</h2></label><div class="code-editor"><textarea id="python-assignment-source" data-python-source spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="32000" placeholder="# Viết chương trình Python tại đây, ví dụ: robot.home()" aria-label="Python assignment code" ${editable ? '' : 'readonly'}></textarea></div><p class="telemetry-note">Code is saved to the authenticated Student's Backend assignment draft. Run Simulation uses the isolated Python sandbox and MuJoCo; no physical robot is connected.</p></section><aside class="feature-side"><section class="feature-panel"><h2>Simulation result</h2><div data-python-job-status aria-live="polite">No simulation run yet.</div><pre class="command-preview" data-python-output></pre><div data-python-simulation></div></section><section class="feature-panel"><h2>Submission history</h2><div data-python-history>No submissions yet.</div></section></aside></div>
+      <div class="feature-grid python-workspace-grid"><section class="feature-panel"><label for="python-assignment-source" class="panel-heading"><h2>Python code</h2></label><div class="code-editor"><textarea id="python-assignment-source" data-python-source spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="32000" placeholder="# Viết chương trình Python tại đây, ví dụ: robot.home()" aria-label="Python assignment code" ${editable ? '' : 'readonly'}></textarea></div><p class="telemetry-note">Code is saved to the authenticated Student's Backend assignment draft. Run Simulation uses the isolated Python sandbox and MuJoCo; no physical robot is connected.</p></section><aside class="feature-side"><section class="feature-panel"><h2>Simulation result</h2><div data-python-job-status aria-live="polite">No simulation run yet.</div><pre class="command-preview" data-python-output></pre><div data-python-simulation></div></section><section class="feature-panel"><h2>Submission history</h2><div data-python-history>No submissions yet.</div></section><section class="feature-panel"><h2>Robot execution</h2><div data-python-robot-runs aria-live="polite">No robot run of your submissions.</div><button type="button" class="ghost" data-python-robot-refresh>Refresh</button></section></aside></div>
     </div>`;
   const editor = sheet.querySelector('[data-python-source]');
   const saveState = sheet.querySelector('[data-python-save-state]');
@@ -353,6 +353,14 @@ async function renderPythonWorkspace(sheet, lab, attempt, assignment, existingPr
   const outputEl = sheet.querySelector('[data-python-output]');
   const simulationEl = sheet.querySelector('[data-python-simulation]');
   const historyEl = sheet.querySelector('[data-python-history]');
+  const robotRunsEl = sheet.querySelector('[data-python-robot-runs]');
+  const refreshRobotRuns = async () => {
+    try {
+      const lines = robotRunLines(await call('myRobotExecutions'), jobs, classroomAssignmentId);
+      robotRunsEl.textContent = lines.length ? lines.join('\n') : 'No robot run of your submissions.';
+    } catch { robotRunsEl.textContent = 'Robot execution results are unavailable.'; }
+  };
+  sheet.querySelector('[data-python-robot-refresh]').onclick = () => { void refreshRobotRuns(); };
   editor.value = source;
   mountCodeEditor(editor);
   const showError = (message) => { error.hidden = false; error.textContent = message; };
@@ -428,9 +436,10 @@ async function renderPythonWorkspace(sheet, lab, attempt, assignment, existingPr
     try {
       jobs = await call('pythonJobs');
       renderHistory();
-      const lastForAssignment = jobToRestore(jobs, { jobId: existingWorkspace.jobId, classroomAssignmentId, editable });
+      const lastForAssignment = jobToRestore(jobs, { jobId: existingWorkspace.jobId, classroomAssignmentId, editable, attemptStartedAt: attempt.started_at ?? attempt.startedAt });
       saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft';
       if (lastForAssignment) await refreshJob(lastForAssignment.id);
+      void refreshRobotRuns();
     } catch (e) { historyEl.textContent = 'Run history is unavailable.'; saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft'; }
   };
   activeWorkspace = { dispose: () => { disposed = true; if (pollTimer) clearInterval(pollTimer); } };

@@ -20,3 +20,5 @@
 .python-workspace-page .feature-error[hidden]{display:none}
 .python-workspace-page .primary-action{color:var(--surface)}
 .python-workspace-page .feature-toolbar button:hover:not(:disabled){filter:brightness(1.15)}
+
+[data-python-robot-runs] { white-space: pre-line; overflow-wrap: anywhere; }
