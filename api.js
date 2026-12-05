@@ -130,6 +130,7 @@ function realClient(cfg) {
     listLabs: () => get('/me/learning'),
     pythonAssignments: () => get('/me/python-assignments'),
     pythonJobs: () => get('/me/python-jobs'),
+    myRobotExecutions: () => get('/me/robot-executions'),
     pythonJob: (id) => get(`/me/python-jobs/${uuid(id)}`),
     createPythonJob: (body) => post('/me/python-jobs', body),
     cancelPythonJob: (id) => post(`/me/python-jobs/${uuid(id)}/cancel`),

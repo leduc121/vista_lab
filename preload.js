@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   onboardingFinalize: (req) => ipcRenderer.invoke('onboarding:finalize', req),
   lelabStatus: () => ipcRenderer.invoke('lelab:status'),
   programStatus: () => ipcRenderer.invoke('program:status'),
+  programTelemetry: () => ipcRenderer.invoke('program:telemetry'),
   programList: () => ipcRenderer.invoke('program:list'),
   programStart: (id, confirmed, supported) => ipcRenderer.invoke('program:start', id, confirmed, supported),
   programPreflight: () => ipcRenderer.invoke('program:preflight'),

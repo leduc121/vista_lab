@@ -200,9 +200,9 @@ export async function mountTwinViewer(host, onDisposeReady = () => {}) {
   onDisposeReady(release);
 
   try {
-    if (disposed) return { setFrame() {}, resetCamera() {}, dispose: release };
+    if (disposed) return { setFrame() {}, setPose() {}, resetCamera() {}, dispose: release };
     const urdf = await readUrdf();
-    if (disposed) return { setFrame() {}, resetCamera() {}, dispose: release };
+    if (disposed) return { setFrame() {}, setPose() {}, resetCamera() {}, dispose: release };
     robot = loader.parse(urdf);
     robot.name = 'VISTA SO-101 URDF';
     for (const [name, specification] of Object.entries(JOINTS)) {
@@ -226,6 +226,8 @@ export async function mountTwinViewer(host, onDisposeReady = () => {}) {
   };
   return {
     setFrame,
+    /** Display a pose given in URDF radians by joint name. Joints not named keep their last pose. Never commands anything. */
+    setPose(radians) { targets = Object.fromEntries(JOINT_NAMES.filter((name) => Number.isFinite(radians?.[name])).map((name) => [name, radians[name]])); },
     resetCamera() {
       if (disposed) return;
       camera.position.copy(initialCamera);
@@ -234,4 +236,19 @@ export async function mountTwinViewer(host, onDisposeReady = () => {}) {
     },
     dispose: release
   };
+}
+
+/** Follower readings (arm degrees, gripper percent: the LeLab mapping, percent read as jaw degrees) as URDF radians, held inside the model's range for
+ * drawing. `outside` names joints whose real reading is beyond the model, so the view can say the picture is not exact there. */
+export function poseFromReadings(measured) {
+  const radians = {}; const outside = [];
+  for (const name of JOINT_NAMES) {
+    const value = measured?.[name];
+    if (!Number.isFinite(value)) continue;
+    const raw = value * Math.PI / 180;
+    const held = Math.min(JOINTS[name].upper, Math.max(JOINTS[name].lower, raw));
+    if (Math.abs(held - raw) > 0.0001) outside.push(name);
+    radians[name] = held;
+  }
+  return { radians, outside };
 }

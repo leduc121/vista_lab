@@ -1,0 +1,209 @@
+// Operator screens: station overview, Approved Programs, and the Physical Execution view with the SO-101 Digital Twin.
+// Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
+import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
+import { preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
+import { dataSource, executionState, jointRows, progressText, stepText, JOINT_LABELS } from './execution-model.mjs';
+
+const TELEMETRY_POLL_MS = 150;
+let dismissed = null;   // the finished run the Operator has closed
+
+const when = (value) => (value ? new Date(value).toLocaleString('vi-VN') : '—');
+const robotName = (program) => { const r = program?.context?.robot; return r ? `${r.name} · ${r.serialNo}` : program?.robotId || '—'; };
+const modeBadge = (h, program) => h('span', { class: `op-badge ${program.physical ? 'bad' : 'warn'}` }, program.physical ? 'ROBOT THẬT' : 'FOLLOWER GIẢ');
+const title = (h, heading, subline, ...actions) => h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, heading), subline ? h('p', { class: 'view-subline' }, subline) : ''), h('div', { class: 'op-head-actions' }, ...actions));
+
+/** Always-visible Stop while an approved program runs, whatever screen the Operator is on. */
+export function stopBar({ h, bridge }) {
+  const text = h('div', {});
+  const note = h('div', { class: 'op-stop-note', role: 'alert' });
+  const el = h('div', { class: 'op-stopbar', hidden: true },
+    text, note, h('button', { class: 'danger-action', onclick: async () => { await bridge.programStop(); } }, 'STOP'));
+  return {
+    el,
+    update(status, sessionExpired = false) {
+      el.hidden = !status?.running;
+      text.textContent = status?.stopping ? 'Đang dừng chương trình…' : 'Chương trình đã duyệt đang chạy';
+      note.textContent = sessionExpired ? 'Phiên Operator đã hết hạn. Stop vẫn hoạt động.' : '';
+    },
+  };
+}
+
+export function overviewView({ h, bridge, every, sheet, go }) {
+  const grid = h('div', { class: 'op-grid' });
+  const card = (label, value, detail, tone = '') => h('article', { class: `op-tile ${tone}` }, h('h3', {}, label), h('strong', {}, value), detail ? h('p', {}, detail) : '');
+  sheet.replaceChildren(h('div', { class: 'sheet-container op-page' },
+    title(h, 'Tổng quan trạm', 'Trạng thái máy trạm, robot và lượt thực thi. Trang này chỉ đọc.',
+      h('button', { class: 'primary', onclick: () => go('programs') }, 'Xem Approved Programs')),
+    grid));
+  every(async () => {
+    const [lab, programs, operator] = await Promise.all([bridge.lelabStatus().catch(() => null), bridge.programStatus().catch(() => null), bridge.operatorStatus().catch(() => null)]);
+    const owner = lab?.hardware?.owner || 'NONE';
+    const run = programs?.running ? `ĐANG CHẠY ${programs.running.slice(0, 8)}` : programs?.last ? `${programs.last.state} · lượt gần nhất` : 'Không có';
+    grid.replaceChildren(
+      card('Operator', operator?.authorized ? 'Đã xác thực' : 'Chưa xác thực', operator?.authorized && operator.expiresAt ? `Token còn ${Math.max(0, Math.round((operator.expiresAt - Date.now()) / 60000))} phút, tự làm mới` : operator?.reason, operator?.authorized ? 'ok' : 'bad'),
+      card('Robot SO-101', lab?.pair ? 'Đã nhận Leader và Follower' : 'Chưa nhận đủ tay robot', lab?.pair ? `Leader ${lab.pair.leaderSerial} · Follower ${lab.pair.followerSerial}` : `${lab?.pairError || 'Chưa đọc được'}. Nếu vừa cắm lại USB, dùng Find Port để tìm lại cổng.`, lab?.pair ? 'ok' : 'bad'),
+      card('Quyền điều khiển motor', owner === 'NONE' ? 'Đang rảnh' : owner, owner === 'NONE' ? 'Chưa tiến trình nào giữ motor' : 'Một chủ tại một thời điểm'),
+      card('Chạy chương trình đã duyệt', programs?.enabled ? 'Đã cấu hình' : 'Chưa cấu hình', programs?.enabled ? (programs.commissioned ? 'Có file commissioning robot thật' : 'Chỉ follower giả') : 'Thiếu execution.json hoặc Edge agent', programs?.enabled ? 'ok' : 'warn'),
+      card('Teleoperation', lab?.service?.state || 'STOPPED', 'Quản lý ở Robot Control Station'),
+      card('Lượt thực thi', run, programs?.running ? programs.program?.context?.assignmentTitle : programs?.last?.program?.context?.assignmentTitle, programs?.running ? 'warn' : ''));
+  }, 2000);
+}
+
+export function programsView({ h, bridge, every, onDispose, sheet }) {
+  let state = { enabled: false }, programs = [], note = '', loading = false, preflight = null, preflightAt = 0, supported = false, execution = null, disposed = false, listKey = '';
+  const posed = () => preflight?.ok === true && Date.now() - preflightAt <= 60000;
+  const page = h('div', { class: 'sheet-container op-page approved-programs' });
+  sheet.replaceChildren(page);
+
+  const load = async () => {
+    loading = true; renderList();
+    try { programs = await bridge.programList(); note = programs.length ? '' : 'Không có chương trình đã duyệt đang chờ.'; }
+    catch (error) { programs = []; note = `Không tải được danh sách: ${error.message}`; }
+    loading = false; renderList();
+  };
+
+  const start = async (program) => {
+    const c = program.context || {};
+    const what = `${c.studentName || '?'} · ${c.assignmentTitle || '?'} · ${c.robot?.name || program.robotId}`;
+    const question = program.physical
+      ? `CHẠY TRÊN ROBOT THẬT?\n\n${what}\n\nTay robot sẽ chuyển động. Bạn đang đứng tại robot, tay robot được đỡ, đã sẵn sàng cắt nguồn. Khi kết thúc hoặc Stop, torque tắt và tay có thể sụp.`
+      : `Chạy trên FOLLOWER GIẢ?\n\n${what}`;
+    if (!window.confirm(question)) return;
+    try { state = await bridge.programStart(program.id, true, supported); note = ''; preflight = null; supported = false; dismissed = null; programs = programs.filter((p) => p.id !== program.id); }
+    catch (error) { note = `Không bắt đầu được: ${error.message}`; }
+    draw();
+  };
+
+  const card = (program) => {
+    const c = program.context || {};
+    const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, posed: posed(), supported });
+    const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}` },
+      h('div', { class: 'program-card-head' }, h('h3', {}, c.assignmentTitle || 'Chương trình'), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
+      h('dl', { class: 'program-summary' },
+        ...fact('Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'),
+        ...fact('Robot', robotName(program)),
+        ...fact('Mô phỏng', simulationText(c.simulation)),
+        ...fact('Phê duyệt', c.approvedBy || '—'),
+        ...fact('Hết hạn bắt đầu', when(program.startBefore))),
+      h('details', {}, h('summary', {}, `Chi tiết và kế hoạch (${program.steps.length} bước)`),
+        h('dl', { class: 'program-facts' }, ...programFacts(program).flatMap(([label, value]) => fact(label, value))),
+        h('ol', { class: 'op-steps' }, ...program.steps.map((s) => h('li', {}, stepText(s))))),
+      program.physical && state.commissioned ? h('div', { class: 'program-physical' },
+        h('button', { class: 'ghost', disabled: Boolean(state.running), onclick: async () => {
+          try { preflight = await bridge.programPreflight(); preflightAt = Date.now(); } catch (error) { preflight = { ok: false, code: error.message }; }
+          renderList();
+        } }, 'Kiểm tra tư thế (torque tắt, chỉ đọc)'),
+        h('div', { role: 'status' }, preflightText(preflight)),
+        h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; renderList(); } }),
+          ' Tay robot đang được đỡ cơ học (Stop hoặc kết thúc sẽ tắt torque, tay có thể sụp)')) : '',
+      h('div', { class: 'program-card-foot' },
+        blocker ? h('div', { class: 'program-error', role: 'alert' }, blocker) : h('span', {}),
+        h('button', { class: program.physical ? 'danger-action' : 'primary', disabled: Boolean(blocker), onclick: () => start(program) }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution')));
+  };
+
+  function renderList() {
+    if (disposed || execution) return;
+    page.replaceChildren(
+      title(h, 'Approved Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
+        h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
+      h('div', { class: 'faint', 'aria-live': 'polite' }, note),
+      loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')
+        : programs.length ? h('div', { class: 'program-list' }, ...programs.map(card))
+          : h('div', { class: 'op-empty' }, 'Chưa có chương trình nào chờ chạy. Instructor duyệt một bài nộp trong Lab Session thì chương trình sẽ hiện ở đây.'));
+  }
+
+  /** One persistent screen per run: the 3D canvas is mounted once and only the text around it is redrawn. */
+  function openExecution(program, id) {
+    const badge = h('span', { class: 'op-badge', role: 'status' }), source = h('div', { class: 'twin-source' }), progress = h('div', { class: 'twin-progress', 'aria-live': 'polite' });
+    const outside = h('div', { class: 'twin-outside' }), result = h('div', {}), log = h('pre', {}), joints = h('tbody', {});
+    const holder = h('div', { class: 'execution-twin', 'aria-label': 'SO-101 Digital Twin' }, 'Đang nạp mô hình SO-101…');
+    const steps = h('ol', { class: 'op-steps' }, ...(program.steps || []).map((s) => h('li', {}, stepText(s))));
+    const stop = h('button', { class: 'danger-action execution-stop', onclick: async () => { await bridge.programStop(); } }, 'STOP');
+    const back = h('button', { class: 'ghost', hidden: true, onclick: () => { dismissed = id; closeExecution(); draw(); load(); } }, 'Về danh sách');
+    const camera = h('button', { class: 'ghost', onclick: () => view.viewer?.resetCamera() }, 'Đặt lại camera');
+    const view = { id, viewer: null, closed: false, telemetry: {}, timer: null };
+    page.replaceChildren(h('div', { class: 'execution-view' },
+      title(h, program.context?.assignmentTitle || 'Thực thi chương trình',
+        `${program.context?.studentName || '—'} · ${robotName(program)} · lượt ${id.slice(0, 8)}`, modeBadge(h, program), badge),
+      h('div', { class: 'execution-main' },
+        h('section', { class: 'execution-stage' }, h('div', { class: 'execution-stage-bar' }, source, camera), holder, outside),
+        h('section', { class: 'execution-side' },
+          h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
+          h('h3', {}, 'Chương trình đã duyệt'), steps)),
+      h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, back, stop))));
+    mountTwinViewer(holder).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
+      .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
+
+    view.update = () => {
+      const t = view.telemetry.sample ? view.telemetry : { ...view.telemetry, sample: null };
+      const current = executionState({ running: state.running === id, stopping: state.stopping, last: state.running === id ? null : state.last }, t);
+      const data = dataSource(current, t);
+      badge.textContent = `${current.code} · ${current.label}`; badge.className = `op-badge ${current.tone}`;
+      source.textContent = data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
+      holder.classList.toggle('frozen', Boolean(t.sample) && !data.live);
+      joints.replaceChildren(...jointRows(t.sample).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
+      const running = state.running === id;
+      progress.textContent = running ? progressText(t.sample, program.steps) : '';
+      const step = t.sample?.phase === 'program' ? t.sample.step : null;
+      [...steps.children].forEach((li, i) => li.classList.toggle('current', running && i === step));
+      if (t.sample && view.viewer) {
+        // The last reading is drawn once more after the run ends; nothing moves the model after that.
+        const pose = poseFromReadings(t.sample.measured);
+        view.viewer.setPose(pose.radians);
+        outside.textContent = pose.outside.length ? `Ngoài dải của mô hình 3D (hình vẽ bị giữ ở giới hạn): ${pose.outside.map((n) => JOINT_LABELS[n]).join(', ')}` : '';
+      }
+      stop.disabled = !running; back.hidden = running;
+      const last = !running ? state.last : null;
+      result.replaceChildren(last ? h('div', { class: `execution-result ${current.tone}` },
+        h('strong', {}, `Kết quả: ${last.state}`), last.code ? h('div', {}, `${last.code}: ${resultText(last.code)}`) : '', last.detail ? h('pre', {}, last.detail) : '') : '');
+      log.textContent = (state.lines || []).join('\n') || 'Chưa có dòng nhật ký.';
+    };
+    const poll = async () => {
+      if (view.closed || state.running !== id || !bridge.programTelemetry) return;
+      const next = await bridge.programTelemetry().catch(() => null);   // a telemetry problem never affects Stop
+      if (next?.running === id) view.telemetry = next;
+      else if (next && view.telemetry.sample) view.telemetry = { ...view.telemetry, sample: next.sample || view.telemetry.sample };
+      view.update();
+    };
+    view.timer = setInterval(poll, TELEMETRY_POLL_MS);
+    if (state.running !== id && bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
+    execution = view;
+    view.update();
+  }
+
+  function closeExecution() {
+    if (!execution) return;
+    execution.closed = true; clearInterval(execution.timer); execution.viewer?.dispose(); execution = null; listKey = '';
+  }
+
+  function draw() {
+    if (disposed) return;
+    const finishedId = state.last?.program?.id;
+    const wanted = state.running ? { id: state.running, program: state.program } : finishedId && finishedId !== dismissed ? { id: finishedId, program: state.last.program } : null;
+    if (wanted?.program) {
+      if (execution?.id !== wanted.id) { closeExecution(); openExecution(wanted.program, wanted.id); }
+      else execution.update();
+      return;
+    }
+    closeExecution();
+    const key = JSON.stringify([state.enabled, state.commissioned]);
+    if (key !== listKey) { listKey = key; renderList(); }
+  }
+
+  const refresh = async () => {
+    const next = await bridge.programStatus().catch(() => state);
+    if (disposed) return;
+    const first = !state.enabled && next.enabled;
+    if (state.running && !next.running) {
+      programs = programs.filter((p) => p.id !== state.running);   // an execution is used once: never offer Start again
+      if (execution) { const last = await bridge.programTelemetry?.().catch(() => null); if (execution && last?.sample) execution.telemetry = last; }
+    }
+    state = next; draw();
+    if (first && !next.running) load();
+  };
+
+  onDispose(() => { disposed = true; closeExecution(); });
+  renderList();
+  every(refresh, 500);
+}
