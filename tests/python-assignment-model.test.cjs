@@ -31,3 +31,13 @@ test('Simulation payload is bound to the opened classroom assignment and carries
   assert.equal('accessToken' in payload, false);
   assert.throws(() => pythonJobRequest({ id: 'ca1' }, {}, 'robot.home()', 'key-12345678', 'Lesson'), /missing its authorized class context/);
 });
+
+test('a new attempt does not show the previous attempt run as its own', async () => {
+  const { jobToRestore } = await import('../renderer/python-assignment-model.mjs');
+  const jobs = [{ id: 'new-failed', assignmentContext: { classroomAssignmentId: 'a' } }, { id: 'old', assignmentContext: { classroomAssignmentId: 'a' }, submission: { submissionId: 's1' } }];
+  const submittedOnly = jobs.slice(1);
+  assert.equal(jobToRestore(submittedOnly, { classroomAssignmentId: 'a', editable: true }), null);
+  assert.equal(jobToRestore(jobs, { classroomAssignmentId: 'a', editable: true }).id, 'new-failed');
+  assert.equal(jobToRestore(submittedOnly, { classroomAssignmentId: 'a', editable: false }).id, 'old');
+  assert.equal(jobToRestore(jobs, { jobId: 'old', classroomAssignmentId: 'a', editable: true }).id, 'old');
+});

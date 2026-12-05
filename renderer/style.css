@@ -548,8 +548,8 @@ button.btn-row-action {
   font-weight: 500;
   border-radius: var(--radius-control);
   background-color: #13191a;
-  border: 1px solid #cbd5e1;
-  color: #0f172a;
+  border: 1px solid var(--control);
+  color: var(--text);
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
   white-space: nowrap;
@@ -585,8 +585,8 @@ button.btn-row-action.ghost-action:hover {
 button.btn-row-action:disabled {
   cursor: not-allowed;
   background-color: #202a2b;
-  border-color: #cbd5e1;
-  color: #334155;
+  border-color: var(--border);
+  color: var(--faint);
 }
 
 /* Error message */
@@ -1133,9 +1133,9 @@ button.btn-row-action:disabled {
   gap: 8px;
   min-height: 38px;
   padding: 6px 18px;
-  background-color: #0f172a;
-  color: #13191a;
-  border: 1px solid #0f172a;
+  background-color: var(--accent);
+  color: #0b1112;
+  border: 1px solid var(--accent);
   border-radius: var(--radius-control);
   font-family: var(--font);
   font-size: 13px;
@@ -1145,7 +1145,7 @@ button.btn-row-action:disabled {
 }
 
 .btn-spotlight-primary:hover {
-  background-color: #1e293b;
+  background-color: #7ccabb;
 }
 
 .btn-spotlight-primary:active {

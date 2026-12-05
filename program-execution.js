@@ -6,20 +6,21 @@
  */
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 const { OWNERS } = require('./lelab-policy');
 
 const PREFLIGHT_VALID_MS = 60000;
 
 class ProgramExecution {
-  constructor({ python, agentDir, identity, commissioning = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now }) {
+  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now }) {
     this.now = now; this.checked = null;
-    this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
+    this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
     this.listed = new Map(); this.child = null; this.running = null; this.program = null; this.lines = []; this.errors = []; this.last = null;
   }
 
   _spawn(extra, onMessage) {
     const child = this.spawn(this.python, ['-m', 'vista_edge.robot_execution', '--identity', this.identity, ...(this.commissioning ? ['--commissioning', this.commissioning] : []), ...extra],
-      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', VISTA_SO101_MODEL_DIR: process.env.VISTA_SO101_MODEL_DIR || '', PYTHONUNBUFFERED: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', ...(this.modelDir ? { VISTA_SO101_MODEL_DIR: this.modelDir } : {}), PYTHONUNBUFFERED: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
@@ -110,7 +111,11 @@ function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile
   const agentDir = env.VISTA_EXECUTION_AGENT_DIR || saved.agentDir, python = env.VISTA_EXECUTION_PYTHON || saved.python, identity = env.VISTA_EXECUTION_IDENTITY || saved.identity;
   const commissioning = env.VISTA_EXECUTION_COMMISSIONING || saved.commissioning || '';
   if (![agentDir, python, identity].every((p) => typeof p === 'string' && p && exists(p))) return null;
-  return new ProgramExecution({ python, agentDir, identity, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log });
+  // the Edge installer keeps the SO-101 model next to the agent (<app>/agent, <app>/model/so101); a configured path always wins, so a wrong one fails loudly
+  const installedModel = path.join(agentDir, '..', 'model', 'so101');
+  const configuredModel = env.VISTA_SO101_MODEL_DIR || (typeof saved.modelDir === 'string' ? saved.modelDir : '');
+  const modelDir = configuredModel || (exists(installedModel) ? installedModel : '');
+  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log });
 }
 
 module.exports = { ProgramExecution, fromEnvironment };
