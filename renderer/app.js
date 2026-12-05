@@ -2239,12 +2239,12 @@ async function labView(lab) {
       detail.grading_method ? `Chấm điểm: ${detail.grading_method}` : null
     ].filter(Boolean);
     const objectives = Array.isArray(detail.learning_objectives) ? detail.learning_objectives : [];
-    assignmentInfo.replaceChildren(
+    assignmentInfo.replaceChildren(...[
       h('h3', {}, detail.title || lab.title),
       h('p', { class: 'faint', style: 'line-height:1.5;margin-top:8px;' }, detail.instructions || lab.instructions || 'Không có hướng dẫn bổ sung.'),
       facts.length ? h('p', { class: 'faint', style: 'margin-top:8px;' }, facts.join(' · ')) : false,
       objectives.length ? h('div', { class: 'faint', style: 'margin-top:8px;' }, 'Mục tiêu học tập: ', objectives.map((item) => typeof item === 'string' ? item : item.title || item.description || '').filter(Boolean).join(' · ')) : false
-    );
+    ].filter(Boolean));
   }).catch((e) => { assignmentInfo.textContent = `Chi tiết bài thực hành không khả dụng: ${e.message}`; });
 
 }
