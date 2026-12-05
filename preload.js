@@ -5,6 +5,12 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (config) => ipcRenderer.invoke('cfg:set', config),
   restoreSession: () => ipcRenderer.invoke('session:restore'),
+  onAssignmentDeepLink: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, assignmentId) => callback(assignmentId);
+    ipcRenderer.on('assignment:open', listener);
+    return () => ipcRenderer.removeListener('assignment:open', listener);
+  },
   edgeStatus: () => ipcRenderer.invoke('edge:status'),
   listPolicies: () => ipcRenderer.invoke('policy:list'),
   inspectPolicy: (repositoryId, revision) => ipcRenderer.invoke('policy:inspect', repositoryId, revision),
@@ -34,7 +40,13 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   onboardingImportCalibration: (req) => ipcRenderer.invoke('onboarding:import-calibration', req),
   onboardingFinalize: (req) => ipcRenderer.invoke('onboarding:finalize', req),
   lelabStatus: () => ipcRenderer.invoke('lelab:status'),
+  programStatus: () => ipcRenderer.invoke('program:status'),
+  programList: () => ipcRenderer.invoke('program:list'),
+  programStart: (id, confirmed, supported) => ipcRenderer.invoke('program:start', id, confirmed, supported),
+  programPreflight: () => ipcRenderer.invoke('program:preflight'),
+  programStop: () => ipcRenderer.invoke('program:stop'),
   lelabStart: (confirmed) => ipcRenderer.invoke('lelab:start', confirmed),
+  lelabPrewarm: () => ipcRenderer.invoke('lelab:prewarm'),
   lelabArm: (confirmed) => ipcRenderer.invoke('lelab:arm', confirmed),
   lelabDisarm: () => ipcRenderer.invoke('lelab:disarm'),
   lelabShow: (bounds) => ipcRenderer.invoke('lelab:show', bounds),

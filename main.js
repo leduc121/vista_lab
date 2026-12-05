@@ -9,6 +9,7 @@ const { Readable } = require('node:stream');
 const { createClient } = require('./api');
 const { secureStorageAvailable: storageAvailable } = require('./session-security');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
+const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
@@ -20,6 +21,8 @@ const { RobotControlStation } = require('./lelab-station');
 const { loadPairConfig } = require('./lelab-policy');
 const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
+const { createAssignmentDeepLinkQueue } = require('./assignment-deep-link');
+const { readEnvironmentConfig, withEnvironmentConfig } = require('./environment-config');
 
 const defaults = {
   mock: process.env.VISTA_DESKTOP_DEMO === '1',
@@ -77,6 +80,27 @@ const loadConfig = () => {
 let config;
 let client;
 let mainWindow;
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) app.quit();
+const assignmentDeepLinks = createAssignmentDeepLinkQueue((assignmentId) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('assignment:open', assignmentId);
+});
+const focusMainWindow = () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+};
+app.on('second-instance', (_event, commandLine = []) => {
+  focusMainWindow();
+  for (const argument of commandLine) assignmentDeepLinks.enqueue(argument);
+});
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  assignmentDeepLinks.enqueue(url);
+  focusMainWindow();
+});
+for (const argument of process.argv) assignmentDeepLinks.enqueue(argument);
 let robotStation;
 let activeDraftOwner = null;
 // MQTT connectivity is OFF at every start. It is switched on only by an explicit local confirmation (IPC iot:runtime-connect), only when the
@@ -158,7 +182,10 @@ function rememberDraftOwner(profile) {
 }
 
 app.whenReady().then(() => {
-  config = loadConfig();
+  if (!hasSingleInstanceLock) return;
+  if (process.defaultApp && process.argv[1]) app.setAsDefaultProtocolClient('vista-lab', process.execPath, [path.resolve(process.argv[1])]);
+  else app.setAsDefaultProtocolClient('vista-lab');
+  config = withEnvironmentConfig(loadConfig(), readEnvironmentConfig(app.getPath('userData')));
   client = createClient(config);
   edgeSupervisor = new EdgeSupervisor({ app, logPath: path.join(app.getPath('userData'), 'logs', 'edge-runtime.jsonl'), modelPath: config.mujocoModelPath,
     runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython, roboticsSource: config.roboticsSource,
@@ -540,15 +567,27 @@ app.whenReady().then(() => {
   registerHandle('operator:login', async (credentials) => {
     // an Operator never inherits (or leaves behind) a Student session
     try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
-    return operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+    const result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+    // Import torch/LeLab while the Operator is still walking to the Station page. Starting the service opens no serial port and grants no motor permission.
+    if (operatorAuth.isAuthorized()) robotStation.start().catch(() => { /* the Station page shows the state and Start retries */ });
+    return result;
   });
-  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('lelab:start', async (confirmed) => {
     await operatorAuth.assertAuthorized();
     if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng để khởi động Robot Control Station (không điều khiển motor).');
     const started = await robotStation.start();
     return started.status;
+  });
+  // Start LeLab in the background as soon as the Robot Control Station page opens (importing torch takes 7-10 s): it opens no serial port and grants no motor
+  // permission - arming, the gates, the guard and the owner/pair checks are unchanged. Needs a verified Operator like lelab:start; errors surface at Start.
+  registerHandle('lelab:prewarm', async () => {
+    await operatorAuth.assertAuthorized();
+    const state = robotStation.status()?.service?.state;
+    if (state === 'RUNNING' || state === 'STARTING') return { prewarming: state === 'STARTING', state };
+    robotStation.start().catch(() => { /* the service state is ERROR/STOPPED; the Start button retries and shows the reason */ });
+    return { prewarming: true, state: 'STARTING' };
   });
   registerHandle('lelab:arm', async (confirmed) => {
     await operatorAuth.assertAuthorized();
@@ -560,6 +599,24 @@ app.whenReady().then(() => {
   registerHandle('lelab:bounds', (bounds) => { if (!operatorAuth.isAuthorized()) { detachLeLabView(); throw new Error('operator_required'); } if (lelabView) lelabView.setBounds(clampBounds(bounds)); return { ok: true }; });
   registerHandle('lelab:hide', () => { detachLeLabView(); return { shown: false }; });
   registerHandle('lelab:stop', async () => { detachLeLabView(); return robotStation.stop(); });
+  // Approved Program Execution (second mode, off unless configured). Shares the hardware lease with Teleoperation. Stop is never gated.
+  const programs = programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, log: stationLog, configFile: path.join(app.getPath('userData'), 'execution.json') });
+  registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
+  registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); return programs ? programs.list() : []; });
+  registerHandle('program:preflight', async () => {
+    await operatorAuth.assertAuthorized();
+    if (!programs) throw new Error('program_execution_disabled');
+    return programs.preflight();
+  });
+  registerHandle('program:start', async (id, confirmed, supported) => {
+    await operatorAuth.assertAuthorized();
+    if (!programs) throw new Error('program_execution_disabled');
+    if (confirmed !== true) throw new Error('Cần người vận hành xác nhận rõ ràng trước khi chạy chương trình.');
+    robotStation.disarmHardware();                  // a teleoperation permission never carries over into a program run
+    programs.start(String(id), { supported: supported === true });
+    return programs.status();
+  });
+  registerHandle('program:stop', () => ({ stopping: programs ? programs.stop() : false }));
   registerHandle('simulation:select-model', async () => {
     requireLocalSession();
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -722,7 +779,7 @@ app.whenReady().then(() => {
 
   registerHandle('api', async (method, ...args) => {
     const allowed = new Set([
-      'login', 'setupStudent', 'changeStudentPassword', 'recoverStudent', 'logout', 'me', 'listLabs', 'enrollments', 'learningPath', 'history', 'assignment',
+      'login', 'setupStudent', 'changeStudentPassword', 'recoverStudent', 'logout', 'me', 'listLabs', 'pythonAssignments', 'pythonJobs', 'pythonJob', 'createPythonJob', 'cancelPythonJob', 'submitPythonJob', 'enrollments', 'learningPath', 'history', 'assignment',
       'startAttempt', 'getAttempt', 'getProgram', 'createProgram', 'updateProgram',
       'createProgramVersion', 'submitAttempt', 'createSchematicExperiment', 'runSchematic',
       'experimentStatus', 'experimentEvents', 'experimentResult', 'physicalEligibility',
@@ -795,7 +852,7 @@ app.whenReady().then(() => {
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://' + path.join(__dirname, 'renderer', 'index.html'))) event.preventDefault();
   });
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html')).then(() => assignmentDeepLinks.setReady());
 });
 
 app.on('window-all-closed', () => app.quit());

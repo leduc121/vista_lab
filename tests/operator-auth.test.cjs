@@ -126,9 +126,13 @@ test('Operator and Student sessions are independent: the Operator token never re
   assert.ok(!/operator/i.test(api.replace(/trustedBase/g, '')), 'api.js (Student client) knows nothing about the Operator token');
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const handler = (name) => { const i = main.indexOf(`registerHandle('${name}'`); assert.ok(i > 0, name); return main.slice(i, main.indexOf('\n  registerHandle(', i + 10)); };
-  for (const name of ['lelab:start', 'lelab:arm', 'lelab:show']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, `${name} re-verifies the operator at call time`);
+  for (const name of ['lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, `${name} re-verifies the operator at call time`);
+  assert.doesNotMatch(handler('lelab:prewarm'), /armHardware|lelabArm|\.arm\(|gate|attachLeLabView/, 'prewarm only starts the service: no arming, no gate, no view');
+  assert.match(handler('operator:login'), /operatorAuth\.isAuthorized\(\)\) robotStation\.start\(\)/, 'the service is warmed only after a verified Operator login');
+  assert.doesNotMatch(handler('operator:login'), /armHardware|lelabArm|attachLeLabView/, 'login warm-up never arms or shows');
   assert.match(handler('lelab:bounds'), /operatorAuth\.isAuthorized\(\)/);
-  for (const name of ['lelab:stop', 'lelab:disarm', 'lelab:hide', 'lelab:status']) assert.doesNotMatch(handler(name), /assertAuthorized/, `${name} must never be blockable`);
+  for (const name of ['program:list', 'program:start']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, `${name} needs the operator`);
+  for (const name of ['lelab:stop', 'lelab:disarm', 'lelab:hide', 'lelab:status', 'program:stop', 'program:status']) assert.doesNotMatch(handler(name), /assertAuthorized/, `${name} must never be blockable`);
   assert.match(main, /\['login', 'setupStudent', 'logout'\]\.includes\(method\)[^\n]*operatorAuth\.logout\(\)/, 'a Student sign-in/out ends any Operator session');
   // no hardcoded credentials / service-role key
   const src = fs.readFileSync(path.join(__dirname, '..', 'operator-auth.js'), 'utf8'); assert.doesNotMatch(src, /service[_-]?role/i);

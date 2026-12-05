@@ -1,4 +1,6 @@
 import * as Blockly from 'blockly';
+import { canSubmitPythonJob, pythonJobRequest, restorePythonSource, withClassContext } from './python-assignment-model.mjs';
+import { mountCodeEditor } from './python-highlight.mjs';
 import 'blockly/blocks';
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { connectTwinSocket, twinHeartbeatStatus } from './twin-connection.js';
@@ -21,6 +23,8 @@ const blockLabels = {
 const palette = { start: '#2B2F35', movement: '#0F7A6E', gripper: '#A86A12', timing: '#5B6573', control: '#4C5C9E' };
 let activeWorkspace = null;
 let activeTwin = null;
+let pendingDeepLinkAssignmentId = null;
+let resolvingDeepLink = false;
 
 Blockly.common.defineBlocksWithJsonArray([
   { type: 'robot_start', message0: 'when program starts', nextStatement: null, style: 'start_blocks', tooltip: 'Every VISTA program begins here.' },
@@ -96,6 +100,49 @@ function normalizeAssignment(row) {
     attemptId: row.attempt_id || null
   };
 }
+
+function isDesktopAssignment(assignment) {
+  const constraints = assignment?.constraints && typeof assignment.constraints === 'object' ? assignment.constraints : {};
+  return constraints.requiresDesktop === true || constraints.kind === 'physical_lab' || assignment?.assignment_type === 'robot_lab';
+}
+
+async function openAuthorizedAssignment(assignmentId) {
+  if (resolvingDeepLink || !pendingDeepLinkAssignmentId) return;
+  resolvingDeepLink = true;
+  try {
+    const response = await call('listLabs');
+    const rows = Array.isArray(response) ? response : (Array.isArray(response?.labs) ? response.labs : []);
+    let row = rows.find((item) => (item.classroom_assignment_id || item.classroomAssignmentId || item.id) === assignmentId);
+    if (!row) {
+      const pythonAssignments = await call('pythonAssignments');
+      row = (Array.isArray(pythonAssignments) ? pythonAssignments : []).find((item) => item.classroomAssignmentId === assignmentId) || null;
+    }
+    if (!row) throw Object.assign(new Error('This Student account cannot access the linked assignment.'), { code: 'ASSIGNMENT_FORBIDDEN' });
+    const detail = await call('assignment', assignmentId);
+    if (!isDesktopAssignment(detail)) throw Object.assign(new Error('This assignment is configured to stay on VISTA Web.'), { code: 'DESKTOP_NOT_REQUIRED' });
+    const lab = normalizeAssignment({ ...row, ...detail, classroom_assignment_id: assignmentId, course_title: row.courseTitle || row.course_title || detail.course_title, classroom_name: row.classroomName || row.classroom_name || detail.classroom_name, lesson_title: row.lessonTitle || row.lesson_title || detail.lesson_title, attempt_id: row.attemptId || row.attempt_id });
+    pendingDeepLinkAssignmentId = null;
+    await window.vistaDesktop.openWorkspace(lab, lab.attemptId);
+  } catch (error) {
+    if (error?.status === 401 || error?.code === 'UNAUTHORIZED' || error?.code === 'SESSION_EXPIRED') return;
+    pendingDeepLinkAssignmentId = null;
+    const sheet = showLoading('Assignment unavailable');
+    if (sheet) sheet.innerHTML = `<div class="detail-panel feature-error" role="alert"><h2>Assignment unavailable</h2><p>${escapeHtml(error.message || 'VISTA could not open this assignment.')}</p></div>`;
+  } finally {
+    resolvingDeepLink = false;
+  }
+}
+
+function receiveAssignmentDeepLink(assignmentId) {
+  if (typeof assignmentId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(assignmentId)) return;
+  pendingDeepLinkAssignmentId = assignmentId;
+  void openAuthorizedAssignment(assignmentId);
+}
+
+bridge.onAssignmentDeepLink?.(receiveAssignmentDeepLink);
+window.addEventListener('vista:student-authenticated', () => {
+  if (pendingDeepLinkAssignmentId) void openAuthorizedAssignment(pendingDeepLinkAssignmentId);
+});
 
 function showLoading(title, detail = 'Đang tải dữ liệu được giao…') {
   const sheet = document.querySelector('.work-sheet');
@@ -269,6 +316,169 @@ function fillVersionPicker(select, versions) {
   select.disabled = versions.length === 0;
 }
 
+const PYTHON_STARTER = '# VISTA Python Lab — simulation only; this cannot control a physical robot.\nrobot.home()\nprint("Simulation ready")\n';
+const isPythonJobTerminal = (state) => ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMED_OUT'].includes(String(state || '').toUpperCase());
+const makePythonRunKey = () => (crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`).replace(/-/g, '').slice(0, 40).padEnd(8, '0');
+
+async function renderPythonWorkspace(sheet, lab, attempt, assignment, existingProgram) {
+  const editable = !attempt.status || attempt.status === 'in_progress';
+  const classroomAssignmentId = lab.classroomAssignmentId || lab.id;
+  const courseTitle = assignment.course_title || lab.courseTitle || 'Course';
+  const classroomName = assignment.classroom_name || lab.classroomName || lab.classroom_name || 'Classroom';
+  const lessonTitle = assignment.lesson_title || lab.lessonTitle || lab.lesson_title || 'Lesson';
+  const existingWorkspace = existingProgram?.workspace_json && typeof existingProgram.workspace_json === 'object' ? existingProgram.workspace_json : {};
+  const localDraft = await bridge.loadDraft(attempt.id).catch(() => null);
+  const localWorkspace = localDraft?.workspaceJson && typeof localDraft.workspaceJson === 'object' ? localDraft.workspaceJson : {};
+  let source = restorePythonSource(existingWorkspace, localWorkspace, PYTHON_STARTER);
+  let programRecord = existingProgram;
+  let currentJob = null;
+  let jobs = [];
+  let pendingRunKey = null;
+  let pollTimer = null;
+  let disposed = false;
+  sheet.innerHTML = `
+    <div class="sheet-container feature-workspace-page python-workspace-page">
+      <div class="feature-title-row"><div><div class="eyebrow">PYTHON ASSIGNMENT · SIMULATION ONLY</div><h1>${escapeHtml(assignment.title || lab.title)}</h1><p class="view-subline">${escapeHtml(courseTitle)} · ${escapeHtml(classroomName)} · ${escapeHtml(lessonTitle)}</p><p class="view-subline">${escapeHtml(assignment.instructions || lab.instructions || '')}</p></div><span class="mode-label">NO MOTOR ACCESS</span></div>
+      <div class="feature-toolbar"><span class="save-state" data-python-save-state>Loading saved work…</span><button type="button" class="ghost" data-python-save ${editable ? '' : 'disabled'}>Save Draft</button><button type="button" class="primary-action" data-python-run ${editable ? '' : 'disabled'}>Run Simulation</button><button type="button" class="ghost" data-python-submit disabled>Submit Assignment</button></div>
+      <div class="feature-error" role="alert" data-python-error hidden></div>
+      <div class="feature-grid python-workspace-grid"><section class="feature-panel"><label for="python-assignment-source" class="panel-heading"><h2>Python code</h2></label><div class="code-editor"><textarea id="python-assignment-source" data-python-source spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="32000" placeholder="# Viết chương trình Python tại đây, ví dụ: robot.home()" aria-label="Python assignment code" ${editable ? '' : 'readonly'}></textarea></div><p class="telemetry-note">Code is saved to the authenticated Student's Backend assignment draft. Run Simulation uses the isolated Python sandbox and MuJoCo; no physical robot is connected.</p></section><aside class="feature-side"><section class="feature-panel"><h2>Simulation result</h2><div data-python-job-status aria-live="polite">No simulation run yet.</div><pre class="command-preview" data-python-output></pre><div data-python-simulation></div></section><section class="feature-panel"><h2>Submission history</h2><div data-python-history>No submissions yet.</div></section></aside></div>
+    </div>`;
+  const editor = sheet.querySelector('[data-python-source]');
+  const saveState = sheet.querySelector('[data-python-save-state]');
+  const error = sheet.querySelector('[data-python-error]');
+  const saveButton = sheet.querySelector('[data-python-save]');
+  const runButton = sheet.querySelector('[data-python-run]');
+  const submitButton = sheet.querySelector('[data-python-submit]');
+  const statusEl = sheet.querySelector('[data-python-job-status]');
+  const outputEl = sheet.querySelector('[data-python-output]');
+  const simulationEl = sheet.querySelector('[data-python-simulation]');
+  const historyEl = sheet.querySelector('[data-python-history]');
+  editor.value = source;
+  mountCodeEditor(editor);
+  const showError = (message) => { error.hidden = false; error.textContent = message; };
+  const sha256 = async (text) => {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  };
+  const robotProgramFor = (plan) => ({
+    schemaVersion: 1, kind: 'so101_plan', planVersion: '1.0',
+    steps: Array.isArray(plan?.steps) && plan.steps.length ? plan.steps : [{ op: 'home' }]
+  });
+  const workspaceFor = async (text, jobId = null) => ({
+    language: 'python', source: text, sourceSha256: await sha256(text),
+    classroomAssignmentId, courseId: assignment.courseId || assignment.course_id || lab.courseId || null,
+    classroomId: assignment.classroom_id || lab.classroomId || lab.classroom_id || null,
+    lessonId: assignment.lesson_id || lab.lessonId || lab.lesson_id || null,
+    ...(jobId ? { jobId } : {})
+  });
+  const saveDraft = async (text = editor.value, quiet = false) => {
+    if (!editable) throw new Error('This assignment attempt is locked.');
+    if (text.length > 32000 || !text.trim()) throw new Error('Enter non-empty Python code up to 32,000 characters.');
+    error.hidden = true; saveButton.disabled = true; saveState.textContent = 'Saving draft…';
+    try {
+      const payload = { workspaceJson: await workspaceFor(text), robotProgram: robotProgramFor(programRecord?.robot_program) };
+      programRecord = programRecord
+        ? await call('updateProgram', programRecord.id, payload)
+        : await call('createProgram', attempt.id, { title: `Python — ${assignment.title || lab.title}`.slice(0, 200), ...payload });
+      const confirmed = await call('getProgram', attempt.id);
+      if (!confirmed?.id || confirmed.id !== programRecord.id || confirmed.workspace_json?.source !== text) throw new Error('Backend could not confirm the exact saved Python draft.');
+      programRecord = confirmed;
+      await bridge.saveDraft(attempt.id, { workspaceJson: { language: 'python', source: text }, dirty: false, updatedAt: new Date().toISOString() });
+      source = text; saveState.textContent = 'Draft saved to VISTA';
+      return true;
+    } catch (e) {
+      saveState.textContent = 'Draft save failed'; showError(apiErrorMessage(e));
+      if (!quiet) throw e;
+      return false;
+    } finally { saveButton.disabled = !editable; }
+  };
+  const renderJob = (job) => {
+    currentJob = job;
+    statusEl.textContent = `${job.state}${job.submission?.submissionId ? ' · Submitted' : ''}${job.cancelRequested ? ' · cancellation requested' : ''}`;
+    outputEl.textContent = job.stdout || job.diagnostic?.message || (isPythonJobTerminal(job.state) ? '(no output)' : 'Waiting for the Edge simulation worker…');
+    simulationEl.textContent = job.result?.simulation
+      ? `Simulation ${job.result.simulation.ok ? 'passed' : 'failed'} (${job.result.simulation.engine || 'unknown engine'}). No physical robot was used.`
+      : job.state === 'COMPLETED' ? 'Simulation completed. The result has no attached physics evidence.' : '';
+    submitButton.disabled = !canSubmitPythonJob(job, !editable);
+    submitButton.textContent = job.submission?.submissionId ? 'Submitted' : 'Submit Assignment';
+    if (job.submission?.submissionId) statusEl.textContent = `${job.state} · Submitted (${job.submission.submissionId})`;
+    if (!isPythonJobTerminal(job.state) && !pollTimer) pollTimer = window.setInterval(() => { void refreshJob(job.id); }, 1500);
+    if (isPythonJobTerminal(job.state) && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  };
+  const renderHistory = () => {
+    const relevant = jobs.filter((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId);
+    if (!relevant.length) { historyEl.textContent = 'No runs or submissions for this assignment yet.'; return; }
+    const list = document.createElement('ul'); list.className = 'feature-version-list';
+    relevant.slice(0, 10).forEach((job) => {
+      const item = document.createElement('li');
+      item.textContent = `${new Date(job.createdAt).toLocaleString()} · ${job.state}${job.submission?.submissionId ? ' · Submitted' : ''}`;
+      list.append(item);
+    });
+    historyEl.replaceChildren(list);
+  };
+  const refreshJob = async (jobId) => {
+    try {
+      const job = await call('pythonJob', jobId);
+      renderJob(job);
+      jobs = [job, ...jobs.filter((entry) => entry.id !== job.id)]; renderHistory();
+      if (job.state === 'COMPLETED' && !job.submission?.submissionId) submitButton.disabled = !editable;
+    } catch (e) { showError(apiErrorMessage(e)); }
+  };
+  const refreshHistory = async () => {
+    try {
+      jobs = await call('pythonJobs');
+      renderHistory();
+      const linkedJob = existingWorkspace.jobId ? jobs.find((job) => job.id === existingWorkspace.jobId) : null;
+      const lastForAssignment = linkedJob || jobs.find((job) => job.assignmentContext?.classroomAssignmentId === classroomAssignmentId);
+      saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft';
+      if (lastForAssignment) await refreshJob(lastForAssignment.id);
+    } catch (e) { historyEl.textContent = 'Run history is unavailable.'; saveState.textContent = programRecord ? 'Draft restored from VISTA' : 'New assignment draft'; }
+  };
+  activeWorkspace = { dispose: () => { disposed = true; if (pollTimer) clearInterval(pollTimer); } };
+  editor.addEventListener('input', () => { source = editor.value; saveState.textContent = 'Unsaved changes'; });
+  saveButton.onclick = () => { void saveDraft().catch(() => {}); };
+  runButton.onclick = async () => {
+    if (!editable || (currentJob && !isPythonJobTerminal(currentJob.state))) return;
+    runButton.disabled = true; error.hidden = true;
+    try {
+      const exactSource = editor.value;
+      if (!await saveDraft(exactSource, true)) return;
+      if (!pendingRunKey) pendingRunKey = { source: exactSource, key: makePythonRunKey() };
+      if (pendingRunKey.source !== exactSource) pendingRunKey = { source: exactSource, key: makePythonRunKey() };
+      statusEl.textContent = 'Queued — sending code to the isolated Python sandbox…';
+      const context = withClassContext({ ...lab, courseTitle }, await call('pythonAssignments'), classroomAssignmentId);
+      const job = await call('createPythonJob', pythonJobRequest(context, assignment, exactSource, pendingRunKey.key, lessonTitle));
+      pendingRunKey = null;
+      renderJob(job);
+      saveState.textContent = 'Draft saved · simulation queued';
+      // Store the exact job/source link in the assignment-scoped Backend draft so it can be restored after restart.
+      const workspace = await workspaceFor(exactSource, job.id);
+      programRecord = await call('updateProgram', programRecord.id, { workspaceJson: workspace, robotProgram: robotProgramFor(job.plan || programRecord.robot_program) });
+      jobs = [job, ...jobs.filter((entry) => entry.id !== job.id)]; renderHistory();
+    } catch (e) { showError(apiErrorMessage(e)); statusEl.textContent = 'Simulation could not be confirmed. Check run history before retrying.'; }
+    finally { runButton.disabled = !editable; }
+  };
+  submitButton.onclick = async () => {
+    if (!currentJob || currentJob.state !== 'COMPLETED' || currentJob.submission?.submissionId || !editable) return;
+    submitButton.disabled = true; error.hidden = true; statusEl.textContent = 'Submitting exact completed simulation code to LMS…';
+    try {
+      const submission = await call('submitPythonJob', currentJob.id, { classroomAssignmentId });
+      await refreshJob(currentJob.id);
+      if (!currentJob?.submission?.submissionId && submission?.submissionId) {
+        currentJob = { ...currentJob, submission: { ...submission } }; renderJob(currentJob);
+      }
+      editor.readOnly = true; saveButton.disabled = true; runButton.disabled = true; saveState.textContent = 'Read-only · attempt submitted';   // the attempt is closed on the server
+      window.dispatchEvent(new CustomEvent('vista:learning-data-changed'));
+    } catch (e) { showError(apiErrorMessage(e)); statusEl.textContent = 'Submission was not confirmed. Retry is safe; VISTA uses an idempotent submission link.'; submitButton.disabled = false; }
+  };
+  const cancelListener = () => { disposed = true; if (pollTimer) clearInterval(pollTimer); };
+  window.addEventListener('vista:navigate', cancelListener, { once: true });
+  window.addEventListener('vista:session-expired', cancelListener, { once: true });
+  window.addEventListener('vista:logout', cancelListener, { once: true });
+  await refreshHistory();
+  if (!editable) { saveState.textContent = `Read-only · attempt ${attempt.status}`; submitButton.disabled = true; }
+}
+
 async function renderWorkspace(lab, requestedAttemptId) {
   const sheet = showLoading('Blockly & Simulation', `Loading ${lab.title} and checking its assignment scope…`);
   if (!sheet) return;
@@ -279,10 +489,14 @@ async function renderWorkspace(lab, requestedAttemptId) {
     const editable = !attempt.status || attempt.status === 'in_progress';
     const classroomAssignmentId = lab.classroomAssignmentId || lab.id;
     const assignment = await call('assignment', classroomAssignmentId);
+    const existingProgram = await call('getProgram', attempt.id);
+    if (assignment.constraints?.language === 'python') {
+      await renderPythonWorkspace(sheet, lab, attempt, assignment, existingProgram);
+      return;
+    }
     if (assignment.constraints?.kind !== 'symbolic_program') {
       throw new Error('This assignment is not a Blockly programming assignment. Open it from its course activity instead.');
     }
-    const existingProgram = await call('getProgram', attempt.id);
     const savedDraft = await bridge.loadDraft(attempt.id);
     const initialState = editable && savedDraft?.dirty && savedDraft.workspaceJson
       ? savedDraft.workspaceJson

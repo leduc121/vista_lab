@@ -296,6 +296,29 @@ test('operator arming: LeLab auto-starting teleoperation on page load is refused
   } finally { await station.stop(); backend.server.close(); }
 });
 
+test('P0 permission lifecycle: 60 s only limits pressing Start; a running Teleoperation continues; Stop ends it and revokes any permission', async () => {
+  const backend = await startFakeBackend();
+  const service = { state: 'RUNNING', port: backend.port, target: () => ({ host: '127.0.0.1', port: backend.port }), status: () => ({ state: 'RUNNING', port: backend.port }), start: async () => ({}), stop: async () => { service.state = 'STOPPED'; } };
+  let clock = 1000;
+  const station = new RobotControlStation({ service, loadPair: () => parsePairConfig(rawPair()), pollMs: 20, portHolders: () => [], deviceDeps: devices(goodMap), guardMs: 25, now: () => clock, operatorValid: () => true });
+  await station.start();
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const gw = station.gateway.port; const { cookie } = await cookieFor(station);
+    station.armHardware();
+    assert.equal((await req(gw, 'POST', '/move-arm', { headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(goodBody) })).status, 200);
+    backend.state.calls.length = 0;
+    clock += 3600_000; await wait(200);                                   // an hour later, many monitor and guard polls
+    assert.equal(backend.state.calls.includes('POST /stop-teleoperation'), false, 'no automatic stop when the 60 s window is over');
+    assert.equal(station.arbiter.owner, OWNERS.LELAB_TELEOP); assert.equal(station.status().mode, 'MANUAL_TELEOPERATION');
+    station.armHardware();                                                // a permission given while running must not outlive the session
+    await req(gw, 'POST', '/stop-teleoperation', { headers: { cookie } });
+    for (let i = 0; i < 40 && station.arbiter.owner !== OWNERS.NONE; i += 1) await wait(25);
+    assert.equal(station.arbiter.owner, OWNERS.NONE, 'Stop releases the hardware');
+    assert.equal(station.status().armed, false, 'Stop revokes the permission: the next Start needs a new one');
+  } finally { await station.stop(); backend.server.close(); }
+});
+
 test('forked VISTA UI: served by the gateway (SPA routes, no traversal), backend never serves the page; /__vista/state resolves roles by USB serial', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-ui-')); fs.mkdirSync(path.join(dir, 'assets'));
   fs.writeFileSync(path.join(dir, 'index.html'), '<title>VISTA Robotics</title>'); fs.writeFileSync(path.join(dir, 'assets', 'a.js'), 'console.log(1)');

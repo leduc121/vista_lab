@@ -131,6 +131,35 @@ test('Blockly versions and attempt-bound viewer scope use verified student route
   assert.equal(requests[1].options.headers.Authorization, 'Bearer student-token');
 });
 
+test('Python assignment workspace uses authenticated assignment, job, cancel and submit routes', async (t) => {
+  const requests = [];
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+  global.fetch = async (url, options = {}) => {
+    requests.push({ url: String(url), options });
+    return new Response(JSON.stringify({ id: 'job', state: 'COMPLETED' }), { status: 200 });
+  };
+  const client = createClient({ mock: false, educationApi: 'https://api.example.test/api/v1' });
+  client.setSession({ access_token: 'student-access', refresh_token: 'student-refresh' });
+  const assignmentId = '4a8c9793-67ec-4c70-9348-9a7e8924823f';
+  const jobId = 'a9d73992-6240-45c7-8bf7-14600a8d6637';
+  await client.pythonAssignments();
+  await client.createPythonJob({ organizationId: assignmentId, classroomId: assignmentId, lessonRef: 'Course / Lesson', source: 'robot.home()', idempotencyKey: 'key-12345678' });
+  await client.pythonJob(jobId);
+  await client.cancelPythonJob(jobId);
+  await client.submitPythonJob(jobId, { classroomAssignmentId: assignmentId });
+  assert.deepEqual(requests.map((request) => [new URL(request.url).pathname, request.options.method || 'GET']), [
+    ['/api/v1/me/python-assignments', 'GET'],
+    ['/api/v1/me/python-jobs', 'POST'],
+    [`/api/v1/me/python-jobs/${jobId}`, 'GET'],
+    [`/api/v1/me/python-jobs/${jobId}/cancel`, 'POST'],
+    [`/api/v1/me/python-jobs/${jobId}/submit`, 'POST'],
+  ]);
+  assert.ok(requests.every(({ options }) => options.headers.Authorization === 'Bearer student-access'));
+  assert.equal(JSON.parse(requests[1].options.body).source, 'robot.home()');
+  assert.equal(JSON.parse(requests[4].options.body).classroomAssignmentId, assignmentId);
+});
+
 test('experiment evidence listing and download use only the authenticated student routes', async (t) => {
   const requests = [];
   const originalFetch = global.fetch;
