@@ -243,6 +243,7 @@ code, pre, .code-text {
    Controls: Inputs & Buttons
    ========================================================================== */
 input[type="text"],
+input[type="email"],
 input[type="password"] {
   width: 100%;
   min-height: var(--control-height);
@@ -258,6 +259,7 @@ input[type="password"] {
 }
 
 input[type="text"]:focus-visible,
+input[type="email"]:focus-visible,
 input[type="password"]:focus-visible {
   border-color: var(--control-focus);
   outline: 2px solid var(--accent);
@@ -1775,3 +1777,15 @@ button.btn-row-action:disabled {
 .station-chip.ok { border-color:#1f7a63; } .station-chip.warn { border-color:#b8872a; color:#e8c57a; } .station-chip.bad { border-color:#a33; color:#f0a0a0; }
 .station-page > .faint { padding:0 12px 6px; font-size:12px; min-height:0; }
 .station-page > .faint:empty { display:none; }
+
+/* Approved Programs: the Operator reads who, what and which robot before confirming. */
+.approved-programs{max-height:56vh;overflow:auto;padding-right:6px}
+.program-card{margin:10px 0;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.program-card.physical{border-color:#b4443c}
+.program-card h4{margin:0 0 8px;font-size:13px}
+.program-facts{display:grid;grid-template-columns:110px 1fr;gap:3px 12px;margin:0 0 8px;font-size:12px}
+.program-facts dt{color:var(--faint)}
+.program-facts dd{margin:0;overflow-wrap:anywhere}
+.program-status{font-size:12px;font-weight:600;margin-bottom:6px}
+.program-error{margin:6px 0;padding:8px;border-left:3px solid #b4443c;font-size:12px}
+.approved-programs pre{max-height:160px;overflow:auto;font-size:11px;white-space:pre-wrap}

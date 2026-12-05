@@ -144,7 +144,7 @@ class RobotControlStation {
     } catch (e) { return refuse(e.message); }
   }
   _settled(gate, ok) { if (!ok) this._releaseLeLab(); }
-  _releaseLeLab() { this.arbiter.release(OWNERS.LELAB_TELEOP); this.arbiter.release(OWNERS.LELAB_CALIBRATION); if (this.timer) { clearInterval(this.timer); this.timer = null; } }
+  _releaseLeLab() { if (this.arbiter.owner === OWNERS.LELAB_TELEOP || this.arbiter.owner === OWNERS.LELAB_CALIBRATION) this.armedUntil = 0; /* a session that ends revokes any permission */ this.arbiter.release(OWNERS.LELAB_TELEOP); this.arbiter.release(OWNERS.LELAB_CALIBRATION); if (this.timer) { clearInterval(this.timer); this.timer = null; } }
   _startMonitor() {
     if (this.timer) return;
     let grace = 3; // the start request may still be in flight; give LeLab a few polls to report "active"

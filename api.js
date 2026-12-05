@@ -128,6 +128,12 @@ function realClient(cfg) {
       return { ...profile, name: profile.fullName || profile.full_name || 'Student', studentCode: profile.studentCode || profile.id };
     },
     listLabs: () => get('/me/learning'),
+    pythonAssignments: () => get('/me/python-assignments'),
+    pythonJobs: () => get('/me/python-jobs'),
+    pythonJob: (id) => get(`/me/python-jobs/${uuid(id)}`),
+    createPythonJob: (body) => post('/me/python-jobs', body),
+    cancelPythonJob: (id) => post(`/me/python-jobs/${uuid(id)}/cancel`),
+    submitPythonJob: (id, body) => post(`/me/python-jobs/${uuid(id)}/submit`, body),
     enrollments: () => get('/me/enrollments'),
     learningPath: () => get('/me/learning-path'),
     history: () => get('/me/experiments'),

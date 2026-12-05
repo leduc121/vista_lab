@@ -1,0 +1,85 @@
+'use strict';
+// Approved Program Execution: off unless configured; one motor owner at a time with Teleoperation; Stop is always possible.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { ProgramExecution, fromEnvironment } = require('../program-execution');
+const { HardwareArbiter, OWNERS } = require('../lelab-policy');
+
+const ID = 'abcdef12-0000-4000-8000-000000000000';
+function rig({ list = [{ id: ID, robotId: 'r', steps: [{ op: 'home' }], valid: true }] } = {}) {
+  const arbiter = new HardwareArbiter(), spawned = [];
+  const spawn = (cmd, args) => {
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.written = [];
+    child.stdin = { write: (t) => child.written.push(t), end: () => {} }; child.args = args; spawned.push(child);
+    child.say = (o) => child.stdout.emit('data', Buffer.from(`${JSON.stringify(o)}\n`));
+    if (args.includes('--list')) setImmediate(() => { child.say({ type: 'list', executions: list }); child.emit('exit', 0); });
+    return child;
+  };
+  return { arbiter, spawned, run: new ProgramExecution({ python: 'py', agentDir: '/agent', identity: '/id.json', arbiter, spawn }) };
+}
+
+test('disabled unless the agent directory, python and identity are all configured', () => {
+  const arbiter = new HardwareArbiter();
+  assert.equal(fromEnvironment({}, { arbiter, exists: () => true }), null);
+  assert.equal(fromEnvironment({ VISTA_EXECUTION_AGENT_DIR: '/a' }, { arbiter, exists: () => true }), null);
+  assert.equal(fromEnvironment({ VISTA_EXECUTION_AGENT_DIR: '/a', VISTA_EXECUTION_PYTHON: '/p', VISTA_EXECUTION_IDENTITY: '/i' }, { arbiter, exists: () => false }), null);
+  assert.ok(fromEnvironment({ VISTA_EXECUTION_AGENT_DIR: '/a', VISTA_EXECUTION_PYTHON: '/p', VISTA_EXECUTION_IDENTITY: '/i' }, { arbiter, exists: () => true }));
+});
+
+test('start takes the motor lease, so Teleoperation cannot start; the result releases it', async () => {
+  const { run, arbiter, spawned } = rig();
+  await run.list(); run.start(ID);
+  assert.equal(arbiter.owner, OWNERS.APPROVED_PROGRAM);
+  assert.throws(() => arbiter.acquire(OWNERS.LELAB_TELEOP), /hardware_busy/);
+  assert.throws(() => run.start(ID), /already_running/);
+  const child = spawned.at(-1); assert.deepEqual(child.args.slice(-2), ['--run', ID]);
+  child.say({ type: 'log', text: 'FAKE follower only' }); child.say({ type: 'result', state: 'COMPLETED', engine: 'fake-follower', physical: false });
+  child.emit('exit', 0);
+  assert.equal(arbiter.owner, OWNERS.NONE);
+  assert.equal(run.status().last.state, 'COMPLETED'); assert.equal(run.status().running, null);
+});
+
+test('start is refused while Teleoperation holds the motors, and for anything that was not listed as a valid approved program', async () => {
+  const { run, arbiter, spawned } = rig({ list: [{ id: ID, steps: [], valid: false }] });
+  assert.throws(() => run.start(ID), /not_listed/);
+  await run.list(); assert.throws(() => run.start(ID), /not_listed/);
+  const ok = rig(); await ok.run.list(); ok.arbiter.acquire(OWNERS.LELAB_TELEOP);
+  assert.throws(() => ok.run.start(ID), /hardware_busy:MANUAL_TELEOPERATION/);
+  assert.equal(ok.spawned.length, 1, 'nothing but the listing was spawned');
+  assert.equal(arbiter.owner, OWNERS.NONE); assert.equal(spawned.length, 1);
+});
+
+test('Stop writes STOP to the running program; a crash still releases the lease and is reported', async () => {
+  const { run, arbiter, spawned } = rig();
+  assert.equal(run.stop(), false);
+  await run.list(); run.start(ID);
+  assert.equal(run.stop(), true); assert.deepEqual(spawned.at(-1).written, ['STOP\n']);
+  spawned.at(-1).emit('exit', 1);
+  assert.equal(arbiter.owner, OWNERS.NONE); assert.equal(run.status().last.state, 'FAILED');
+});
+
+test('a physical program needs a commissioning file and the separate physical confirmation flag', async () => {
+  const list = [{ id: ID, steps: [{ op: 'home' }], valid: true, physical: true }];
+  const none = rig({ list }); await none.run.list();
+  assert.throws(() => none.run.start(ID), /physical_not_commissioned/); assert.equal(none.arbiter.owner, OWNERS.NONE);
+  const ready = rig({ list }); ready.run.commissioning = '/c.json'; await ready.run.list();
+  assert.throws(() => ready.run.start(ID), /support_not_confirmed/);
+  assert.throws(() => ready.run.start(ID, { supported: true }), /preflight_required/);
+  const posing = ready.run.preflight();
+  assert.equal(ready.arbiter.owner, OWNERS.APPROVED_PROGRAM, 'the pose check holds the motor lease');
+  assert.deepEqual(ready.spawned.at(-1).args.slice(-1), ['--preflight']);
+  ready.spawned.at(-1).say({ type: 'preflight', ok: true }); ready.spawned.at(-1).emit('exit', 0);
+  assert.equal((await posing).ok, true); assert.equal(ready.arbiter.owner, OWNERS.NONE);
+  ready.run.start(ID, { supported: true });
+  assert.deepEqual(ready.spawned.at(-1).args.slice(-5), ['--commissioning', '/c.json', '--run', ID, '--confirm-physical']);
+  ready.spawned.at(-1).stderr.emit('data', Buffer.from('boom\n')); ready.spawned.at(-1).emit('exit', 1);
+  assert.equal(ready.run.status().last.detail, 'boom'); assert.equal(ready.run.status().last.program.id, ID);
+});
+
+test('an installed app reads its execution settings from execution.json', () => {
+  const arbiter = new HardwareArbiter();
+  const readFile = () => JSON.stringify({ agentDir: '/a', python: '/p', identity: '/i' });
+  assert.ok(fromEnvironment({}, { arbiter, exists: () => true, configFile: '/u/execution.json', readFile }));
+  assert.equal(fromEnvironment({}, { arbiter, exists: () => true, configFile: '/u/execution.json', readFile: () => 'not json' }), null);
+});

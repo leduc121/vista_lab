@@ -1,6 +1,6 @@
 {
   "name": "vista-lab-station",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "VISTA Lab Station - desktop app to run teacher-assigned physical robot labs",
   "author": "VISTA Education",
   "homepage": "https://github.com/SKYNET-Thesis/se",
@@ -9,7 +9,7 @@
     "build:renderer": "node scripts/build-renderer.cjs",
     "build:lelab-ui": "node scripts/ensure-lelab-ui.cjs",
     "typecheck": "node scripts/check-source.cjs",
-    "test": "node tests/api.contract.test.cjs && node --test --test-concurrency=1 tests/robot-runtime.test.cjs tests/edge-supervisor.test.cjs tests/device-provisioning.test.cjs tests/teleoperation.test.cjs tests/container-port-forwarder.test.cjs tests/recording-manager.test.cjs tests/recording-playback.test.cjs tests/policy-action-recorder.test.cjs tests/iot-policy.test.cjs tests/lelab-station.test.cjs tests/operator-auth.test.cjs tests/so101-onboarding.test.cjs",
+    "test": "node tests/api.contract.test.cjs && node --test --test-concurrency=1 tests/assignment-deep-link.test.cjs tests/python-assignment-model.test.cjs tests/robot-runtime.test.cjs tests/edge-supervisor.test.cjs tests/device-provisioning.test.cjs tests/teleoperation.test.cjs tests/container-port-forwarder.test.cjs tests/recording-manager.test.cjs tests/recording-playback.test.cjs tests/policy-action-recorder.test.cjs tests/iot-policy.test.cjs tests/lelab-station.test.cjs tests/operator-auth.test.cjs tests/so101-onboarding.test.cjs tests/station-state.test.cjs tests/program-execution.test.cjs tests/program-panel.test.cjs tests/python-highlight.test.cjs tests/environment-config.test.cjs tests/linux-packaging.test.cjs",
     "test:integration": "node scripts/integration-acceptance.cjs",
     "smoke": "npm run build:renderer && node scripts/desktop-smoke.cjs",
     "smoke:electron": "npm run build:renderer && node scripts/electron-smoke.cjs",
@@ -36,10 +36,12 @@
   "build": {
     "appId": "edu.vista.labstation",
     "productName": "VISTA Lab Station",
+    "protocols": [{ "name": "VISTA Lab Assignment", "schemes": ["vista-lab"] }],
     "directories": {
       "output": "dist/phase6-candidate"
     },
     "linux": {
+      "mimeTypes": ["x-scheme-handler/vista-lab"],
       "icon": "icon.png",
       "target": [
         "AppImage",
@@ -48,6 +50,10 @@
       "category": "Education",
       "maintainer": "VISTA Education",
       "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "deb": {
+      "afterInstall": "packaging/linux/after-install.tpl",
+      "afterRemove": "packaging/linux/after-remove.tpl"
     },
     "win": {
       "target": [
@@ -74,6 +80,8 @@
     "asarUnpack": ["lelab-guard/**/*"],
     "files": [
       "main.js",
+      "assignment-deep-link.js",
+      "environment-config.js",
       "preload.js",
       "api.js",
       "ipc-security.js",
@@ -85,6 +93,7 @@
       "lelab-guard/sitecustomize.py",
       "lelab-gateway.js",
       "lelab-station.js",
+      "program-execution.js",
       "operator-auth.js",
       "robot-runtime.js",
       "edge-supervisor.js",
