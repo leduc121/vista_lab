@@ -1,6 +1,6 @@
 {
   "name": "vista-lab-station",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "VISTA Lab Station - desktop app to run teacher-assigned physical robot labs",
   "author": "VISTA Education",
   "homepage": "https://github.com/SKYNET-Thesis/se",
@@ -36,12 +36,21 @@
   "build": {
     "appId": "edu.vista.labstation",
     "productName": "VISTA Lab Station",
-    "protocols": [{ "name": "VISTA Lab Assignment", "schemes": ["vista-lab"] }],
+    "protocols": [
+      {
+        "name": "VISTA Lab Assignment",
+        "schemes": [
+          "vista-lab"
+        ]
+      }
+    ],
     "directories": {
       "output": "dist/phase6-candidate"
     },
     "linux": {
-      "mimeTypes": ["x-scheme-handler/vista-lab"],
+      "mimeTypes": [
+        "x-scheme-handler/vista-lab"
+      ],
       "icon": "icon.png",
       "target": [
         "AppImage",
@@ -77,7 +86,9 @@
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false
     },
-    "asarUnpack": ["lelab-guard/**/*"],
+    "asarUnpack": [
+      "lelab-guard/**/*"
+    ],
     "files": [
       "main.js",
       "assignment-deep-link.js",

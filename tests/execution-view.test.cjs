@@ -76,3 +76,12 @@ test('joint rows show commanded beside measured and never invent a value', async
   assert.deepEqual([rows[0].commanded, rows[0].measured, rows[1].measured, rows[5].measured], ['11.0°', '10.0°', '—', '50.0 %']);
   assert.equal(progressText(telemetrySample(message({ step: 1 }), 0), [{}, {}, {}]), 'Lệnh 2/3');
 });
+
+test('an agent that never sends motion data is shown as running without data, not as still connecting', async () => {
+  const { executionState, dataSource } = await import('../renderer/execution-model.mjs');
+  const at = (elapsed) => executionState({ running: ID }, { sample: null, startedAt: 1000 }, 1000 + elapsed);
+  assert.equal(at(2000).code, 'CONNECTING');
+  assert.deepEqual([at(15000).code, at(15000).label], ['RUNNING', 'Đang chạy · không có dữ liệu chuyển động']);
+  assert.equal(dataSource(at(15000), { sample: null }).live, false);
+  assert.equal(executionState({ running: ID, stopping: true }, { sample: null, startedAt: 1000 }, 16000).code, 'STOPPING');
+});

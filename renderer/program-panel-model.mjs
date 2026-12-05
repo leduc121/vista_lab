@@ -30,6 +30,7 @@ const short = (hash) => (typeof hash === 'string' ? hash.slice(0, 12) : '—');
 export function programFacts(program) {
   const c = program.context || {};
   return [
+    ['Mã lệnh', String(program.id || '—').slice(0, 8)],
     ['Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'],
     ['Khoá / Lớp', [c.courseTitle, c.classroomName].filter(Boolean).join(' / ') || '—'],
     ['Bài tập', c.assignmentTitle || '—'],

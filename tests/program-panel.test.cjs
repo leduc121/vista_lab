@@ -9,7 +9,7 @@ const program = { id: 'abcdef12', valid: true, physical: false, startBefore: new
 test('the Operator sees student, class, assignment, version, robot, simulation, approval and mode', async () => {
   const { programFacts } = await import('../renderer/program-panel-model.mjs');
   const text = programFacts(program).map((row) => row.join(' ')).join('\n');
-  for (const part of ['An · S1', 'Robotics / 10A', 'Reach', 'phiên bản 2', 'Rig · X1 · SO-101', 'ĐẠT (mujoco, va chạm 0)', 'Teacher', 'Follower giả']) assert.ok(text.includes(part), part);
+  for (const part of ['Mã lệnh abcdef12', 'An · S1', 'Robotics / 10A', 'Reach', 'phiên bản 2', 'Rig · X1 · SO-101', 'ĐẠT (mujoco, va chạm 0)', 'Teacher', 'Follower giả']) assert.ok(text.includes(part), part);
   assert.ok(programFacts({ ...program, physical: true, context: { ...program.context, simulation: null } }).map((r) => r.join(' ')).join('\n').includes('KHÔNG CÓ bằng chứng'));
 });
 
