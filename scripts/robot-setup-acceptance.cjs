@@ -84,7 +84,12 @@ async function main() {
     page.setDefaultTimeout(10000);
     page.on('pageerror', (e) => errors.push(e.message));
   };
-  const quit = async () => { const gone = new Promise((r) => child.once('exit', r)); await browser.disconnect(); child.kill('SIGTERM'); await Promise.race([gone, sleep(8000).then(() => child.kill('SIGKILL'))]); await sleep(300); };
+  const quit = async () => {
+    const closing = child, gone = new Promise((r) => closing.once('exit', r));
+    await browser.disconnect(); closing.kill('SIGTERM');
+    const force = setTimeout(() => closing.kill('SIGKILL'), 8000);   // only this process: a relaunched app must not inherit the timer
+    await gone; clearTimeout(force); await sleep(300);
+  };
 
   const click = async (selector) => { await page.waitForSelector(`${selector}:not([disabled])`); await page.$eval(selector, (el) => el.click()); };
   const id = (name) => `[data-id="${name}"]`;
@@ -141,12 +146,25 @@ async function main() {
     // No STOP was run: the binding is complete anyway, STOP is reported apart and physical execution stays off.
     assert.equal(await text('[data-section="acceptance"] .setup-row .op-badge'), 'PASS');
     assert.equal(await checkState('stop_availability'), 'CHƯA XÁC MINH');
-    assert.deepEqual(await page.$$eval('[data-blocker]', (els) => els.map((el) => el.dataset.blocker)), ['stop_not_verified', 'physical_disabled']);
+    assert.deepEqual(await page.$$eval('[data-blocker]', (els) => els.map((el) => el.dataset.blocker)), ['physical_disabled']);
     assert.equal(await page.$eval(id('enable-physical'), (el) => el.disabled), true);
     await shot('07b-binding-ready-stop-unverified', '[data-section="acceptance"]'); pass('binding is PASS without any STOP test; STOP unverified; physical off');
     await shot('06-applied', '[data-step="8"]'); await shot('07-bound-to-new'); pass('binding applied from the screen; physical off; calibration unchanged; backup created');
     await click(id('worker-start')); await until(async () => /đang chạy/.test(await text('[data-step="9"]')), 'worker'); await click(id('worker-stop')); await idle();
     pass('simulation worker starts and stops from the screen');
+
+    // -- the owner enables physical execution: app reopened, no wizard step repeated, no STOP test --------------------------------------------
+    await quit(); await launch(); await openSetup(); await signIn();
+    await type('physical-serial', f.FOLLOWER);
+    assert.equal(await page.$eval(id('enable-physical'), (el) => el.disabled), true);
+    await click(id('physical-ok'));
+    await shot('07c-enable-physical', '[data-step="9"]');
+    await click(id('enable-physical')); await until(async () => 'commissioning' in bindingOnDisk(), 'physical enabled'); await idle();
+    assert.equal(bindingOnDisk().boundRobotId, f.ROBOT_NEW);
+    assert.equal(await checkState('stop_availability'), 'CHƯA XÁC MINH');
+    assert.equal(await page.$$eval('[data-blocker]', (els) => els.length), 0);
+    assert.equal(station.calibrationBytes(), calibration);
+    await shot('07d-physical-enabled', '[data-section="acceptance"]'); pass('physical execution enabled by one confirmation after reopening; no STOP test, binding unchanged');
 
     // -- the existing Operator workflow on the new binding ---------------------------------------------------------------------------------
     await click(id('close'));

@@ -32,7 +32,6 @@ const REASONS = {
   interrupted: 'Có lần chuyển chưa hoàn tất. Đóng và mở lại app để tự khôi phục.',
   switch_failed_rolled_back: 'Chuyển thất bại. Cấu hình cũ đã được khôi phục.',
   switch_failed_rollback_incomplete: 'Chuyển thất bại và chưa khôi phục xong. Đừng chạy chương trình; đóng và mở lại app.',
-  stop_not_verified: 'Chưa quan sát STOP trên binding này. Chạy một lệnh với Follower giả rồi bấm STOP.',
   physical_already_enabled: 'Chạy thật đã bật.',
   sim_worker_not_installed: 'Máy chưa cài Edge simulation agent (~/.local/share/vista-edge).',
 };
@@ -239,13 +238,13 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     const { binding, follower } = s.status;
     if (binding.physicalEnabled) return h('p', { class: 'setup-hint' }, 'Chạy thật: đã commissioning. Mỗi lần chạy vẫn cần kiểm tra tư thế và xác nhận.');
     return h('div', { class: 'setup-physical' }, h('h4', {}, 'Chạy thật đang tắt'),
-      h('p', {}, 'Việc chuyển Resource đã xong mà không cần bước này. Chỉ khi muốn chạy thật: STOP phải được quan sát trên binding này (một lệnh đã duyệt với Follower giả, bấm STOP).'),
+      h('p', {}, 'Không cần làm lại việc chuyển Resource. Đăng nhập Setup, nhập serial, tích xác nhận rồi bấm "Bật chạy thật". Mỗi lần chạy vẫn kiểm tra tư thế và có nút STOP.'),
       field('Nhập lại serial Follower để bật', s.physical.serial, (v) => { s.physical.serial = v; }, { 'data-id': 'physical-serial' }),
-      tick('Chủ sở hữu cho phép commissioning chạy thật cho Resource này', s.physical.ok, (v) => { s.physical.ok = v; }, 'physical-ok'),
+      tick('Tôi là chủ sở hữu và cho phép Resource này chạy trên robot thật', s.physical.ok, (v) => { s.physical.ok = v; }, 'physical-ok'),
       button('Bật chạy thật', () => run('physical', async () => {
         await api.enablePhysical({ confirmSerial: s.physical.serial.trim(), confirmed: true });
         s.physical = { serial: '', ok: false }; await refreshAcceptance();
-      }), { danger: true, disabled: s.acceptance?.stop.state !== 'PASS' || !s.physical.ok || s.physical.serial.trim() !== follower.expected, id: 'enable-physical' }));
+      }), { danger: true, disabled: !s.physical.ok || s.physical.serial.trim() !== follower.expected, id: 'enable-physical' }));
   }
 
   function restorePanel() {

@@ -69,14 +69,11 @@ const PER_RUN = [
 ];
 
 /** What this machine's configuration still lacks for a physical run. Reporting only: nothing here enables anything. */
-function physicalState(now, enabled, overall, stopObserved) {
+function physicalState(now, enabled, overall) {
   const blockers = [], block = (code, text) => blockers.push({ code, text });
   if (overall !== 'PASS') block('binding_not_ready', 'Station binding chưa đạt (xem các mục ở trên).');
   if (!now.record || now.record.robotId !== now.robotId || now.record.followerSerial !== now.followerSerial) block('commissioning_record_mismatch', 'Bản ghi commissioning không khớp Resource hoặc serial đang gắn.');
-  if (!enabled) {
-    if (!stopObserved) block('stop_not_verified', 'Chưa quan sát STOP trên binding này (điều kiện để bật chạy thật, không phải để chuyển Resource).');
-    block('physical_disabled', 'Chạy thật đang TẮT. Chỉ chủ sở hữu bật bằng "Bật chạy thật".');
-  }
+  if (!enabled) block('physical_disabled', 'Chạy thật đang TẮT. Chủ sở hữu bật bằng "Bật chạy thật".');
   return { enabled, configured: enabled && !blockers.length, blockers, perRun: PER_RUN,
     note: enabled ? 'Mỗi lần chạy thật vẫn bắt buộc kiểm tra tư thế (torque tắt) và xác nhận đỡ tay máy.' : 'Chạy thật đang TẮT cho binding này.' };
 }
@@ -176,8 +173,8 @@ class StationBinding {
     const overall = states.includes('FAIL') ? 'FAIL' : states.includes('BLOCKED') ? 'BLOCKED' : 'PASS';
     const observed = this._evidence(now);
     const stop = check('stop_availability', 'Xác minh STOP', observed ? 'PASS' : 'UNVERIFIED',
-      observed ? `STOP đã được quan sát trên binding này lúc ${observed}` : 'Chưa quan sát STOP trên binding này. Không ảnh hưởng trạng thái binding.');
-    return { checks, overall, stop, physical: physicalState(now, view.binding.physicalEnabled, overall, observed) };
+      observed ? `STOP đã được quan sát trên binding này lúc ${observed}` : 'Chưa quan sát STOP trên binding này. Chỉ để thông tin, không khóa binding hay chạy thật.');
+    return { checks, overall, stop, physical: physicalState(now, view.binding.physicalEnabled, overall) };
   }
 
   resources(organizationId) { return this.api.resources(organizationId); }
@@ -460,7 +457,7 @@ class StationBinding {
     this.writeFile(this._path(EVIDENCE), toJson({ ...(readJson(this._path(EVIDENCE)) || {}), [`${now.deviceId}:${now.robotId}`]: new Date(this.now()).toISOString() }));
   }
 
-  /** Turns physical execution on for a switched binding. Every physical run still needs the torque-off pose check and the Operator's confirmation. */
+  /** The owner's one confirmed action: turns physical execution on for a switched binding. No STOP test is required first. Every physical run still needs the torque-off pose check and the Operator's confirmation. */
   enablePhysical({ confirmSerial } = {}) {
     return this._exclusive(async () => {
       const now = this._configuration(this.configDir);
@@ -468,8 +465,8 @@ class StationBinding {
       if (this._journal() || this._overrides().length) throw new Error('station_not_switchable');
       this.api.requireSchool(now.organizationId);
       if (now.execution?.commissioning) throw new Error('physical_already_enabled');
-      if (!this._evidence(now)) throw new Error('stop_not_verified');
       if (!confirmSerial || confirmSerial !== now.followerSerial) throw new Error('serial_confirmation_mismatch');
+      if (!this._present(now.followerSerial)) throw new Error('follower_not_detected');
       if (!now.record || now.record.robotId !== now.robotId || now.record.followerSerial !== now.followerSerial) throw new Error('commissioning_record_mismatch');
       const calibration = calibrationState(now.pair, now.record);
       if (!calibration.ok || !calibration.jointsOk) throw new Error(calibration.reason || 'joint_limits_invalid');

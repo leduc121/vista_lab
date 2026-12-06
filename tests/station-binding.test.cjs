@@ -72,7 +72,7 @@ test('a switched binding is READY without any STOP test; STOP and physical execu
   assert.equal(report.overall, 'PASS');
   assert.equal(report.stop.state, 'UNVERIFIED');
   assert.deepEqual([report.physical.enabled, report.physical.configured], [false, false]);
-  assert.deepEqual(codes(report), ['stop_not_verified', 'physical_disabled']);
+  assert.deepEqual(codes(report), ['physical_disabled']);
   assert.ok(report.physical.perRun.length >= 3, 'conditions Setup cannot verify are named, not assumed');
   assert.equal('commissioning' in JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'execution.json'), 'utf8')), false);
 });
@@ -303,24 +303,40 @@ test('environment overrides block switching because the station would not read t
   await refused(r.binding.apply(want), /preflight_failed:.*env_override/);
 });
 
-test('physical execution on a new binding needs an observed STOP and a typed confirmation', async (t) => {
+test('the owner enables physical execution with one confirmed action, without any STOP test', async (t) => {
   const r = rig(t);
   const want = await ready(r);
   await r.binding.apply(want);
-  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
-  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_OLD } });
-  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
-  r.binding.recordRun({ state: 'COMPLETED', physical: false, program: { robotId: f.ROBOT_NEW } });
-  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
-  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_NEW } });
+  const calibration = r.station.calibrationBytes();
   await refused(r.binding.enablePhysical({ confirmSerial: 'x' }), /serial_confirmation_mismatch/);
+  r.world.adapters = [f.LEADER];
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /follower_not_detected/);
+  r.world.adapters = [f.FOLLOWER, f.LEADER];
+  r.world.busy = 'program_running';
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /station_busy/);
+  r.world.busy = null;
+  r.api.logout();
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /setup_sign_in_required|school_not_authorized/);
+  assert.equal(r.binding.current().binding.physicalEnabled, false);
+  await login(r);
   await r.binding.enablePhysical({ confirmSerial: f.FOLLOWER });
   const now = r.binding.current().binding;
   assert.deepEqual([now.physicalEnabled, now.robotId], [true, f.ROBOT_NEW]);
   assert.notEqual(now.profile, null, 'the profile follows, so restore still works');
+  assert.equal(r.station.calibrationBytes(), calibration);
   const report = await r.binding.acceptance();
-  assert.equal(report.stop.state, 'PASS');
+  assert.equal(report.stop.state, 'UNVERIFIED', 'enabling never claims STOP was observed');
   assert.deepEqual(codes(report).filter((c) => c !== 'binding_not_ready'), []);
+});
+
+test('a STOP really observed on the bound resource is still recorded, for information', async (t) => {
+  const r = rig(t);
+  await r.binding.apply(await ready(r));
+  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_OLD } });
+  r.binding.recordRun({ state: 'COMPLETED', physical: false, program: { robotId: f.ROBOT_NEW } });
+  assert.equal((await r.binding.acceptance()).stop.state, 'UNVERIFIED');
+  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_NEW } });
+  assert.equal((await r.binding.acceptance()).stop.state, 'PASS');
 });
 
 test('binding code has no motor, serial-port or shell access', () => {

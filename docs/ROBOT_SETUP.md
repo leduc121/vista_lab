@@ -1,4 +1,4 @@
-# Thiết lập robot (Robot Setup), Desktop 0.3.1
+# Thiết lập robot (Robot Setup), Desktop 0.3.2
 
 Đổi Robot Resource mà SO-101 Follower của máy này phục vụ, ngay trong VISTA Lab Station. Không cần terminal hay F12.
 Máy chủ không lưu serial USB: liên kết cánh tay ↔ Resource chỉ là cấu hình trên máy này.
@@ -45,13 +45,15 @@ Sau khi áp dụng:
 | **Xác minh STOP** | PASS hoặc CHƯA XÁC MINH. Không làm đổi trạng thái binding. |
 | **Chạy thật** | Bật/tắt trên máy, kèm danh sách còn thiếu và các điều kiện kiểm ở mỗi lần chạy. Không bao giờ tự bật khi đổi Resource. |
 
-## Bật chạy thật (tùy chọn, do chủ sở hữu quyết định)
+## Bật chạy thật (do chủ sở hữu quyết định)
 
-1. Chạy một lệnh đã duyệt với Follower giả và bấm **STOP**; mục **Xác minh STOP** chuyển PASS. Đây là điều kiện để bật chạy thật, không phải để chuyển Resource.
-2. Bước 9: nhập serial, tích ô cho phép → **Bật chạy thật**.
-3. Mỗi lần chạy thật vẫn bắt buộc **Kiểm tra tư thế (torque tắt)**, đỡ tay máy và xác nhận. HOME 0° không được coi là tư thế nghỉ đã hiệu chỉnh.
+Không phải làm lại các bước chuyển Resource, và không cần chạy thử Follower giả rồi bấm STOP.
 
-STOP quan sát được với Follower giả **không** chứng minh STOP trên phần cứng. Thử STOP trên robot thật là bước riêng, có người giám sát.
+1. Mở **Thiết lập robot**, đăng nhập Setup bằng tài khoản của trường đang gắn.
+2. Bước 9: nhập serial Follower, tích ô xác nhận chủ sở hữu → **Bật chạy thật**. Follower phải đang cắm USB và station đang rảnh.
+3. Đăng nhập **Operator** lại. Mỗi lần chạy thật vẫn bắt buộc **Kiểm tra tư thế (torque tắt)**, đỡ tay máy và xác nhận. Nút **STOP** có trong suốt lúc chạy. HOME 0° không được coi là tư thế nghỉ đã hiệu chỉnh.
+
+Mục **Xác minh STOP** chỉ để thông tin. STOP quan sát được với Follower giả **không** chứng minh STOP trên phần cứng. Thử STOP trên robot thật là bước riêng, có người giám sát.
 
 ## Khôi phục cấu hình trước
 
