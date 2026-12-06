@@ -628,6 +628,7 @@ app.whenReady().then(() => {
     // the station reads the new files at once; an Operator authorised for the previous school does not carry over
     afterSwitch: async () => { programs = loadPrograms(); operatorAuth.logout(); resetPair(); } });
   registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
+  registerHandle('program:recording', () => (programs ? programs.recording() : { id: null, samples: [], truncated: false }));
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); return programs ? programs.list() : []; });
   registerHandle('program:preflight', async () => {

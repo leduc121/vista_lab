@@ -26,7 +26,7 @@ export function executionState({ running, stopping, last } = {}, telemetry = {},
 /** Where the pose on screen comes from and whether it is current. A frozen or missing pose is never presented as live. */
 export function dataSource(state, telemetry = {}) {
   const sample = telemetry.sample;
-  if (!sample) return { label: state.code === 'CONNECTING' ? 'Chờ dữ liệu từ robot' : 'Không có dữ liệu chuyển động (agent cũ hoặc lượt chạy không bắt đầu)', live: false };
+  if (!sample) return { label: state.code === 'CONNECTING' ? 'Chờ dữ liệu từ robot' : 'Không có dữ liệu chuyển động từ Edge runtime (runtime trên máy chưa phát telemetry, hoặc lượt chạy không bắt đầu). Nút "Phát lại" chỉ chiếu KẾ HOẠCH đã duyệt.', live: false };
   const origin = sample.source === 'so101-follower' ? 'ENCODER FOLLOWER SO-101' : 'FOLLOWER GIẢ (không phải robot thật)';
   if (state.code === 'RUNNING') return { label: `TRỰC TIẾP · ${origin}`, live: true };
   return { label: `ĐỨNG YÊN · tư thế đọc lần cuối · ${origin}`, live: false };
@@ -49,4 +49,61 @@ export function stepText(step) {
   if (step.op === 'wait') return `Chờ ${step.seconds} s`;
   if (step.op === 'gripper') return `Kẹp ${step.percent}% trong ${step.duration_s} s`;
   return `${JOINT_LABELS[step.joint] || step.joint} → ${step.degrees}° trong ${step.duration_s} s`;
+}
+
+const ARM = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
+const HOME_SECONDS = 3;   // vista_edge.plan.HOME_S
+
+/** The approved plan as the executor steps it: linear from the previous commanded pose, starting at home. This is the plan, not what a robot did. */
+export function plannedTimeline(steps) {
+  let pose = Object.fromEntries(ARM.map((name) => [name, 0])), t = 0;
+  const segments = [];
+  (steps || []).forEach((step, index) => {
+    const to = { ...pose };
+    let duration;
+    if (step?.op === 'home') { duration = HOME_SECONDS; for (const name of ARM) to[name] = 0; }
+    else if (step?.op === 'wait') duration = Number(step.seconds);
+    else if (step?.op === 'gripper') { duration = Number(step.duration_s); to.gripper = Number(step.percent); }
+    else if (step?.op === 'move_joint' && ARM.includes(step.joint)) { duration = Number(step.duration_s); to[step.joint] = Number(step.degrees); }
+    if (!(duration > 0) || ARM.some((name) => !Number.isFinite(to[name]))) return;
+    segments.push({ index, t0: t, t1: t + duration, from: pose, to });
+    t += duration; pose = to;
+  });
+  return { segments, duration: t };
+}
+
+function plannedAt(timeline, t) {
+  const last = timeline.segments[timeline.segments.length - 1];
+  const segment = timeline.segments.find((s) => t < s.t1) || last;
+  const k = Math.min(1, Math.max(0, (t - segment.t0) / (segment.t1 - segment.t0)));
+  const commanded = Object.fromEntries(ARM.map((name) => [name, segment.from[name] + (segment.to[name] - segment.from[name]) * k]));
+  return { measured: null, commanded, phase: 'program', step: segment.index };
+}
+
+function recordedAt(samples, t) {
+  let i = 0;
+  while (i + 1 < samples.length && samples[i + 1].t <= t) i += 1;
+  const a = samples[i], b = samples[i + 1];
+  if (!b || t <= a.t) return { measured: a.measured, commanded: a.commanded, phase: a.phase, step: a.step };
+  const k = Math.min(1, (t - a.t) / (b.t - a.t));
+  const mix = (x, y) => Object.fromEntries(Object.keys(x || {}).map((name) => [name, Number.isFinite(y?.[name]) ? x[name] + (y[name] - x[name]) * k : x[name]]));
+  return { measured: mix(a.measured, b.measured), commanded: mix(a.commanded, b.commanded), phase: a.phase, step: a.step };
+}
+
+/**
+ * What the Operator can play back after a run: the recorded measurement when the agent reported any, otherwise the approved plan, labelled as a plan.
+ * `at(t)` gives `{measured, commanded, phase, step}`; `measured` is null for a plan. Returns null when there is nothing to show.
+ */
+export function replaySource({ recording, steps, state } = {}) {
+  const samples = Array.isArray(recording?.samples) ? recording.samples.filter((s) => Number.isFinite(s?.t)) : [];
+  if (samples.length) {
+    const origin = samples[0].source === 'so101-follower' ? 'ENCODER FOLLOWER SO-101' : 'FOLLOWER GIẢ (không phải robot thật)';
+    const partial = state && state !== 'COMPLETED' ? ` · lượt chạy ${state}: chỉ tới điểm đã ghi` : '';
+    return { kind: 'measured', duration: samples[samples.length - 1].t, at: (t) => recordedAt(samples, t), label: `REPLAY DỮ LIỆU ĐO · ${origin}${partial}` };
+  }
+  const timeline = plannedTimeline(steps);
+  if (!timeline.segments.length) return null;
+  const note = state && state !== 'COMPLETED' ? ` · lượt chạy ${state}, robot chưa chắc đã thực hiện đủ` : '';
+  return { kind: 'planned', duration: timeline.duration, at: (t) => plannedAt(timeline, t),
+    label: `REPLAY KẾ HOẠCH đã duyệt · không phải dữ liệu đo từ robot (runtime không gửi telemetry)${note}` };
 }

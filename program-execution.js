@@ -11,6 +11,7 @@ const { OWNERS } = require('./lelab-policy');
 
 const PREFLIGHT_VALID_MS = 60000;
 const TELEMETRY_SCHEMA = 'vista.so101.telemetry.v1';
+const MAX_RECORDED = 6000;     // 10 min at the agent's 10 Hz: far above the 120 s plan limit plus transit
 const JOINTS = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 
 /** A telemetry line from the Edge executor, reduced to known fields with finite numbers; anything else is dropped (display only). */
@@ -28,6 +29,7 @@ class ProgramExecution {
     this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
     this.listed = new Map(); this.child = null; this.running = null; this.program = null; this.lines = []; this.errors = []; this.last = null;
     this.sample = null; this.startedAt = null; this.stopping = false;
+    this.recorded = { id: null, samples: [], truncated: false };
   }
 
   _spawn(extra, onMessage) {
@@ -93,6 +95,7 @@ class ProgramExecution {
     this.arbiter.acquire(OWNERS.APPROVED_PROGRAM, 'approved program');       // throws hardware_busy while Teleoperation or the Edge runtime holds the arms
     this.running = id; this.program = program; this.lines = []; this.errors = []; this.last = null;
     this.sample = null; this.startedAt = this.now(); this.stopping = false;
+    this.recorded = { id, samples: [], truncated: false };      // kept after the run ends (COMPLETED, STOPPED or FAILED) for replay, until the next run starts
     let result = null;
     const finish = (code) => {
       if (this.running !== id) return;
@@ -102,12 +105,24 @@ class ProgramExecution {
       this.log({ event: 'program_finished', id, state: this.last.state });
     };
     try {
-      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample; else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
+      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this._sample(m); else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
     } catch (error) { finish('spawn'); throw error; }
     this.child.once('error', () => finish('error'));
     this.child.once('exit', finish);
     this.log({ event: 'program_started', id });
   }
+
+  _sample(message) {
+    const sample = telemetrySample(message, this.now());
+    if (!sample) return;
+    this.sample = sample;
+    if (this.recorded.samples.length >= MAX_RECORDED) { this.recorded.truncated = true; return; }
+    const { receivedAt: _unused, seq: _seq, ...kept } = sample;
+    this.recorded.samples.push(kept);
+  }
+
+  /** Every sample the agent reported for the current or the last run. Display data only: memory, no process, no port. */
+  recording() { return { id: this.recorded.id, samples: this.recorded.samples.slice(), truncated: this.recorded.truncated }; }
 
   /** Never gated: asks the running program to stop. */
   stop() {

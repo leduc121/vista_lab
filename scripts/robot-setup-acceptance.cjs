@@ -41,7 +41,13 @@ const EXECUTOR = (items) => `#!/usr/bin/env node
 const a = process.argv.slice(2);
 if (a.includes('vista_edge.agent')) setInterval(() => {}, 1000);
 else if (a.includes('--list')) console.log(JSON.stringify({ type: 'list', executions: ${JSON.stringify(items)} }));
-else { process.stdin.on('data', (d) => { if (String(d).includes('STOP')) { console.log(JSON.stringify({ type: 'result', state: 'STOPPED', physical: false, engine: 'fake-follower' })); process.exit(0); } }); }
+else {
+  // an agent with telemetry (only when the test home holds the marker); an older agent says nothing, like the installed release-bc0f90f
+  if (a.includes('--run') && process.env.VISTA_EXECUTION_TELEMETRY === '1' && require('fs').existsSync(require('path').join(process.env.HOME, 'telemetry-on'))) {
+    let t = 0; const send = () => { t += 0.1; console.log(JSON.stringify({ type: 'telemetry', schema: 'vista.so101.telemetry.v1', seq: Math.round(t * 10), t, source: 'fake-follower', phase: 'program', step: 0,
+      measured: { shoulder_lift: t * 10, gripper: 5 }, commanded: { shoulder_lift: t * 10 + 1, gripper: 5 } })); }; setInterval(send, 100);
+  }
+  process.stdin.on('data', (d) => { if (String(d).includes('STOP')) { console.log(JSON.stringify({ type: 'result', state: 'STOPPED', physical: false, engine: 'fake-follower' })); process.exit(0); } }); }
 `;
 
 async function main() {
@@ -173,12 +179,47 @@ async function main() {
     assert.deepEqual(listed.map((e) => [e.robotId, e.valid]), [[f.ROBOT_OLD, false], [f.ROBOT_NEW, true]]);
     await assert.rejects(page.evaluate((x) => window.vista.programStart(x, true, false), items[0].id), /resource_not_bound/);
     pass('previous resource blocked, new resource accepted');
-    await page.evaluate((x) => window.vista.programStart(x, true, false), items[1].id);
-    await sleep(500);
-    await page.evaluate(() => window.vista.programStop());
-    await until(() => page.evaluate(async () => (await window.vista.programStatus()).last?.state === 'STOPPED'), 'stopped');
-    await page.evaluate(() => window.vista.operatorLogout());
+    const runAndStop = async () => {
+      await page.evaluate(() => window.vista.programList());
+      await page.evaluate((x) => window.vista.programStart(x, true, false), items[1].id);
+      await sleep(900);
+      await page.evaluate(() => window.vista.programStop());
+      await until(() => page.evaluate(async () => (await window.vista.programStatus()).last?.state === 'STOPPED'), 'stopped');
+    };
+    const uiOperator = async () => {
+      await page.evaluate(() => window.vista.operatorLogout()); await page.reload(); await page.waitForSelector(id('open-robot-setup'));
+      await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Đăng nhập người vận hành')).click());
+      await page.waitForSelector('input[type="email"]');
+      await page.type('input[type="email"]', 'admin-both@example.test'); await page.type('input[type="password"]', f.PASSWORD);
+      await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Đăng nhập Operator')).click());
+      await page.waitForSelector('button[data-k="programs"]');
+    };
+    const replayText = async () => {
+      await click('button[data-k="programs"]'); await page.waitForSelector('.execution-view');
+      await click('.execution-actions button.ghost:not([hidden])');
+      await until(async () => /REPLAY/.test(await text('.twin-source')), 'replay started'); await sleep(600);
+      return { source: await text('.twin-source'), rows: await page.$$eval('.joint-table tbody tr', (rows) => rows.map((r) => [...r.children].map((c) => c.textContent))) };
+    };
+    await uiOperator(); await runAndStop();
     pass('fake follower run was stopped with STOP');
+    // An agent without telemetry (the installed release-bc0f90f): nothing was recorded, the replay is the approved plan and says so.
+    assert.deepEqual((await page.evaluate(() => window.vista.programRecording())).samples, []);
+    let shown = await replayText();
+    assert.match(shown.source, /KẾ HOẠCH/); assert.match(shown.source, /không phải dữ liệu đo/);
+    assert.equal(shown.rows.length, 6); assert.ok(shown.rows.every((r) => r[2] === '—'), 'a plan has no measured values');
+    await page.screenshot({ path: path.join(shots, '07e-replay-planned.png') }); pass('without telemetry the replay is labelled as the approved plan, with no measured values');
+    // An agent with telemetry: every sample is recorded and replayed as measured data.
+    fs.writeFileSync(path.join(home, 'telemetry-on'), '1');
+    await runAndStop();
+    const recording = await page.evaluate(() => window.vista.programRecording());
+    assert.equal(recording.id, items[1].id); assert.ok(recording.samples.length >= 3, `recorded ${recording.samples.length}`);
+    shown = await replayText();
+    assert.match(shown.source, /REPLAY DỮ LIỆU ĐO/); assert.match(shown.source, /FOLLOWER GIẢ/); assert.doesNotMatch(shown.source, /KẾ HOẠCH/);
+    assert.ok(shown.rows.some((r) => /°$/.test(r[2])), 'measured values are shown');
+    await page.screenshot({ path: path.join(shots, '07f-replay-measured.png') }); pass('with telemetry the run is recorded and replayed as measured data');
+    fs.rmSync(path.join(home, 'telemetry-on'));
+    await page.evaluate(() => window.vista.operatorLogout());
+    await page.reload(); await page.waitForSelector(id('open-robot-setup'));
 
     await openSetup(); await signIn();
     assert.equal(await checkState('stop_availability'), 'PASS');
