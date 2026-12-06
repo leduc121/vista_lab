@@ -1,0 +1,303 @@
+'use strict';
+// Robot Setup: switching which robot resource this station serves. Temporary copy-style configuration, fake follower, fake API. No motor code.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const f = require('./support/fake-station.cjs');
+const { StationApi } = require('../station-api');
+const { StationBinding } = require('../station-binding');
+
+function rig(t, { busy = null, adapters = [f.FOLLOWER, f.LEADER], env = {}, writeFile } = {}) {
+  const station = f.fakeStation();
+  t.after(station.cleanup);
+  const world = { busy, adapters };
+  let clock = Date.parse('2026-12-06T08:00:00Z');
+  const api = new StationApi({ getConfig: () => ({ educationApi: f.API, supabaseUrl: f.SUPABASE, supabaseAnonKey: 'anon' }), fetchImpl: station.backend.fetchImpl, now: () => clock });
+  const make = (over = {}) => new StationBinding({ configDir: station.configDir, api, env, now: () => (clock += 1000), busyReason: () => world.busy,
+    discover: () => ({ adapters: world.adapters.map((serial) => ({ serial })) }), ...(writeFile ? { writeFile } : {}), ...over });
+  return { station, backend: station.backend.state, server: station.backend, api, binding: make(), make, world, advance: (ms) => { clock += ms; } };
+}
+const login = (r, email = 'admin-both@example.test') => r.api.login({ email, password: f.PASSWORD });
+const target = async (r, over = {}) => {
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW });
+  return { organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, deviceId, confirmSerial: f.FOLLOWER, approvedBy: 'Owner Test', ...over };
+};
+/** The wizard order: check sessions while the old device can still be asked, then suspend it. */
+async function ready(r, over) {
+  await login(r);
+  const t = await target(r, over);
+  await r.binding.checkSessions();
+  await r.binding.suspendCurrentDevice({ confirm: true });
+  return t;
+}
+const refused = (promise, reason) => assert.rejects(promise, (e) => { assert.match(e.message, reason); return true; });
+
+test('the current resource, school, device, follower and calibration are reported from the station files', (t) => {
+  const r = rig(t);
+  const now = r.binding.current();
+  assert.equal(now.binding.robotId, f.ROBOT_OLD);
+  assert.equal(now.binding.organizationId, f.ORG_OLD);
+  assert.equal(now.binding.deviceId, f.DEVICE_OLD);
+  assert.equal(now.binding.physicalEnabled, true);
+  assert.deepEqual([now.follower.expected, now.follower.present], [f.FOLLOWER, true]);
+  assert.equal(now.calibration.ok, true);
+  assert.equal(now.interrupted, null);
+  assert.doesNotMatch(JSON.stringify(now), /PRIVATE KEY/);
+});
+
+test('acceptance is never READY from USB discovery alone', async (t) => {
+  const r = rig(t);
+  r.backend.offline = true;
+  const report = await r.binding.acceptance();
+  const by = Object.fromEntries(report.checks.map((c) => [c.id, c.state]));
+  assert.deepEqual(Object.keys(by), ['usb_serial', 'follower_identity', 'calibration', 'joint_limits', 'station_auth', 'resource_match', 'school_authorization', 'edge_device', 'execution_readiness', 'stop_availability']);
+  assert.equal(by.usb_serial, 'PASS');
+  assert.equal(by.station_auth, 'BLOCKED');
+  assert.equal(by.execution_readiness, 'BLOCKED');
+  assert.equal(by.stop_availability, 'BLOCKED');
+  assert.notEqual(report.overall, 'PASS');
+});
+
+test('with the API reachable and the account signed in, identity checks pass but STOP stays unverified', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const by = Object.fromEntries((await r.binding.acceptance()).checks.map((c) => [c.id, c.state]));
+  for (const id of ['usb_serial', 'follower_identity', 'calibration', 'joint_limits', 'station_auth', 'resource_match', 'school_authorization', 'edge_device']) assert.equal(by[id], 'PASS', id);
+  assert.equal(by.stop_availability, 'BLOCKED');
+});
+
+test('only staff with robot.control can sign in to setup; the token never leaves the process', async (t) => {
+  const r = rig(t);
+  await refused(login(r, 'student@example.test'), /setup_access_denied/);
+  await refused(r.api.login({ email: 'admin-new@example.test', password: 'wrong' }), /setup_login_denied/);
+  const status = await login(r, 'admin-new@example.test');
+  assert.deepEqual(status.organizations.map((o) => [o.organizationId, o.canManageDevices]), [[f.ORG_NEW, true]]);
+  assert.doesNotMatch(JSON.stringify([status, r.api.status()]), /user:|fake-password/);
+});
+
+test('an authorized school lists its resources; an unauthorized school or resource is rejected', async (t) => {
+  const r = rig(t);
+  await login(r, 'admin-new@example.test');
+  const list = await r.binding.resources(f.ORG_NEW);
+  assert.deepEqual(list.map((x) => [x.robotId, x.entitled]), [[f.ROBOT_NEW, true]]);
+  await refused(r.binding.resources(f.ORG_OTHER), /school_not_authorized/);
+  await refused(r.binding.enrollIdentity({ organizationId: f.ORG_OTHER, robotId: f.ROBOT_NEW }), /school_not_authorized/);
+  await refused(r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_UNENTITLED }), /resource_not_authorized/);
+});
+
+test('enrollment creates a private identity file and verifies school and resource', async (t) => {
+  const r = rig(t);
+  await login(r, 'admin-new@example.test');
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW });
+  const file = path.join(r.station.configDir, 'edge-identities', `${deviceId}.json`);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), ['apiBase', 'deviceId', 'privateKeyPem']);
+  assert.equal(r.binding.current().binding.deviceId, f.DEVICE_OLD, 'preparing changes nothing active');
+});
+
+test('an instructor can use an enrollment code from the Web; a code of another school is rejected and leaves no identity', async (t) => {
+  const r = rig(t);
+  await login(r, 'teacher-new@example.test');
+  await refused(r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW }), /enrollment_code_required/);
+  const wrong = r.server.addDevice({ organizationId: f.ORG_OLD });
+  await refused(r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: r.server.issueCode(wrong.id) }), /edge_identity_wrong_school/);
+  assert.deepEqual(fs.readdirSync(path.join(r.station.configDir, 'edge-identities')), []);
+  const right = r.server.addDevice({ organizationId: f.ORG_NEW });
+  assert.equal((await r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: r.server.issueCode(right.id) })).deviceId, right.id);
+});
+
+test('an invalid Edge identity is rejected', async (t) => {
+  const r = rig(t);
+  const target_ = await ready(r);
+  await refused(r.binding.apply({ ...target_, deviceId: f.uuid(999) }), /edge_identity_missing/);
+  await refused(r.binding.apply({ ...target_, deviceId: '../../etc/passwd' }), /edge_identity_invalid/);
+  const file = path.join(r.station.configDir, 'edge-identities', `${target_.deviceId}.json`);
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  data.privateKeyPem = crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+  fs.writeFileSync(file, JSON.stringify(data));
+  await refused(r.binding.apply(target_), /preflight_failed:.*new_identity/);
+  assert.equal(r.binding.current().binding.robotId, f.ROBOT_OLD);
+});
+
+for (const [name, spoil, reason] of [
+  ['a missing calibration file', (r) => fs.rmSync(r.station.followerCal), /preflight_failed:.*calibration/],
+  ['a changed calibration file', (r) => fs.appendFileSync(r.station.followerCal, ' '), /preflight_failed:.*calibration/],
+  ['a busy robot (program or motor lease)', (r) => { r.world.busy = 'program_running'; }, /preflight_failed:.*station_idle/],
+  ['an executing target resource', (r) => { r.backend.robots[f.ORG_NEW][0].usage = 'executing'; }, /preflight_failed:.*target_resource/],
+  ['an open Lab Session on the current resource', (r) => { r.backend.robots[f.ORG_OLD][0].usage = 'in_lab_session'; }, /preflight_failed:.*current_sessions/],
+  ['a different USB serial', (r) => { r.world.adapters = ['SOMEOTHERARM99']; }, /preflight_failed:.*usb_serial/],
+  ['a wrongly confirmed serial', (r, t) => { t.confirmSerial = f.LEADER; }, /preflight_failed:.*confirmation/],
+  ['no approver name', (r, t) => { t.approvedBy = '  '; }, /preflight_failed:.*confirmation/],
+  ['an old device that is still active', (r) => { r.backend.devices.get(f.DEVICE_OLD).status = 'active'; }, /preflight_failed:.*old_device/],
+  ['an unreachable server', (r) => { r.backend.offline = true; }, /preflight_failed:/],
+]) {
+  test(`switching is refused with ${name}, and nothing changes`, async (t) => {
+    const r = rig(t);
+    const want = await ready(r);
+    const before = r.station.bytes();
+    spoil(r, want);
+    await refused(r.binding.apply(want), reason);
+    assert.deepEqual(r.station.bytes(), before);
+    assert.equal(fs.existsSync(path.join(r.station.configDir, 'profile-switch.json')), false);
+  });
+}
+
+test('a pending approval for the current resource blocks switching', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const want = await target(r);
+  r.backend.executions.push({ id: f.uuid(50), robotId: f.ROBOT_OLD, organizationId: f.ORG_OLD, state: 'APPROVED' });
+  assert.equal((await r.binding.checkSessions()).pending, 'some');
+  await refused(r.binding.apply({ ...want, acknowledgeSessionsUnverified: true }), /preflight_failed:.*current_sessions/);
+});
+
+test('sessions that cannot be verified need an explicit acknowledgement', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const want = await target(r);
+  r.backend.devices.get(f.DEVICE_OLD).status = 'suspended';
+  await refused(r.binding.apply(want), /preflight_failed:.*current_sessions/);
+  await r.binding.apply({ ...want, acknowledgeSessionsUnverified: true });
+  assert.equal(r.binding.current().binding.robotId, f.ROBOT_NEW);
+});
+
+test('suspending the old device needs explicit confirmation and never revokes', async (t) => {
+  const r = rig(t);
+  await login(r);
+  await refused(r.binding.suspendCurrentDevice({}), /confirmation_required/);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
+  await r.binding.suspendCurrentDevice({ confirm: true });
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'suspended');
+  assert.equal(r.backend.calls.some((c) => /revoke|^DELETE/.test(c)), false);
+});
+
+test('switch: backup is created, the new binding is active, physical execution is off, calibration and limits are untouched; restore is exact', async (t) => {
+  const r = rig(t);
+  const want = await ready(r);
+  const before = r.station.bytes(), calibration = r.station.calibrationBytes();
+  const result = await r.binding.apply(want);
+  const backup = path.join(r.station.configDir, 'profiles', result.previousProfile);
+  assert.equal(fs.readFileSync(path.join(backup, 'execution.json'), 'utf8'), before['execution.json']);
+  assert.equal(fs.readFileSync(path.join(backup, 'so101-pair.json'), 'utf8'), before['so101-pair.json']);
+  assert.equal(fs.readFileSync(path.join(backup, 'commissioning.snapshot.json'), 'utf8'), before['commissioning.json']);
+
+  const now = r.binding.current();
+  assert.deepEqual([now.binding.robotId, now.binding.organizationId, now.binding.deviceId, now.binding.physicalEnabled], [f.ROBOT_NEW, f.ORG_NEW, want.deviceId, false]);
+  const execution = JSON.parse(r.station.bytes()['execution.json']);
+  assert.equal('commissioning' in execution, false);
+  assert.equal(execution.agentDir, JSON.parse(before['execution.json']).agentDir, 'the runtime is not replaced');
+  const record = JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'profiles', result.profile, 'commissioning.json'), 'utf8'));
+  const original = JSON.parse(before['commissioning.json']);
+  for (const key of ['schema', 'followerSerial', 'calibrationFile', 'calibrationSha256', 'jointLimitsDeg']) assert.deepEqual(record[key], original[key]);
+  assert.deepEqual([record.robotId, record.ownerApprovedBy], [f.ROBOT_NEW, 'Owner Test']);
+  assert.equal(r.station.bytes()['commissioning.json'], before['commissioning.json']);
+  assert.equal(r.station.calibrationBytes(), calibration);
+
+  assert.equal(r.binding.allows(f.ROBOT_OLD), false, 'previous resource blocked');
+  assert.equal(r.binding.allows(f.ROBOT_NEW), true, 'new resource accepted');
+
+  await refused(r.binding.restore({ profile: result.previousProfile, confirmSerial: f.FOLLOWER }), /new_device_still_active/);
+  r.backend.devices.get(want.deviceId).status = 'suspended';
+  await r.binding.restore({ profile: result.previousProfile, confirmSerial: f.FOLLOWER });
+  assert.deepEqual(r.station.bytes(), before);
+  assert.equal(r.binding.current().binding.profile, result.previousProfile);
+  assert.equal(r.binding.allows(f.ROBOT_OLD), true);
+  assert.equal(r.binding.allows(f.ROBOT_NEW), false);
+  assert.equal(r.station.calibrationBytes(), calibration);
+});
+
+test('a profile saved by station_profile.py is reused as the backup and can be restored', async (t) => {
+  const r = rig(t);
+  const folder = path.join(r.station.configDir, 'profiles', 'original');
+  fs.mkdirSync(folder, { recursive: true });
+  for (const name of ['execution.json', 'so101-pair.json']) fs.copyFileSync(path.join(r.station.configDir, name), path.join(folder, name));
+  fs.copyFileSync(r.station.commissioning, path.join(folder, 'commissioning.snapshot.json'));
+  const want = await ready(r);
+  assert.equal((await r.binding.apply(want)).previousProfile, 'original');
+});
+
+test('restore refuses a wrong serial, an unknown profile and a changed commissioning file', async (t) => {
+  const r = rig(t);
+  const want = await ready(r);
+  const { previousProfile } = await r.binding.apply(want);
+  r.backend.devices.get(want.deviceId).status = 'suspended';
+  await refused(r.binding.restore({ profile: previousProfile, confirmSerial: f.LEADER }), /serial_confirmation_mismatch/);
+  await refused(r.binding.restore({ profile: '../x', confirmSerial: f.FOLLOWER }), /profile_invalid/);
+  await refused(r.binding.restore({ profile: 'nothing', confirmSerial: f.FOLLOWER }), /profile_missing/);
+  fs.appendFileSync(r.station.commissioning, ' ');
+  await refused(r.binding.restore({ profile: previousProfile, confirmSerial: f.FOLLOWER }), /commissioning_changed/);
+  assert.equal(r.binding.current().binding.robotId, f.ROBOT_NEW);
+});
+
+test('offline restore needs an explicit acknowledgement', async (t) => {
+  const r = rig(t);
+  const want = await ready(r);
+  const before = r.station.bytes();
+  const { previousProfile } = await r.binding.apply(want);
+  r.backend.offline = true;
+  await refused(r.binding.restore({ profile: previousProfile, confirmSerial: f.FOLLOWER }), /new_device_unverified/);
+  await r.binding.restore({ profile: previousProfile, confirmSerial: f.FOLLOWER, acknowledgeUnverified: true });
+  assert.deepEqual(r.station.bytes(), before);
+});
+
+test('a write failing half way rolls the station back to the previous configuration', async (t) => {
+  let fail = false;
+  const { atomicWrite } = require('../station-binding');
+  const r = rig(t, { writeFile: (file, data) => { if (fail && file.endsWith(`userData${path.sep}so101-pair.json`)) { fail = false; throw new Error('ENOSPC'); } atomicWrite(file, data); } });
+  const want = await ready(r);
+  const before = r.station.bytes();
+  fail = true;
+  await refused(r.binding.apply(want), /switch_failed_rolled_back/);
+  assert.deepEqual(r.station.bytes(), before);
+  assert.equal(r.binding.current().interrupted, null);
+});
+
+test('a switch interrupted by a crash is rolled back at the next start', async (t) => {
+  let fail = false;
+  const { atomicWrite } = require('../station-binding');
+  const r = rig(t, { writeFile: (file, data) => { if (fail && file.endsWith(`userData${path.sep}so101-pair.json`)) throw new Error('power lost'); atomicWrite(file, data); } });
+  const want = await ready(r);
+  const before = r.station.bytes();
+  fail = true;                                                          // the rollback write fails too, as in a crash
+  await refused(r.binding.apply(want), /switch_failed_rollback_incomplete/);
+  assert.notEqual(r.binding.current().interrupted, null);
+  await refused(r.binding.apply(want), /interrupted/);
+  const next = r.make({ writeFile: atomicWrite });
+  assert.equal(next.recover().recovered, true);
+  assert.deepEqual(r.station.bytes(), before);
+  assert.equal(next.current().interrupted, null);
+  assert.equal(next.recover().recovered, false);
+});
+
+test('environment overrides block switching because the station would not read the files being changed', async (t) => {
+  const r = rig(t, { env: { VISTA_EXECUTION_IDENTITY: '/x' } });
+  const want = await ready(r);
+  await refused(r.binding.apply(want), /preflight_failed:.*env_override/);
+});
+
+test('physical execution on a new binding needs an observed STOP and a typed confirmation', async (t) => {
+  const r = rig(t);
+  const want = await ready(r);
+  await r.binding.apply(want);
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
+  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_OLD } });
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
+  r.binding.recordRun({ state: 'COMPLETED', physical: false, program: { robotId: f.ROBOT_NEW } });
+  await refused(r.binding.enablePhysical({ confirmSerial: f.FOLLOWER }), /stop_not_verified/);
+  r.binding.recordRun({ state: 'STOPPED', physical: false, program: { robotId: f.ROBOT_NEW } });
+  await refused(r.binding.enablePhysical({ confirmSerial: 'x' }), /serial_confirmation_mismatch/);
+  await r.binding.enablePhysical({ confirmSerial: f.FOLLOWER });
+  const now = r.binding.current().binding;
+  assert.deepEqual([now.physicalEnabled, now.robotId], [true, f.ROBOT_NEW]);
+  assert.notEqual(now.profile, null, 'the profile follows, so restore still works');
+  assert.equal(Object.fromEntries((await r.binding.acceptance()).checks.map((c) => [c.id, c.state])).stop_availability, 'PASS');
+});
+
+test('binding code has no motor, serial-port or shell access', () => {
+  for (const name of ['station-binding.js', 'station-api.js']) {
+    const source = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+    assert.doesNotMatch(source, /child_process|serialport|lerobot|\/dev\/tty|move-arm|start-calibration|robot_execution/, name);
+  }
+});

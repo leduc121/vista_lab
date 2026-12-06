@@ -22,8 +22,9 @@ function telemetrySample(m, receivedAt) {
 }
 
 class ProgramExecution {
-  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now }) {
+  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true }) {
     this.now = now; this.checked = null;
+    this.allows = allows;             // Robot Setup: the station serves exactly one Robot Resource
     this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
     this.listed = new Map(); this.child = null; this.running = null; this.program = null; this.lines = []; this.errors = []; this.last = null;
     this.sample = null; this.startedAt = null; this.stopping = false;
@@ -51,8 +52,9 @@ class ProgramExecution {
       child.once('error', reject);
       child.once('exit', (code) => {
         if (code !== 0 || !found) return reject(new Error('program_list_failed'));
-        this.listed = new Map(found.map((e) => [e.id, e]));
-        return resolve(found);
+        const shown = found.map((e) => (this.allows(e.robotId) ? e : { ...e, valid: false, otherResource: true }));
+        this.listed = new Map(shown.map((e) => [e.id, e]));
+        return resolve(shown);
       });
     });
   }
@@ -82,6 +84,7 @@ class ProgramExecution {
   start(id, { supported = false } = {}) {
     if (this.child) throw new Error('program_already_running');
     const program = this.listed.get(id);
+    if (program && !this.allows(program.robotId)) throw new Error('resource_not_bound');
     if (!program?.valid) throw new Error('program_not_listed');
     if (program.physical && !this.commissioning) throw new Error('physical_not_commissioned');
     if (program.physical && supported !== true) throw new Error('support_not_confirmed');
@@ -124,7 +127,7 @@ class ProgramExecution {
 }
 
 /** Environment variables (development) or `<userData>/execution.json` (installed app). Off unless python, agent directory and identity all exist. */
-function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
+function fromEnvironment(env, { arbiter, log, allows, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
   let saved = {};
   if (configFile) { try { saved = JSON.parse(readFile(configFile, 'utf8')) || {}; } catch { saved = {}; } }
   const agentDir = env.VISTA_EXECUTION_AGENT_DIR || saved.agentDir, python = env.VISTA_EXECUTION_PYTHON || saved.python, identity = env.VISTA_EXECUTION_IDENTITY || saved.identity;
@@ -134,7 +137,7 @@ function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile
   const installedModel = path.join(agentDir, '..', 'model', 'so101');
   const configuredModel = env.VISTA_SO101_MODEL_DIR || (typeof saved.modelDir === 'string' ? saved.modelDir : '');
   const modelDir = configuredModel || (exists(installedModel) ? installedModel : '');
-  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log });
+  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log, allows });
 }
 
 module.exports = { ProgramExecution, fromEnvironment, telemetrySample };

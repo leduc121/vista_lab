@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   programStart: (id, confirmed, supported) => ipcRenderer.invoke('program:start', id, confirmed, supported),
   programPreflight: () => ipcRenderer.invoke('program:preflight'),
   programStop: () => ipcRenderer.invoke('program:stop'),
+  // Robot Setup: configuration of this station's Robot Resource binding. No channel moves or opens the robot.
+  setup: Object.freeze(Object.fromEntries(['status', 'login', 'logout', 'resources', 'enroll', 'acceptance', 'check-sessions', 'suspend-current', 'resume-current',
+    'preflight', 'apply', 'restore', 'enable-physical', 'worker-start', 'worker-stop'].map((name) => [name.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), (value) => ipcRenderer.invoke(`setup:${name}`, value)]))),
   lelabStart: (confirmed) => ipcRenderer.invoke('lelab:start', confirmed),
   lelabPrewarm: () => ipcRenderer.invoke('lelab:prewarm'),
   lelabArm: (confirmed) => ipcRenderer.invoke('lelab:arm', confirmed),

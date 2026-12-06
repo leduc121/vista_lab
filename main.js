@@ -21,6 +21,10 @@ const { RobotControlStation } = require('./lelab-station');
 const { loadPairConfig } = require('./lelab-policy');
 const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
+const { StationApi } = require('./station-api');
+const { StationBinding } = require('./station-binding');
+const { registerRobotSetup, stationBusyReason } = require('./robot-setup');
+const { SimWorker, installedPaths } = require('./sim-worker');
 const { createAssignmentDeepLinkQueue } = require('./assignment-deep-link');
 const { readEnvironmentConfig, withEnvironmentConfig } = require('./environment-config');
 
@@ -102,6 +106,8 @@ app.on('open-url', (event, url) => {
 });
 for (const argument of process.argv) assignmentDeepLinks.enqueue(argument);
 let robotStation;
+let simWorker;
+let setupApi;
 let activeDraftOwner = null;
 // MQTT connectivity is OFF at every start. It is switched on only by an explicit local confirmation (IPC iot:runtime-connect), only when the
 // operator launched the app with VISTA_IOT_ENABLED=true, and it is never saved to disk. It does not arm, enable torque or authorize motion.
@@ -600,7 +606,27 @@ app.whenReady().then(() => {
   registerHandle('lelab:hide', () => { detachLeLabView(); return { shown: false }; });
   registerHandle('lelab:stop', async () => { detachLeLabView(); return robotStation.stop(); });
   // Approved Program Execution (second mode, off unless configured). Shares the hardware lease with Teleoperation. Stop is never gated.
-  const programs = programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, log: stationLog, configFile: path.join(app.getPath('userData'), 'execution.json') });
+  // Robot Setup: which Robot Resource this station serves. A switch that was interrupted is rolled back before anything reads the files.
+  // Fake follower serials are honoured only under NODE_ENV=test; otherwise adapters are read from /dev/serial/by-id (no port is opened).
+  const testSerials = process.env.NODE_ENV === 'test' ? process.env.VISTA_SETUP_TEST_SERIALS : '';
+  let programs = null;
+  setupApi = new StationApi({ getConfig: () => config });
+  const binding = new StationBinding({ configDir: app.getPath('userData'), api: setupApi, log: stationLog,
+    discover: testSerials ? () => ({ adapters: testSerials.split(',').map((serial) => ({ serial })) }) : () => onboarding.discoverAdapters(),
+    busyReason: stationBusyReason({ programStatus: () => programs?.status(), arbiterOwner: () => robotStation.arbiter.owner, edgeBusy: () => robotStation.edgeBusy() }) });
+  const recovery = binding.recover();
+  if (recovery.error) stationLog({ event: 'setup_recovery_failed', reason: recovery.error });
+  const loadPrograms = () => programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
+    allows: (robotId) => binding.allows(robotId),
+    log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
+  programs = loadPrograms();
+  const edgeHome = (process.env.NODE_ENV === 'test' && process.env.VISTA_SETUP_TEST_EDGE_HOME) || app.getPath('home');
+  simWorker = new SimWorker({ ...installedPaths(edgeHome), log: stationLog,
+    identity: () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')).identity; } catch { return null; } } });
+  registerRobotSetup({ register: registerHandle, binding, api: setupApi, worker: simWorker,
+    beforeSwitch: async () => { simWorker.stop(); detachLeLabView(); robotStation.disarmHardware(); await robotStation.stop().catch(() => {}); },
+    // the station reads the new files at once; an Operator authorised for the previous school does not carry over
+    afterSwitch: async () => { programs = loadPrograms(); operatorAuth.logout(); resetPair(); } });
   registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); return programs ? programs.list() : []; });
@@ -789,6 +815,7 @@ app.whenReady().then(() => {
     ]);
     if (!allowed.has(method) || typeof client[method] !== 'function') return { ok: false, error: 'Method not allowed' };
     if (['login', 'setupStudent', 'logout'].includes(method) && typeof operatorAuth !== 'undefined') operatorAuth.logout(); // a Student sign-in/out always ends any Operator session
+    if (['login', 'setupStudent', 'logout'].includes(method)) setupApi?.logout();
     try {
       const data = await client[method](...args);
       if (method === 'submitAttempt') { edgeRuntime.revokeAuthorization(); void edgeSupervisor.request('cancel_simulation').catch(() => {}); void edgeSupervisor.request('disconnect').catch(() => {}); }
@@ -862,5 +889,6 @@ app.on('before-quit', (event) => {
   if (edgeShutdownStarted || !edgeSupervisor) return;
   event.preventDefault();
   edgeShutdownStarted = true;
+  simWorker?.stop();
   void Promise.resolve(robotStation?.stop?.()).catch(() => {}).then(() => edgeSupervisor.stop()).finally(() => app.quit());
 });

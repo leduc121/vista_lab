@@ -2,6 +2,7 @@ import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
+import { robotSetupView } from './robot-setup.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -336,6 +337,7 @@ async function loginView(prefillUsername) {
     ),
     h('div', { style: 'margin-top: 12px;' }, setupBtn),
     h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => operatorLoginView() }, 'Đăng nhập người vận hành (Operator)')),
+    h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', 'data-id': 'open-robot-setup', onclick: () => openRobotSetup(() => loginView()) }, 'Thiết lập robot (Robot Setup)')),
     cfg.persistentSession === false
       ? h('div', { class: 'faint', style: 'margin-top: 10px;' }, 'Lưu phiên an toàn chưa khả dụng trên thiết bị này; bạn sẽ cần đăng nhập lại khi đóng ứng dụng.')
       : false,
@@ -481,8 +483,15 @@ function operatorLoginView(message) {
       h('label', { class: 'f-label' }, 'Email'), fEmail,
       h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
       err, btn,
+      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => openRobotSetup(() => operatorLoginView()) }, 'Thiết lập robot (đổi trường hoặc Resource)')),
       h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => loginView() }, '← Đăng nhập học sinh'))))));
   fEmail.focus();
+}
+
+function openRobotSetup(back) {
+  clearTimers();
+  user = null;
+  robotSetupView({ h, bridge, root, onClose: back });
 }
 
 function operatorShell() {
@@ -490,7 +499,7 @@ function operatorShell() {
   sheetEl = h('div', { class: 'work-sheet' });
   const state = h('div', { class: 'profile-meta' }, 'Operator · robot.control');
   const stop = stopBar({ h, bridge });
-  const views = [['overview', 'Tổng quan trạm'], ['programs', 'Approved Programs'], ['station', 'Robot Control Station']];
+  const views = [['overview', 'Tổng quan trạm'], ['programs', 'Approved Programs'], ['station', 'Robot Control Station'], ['setup', 'Thiết lập robot']];
   const nav = h('nav', { class: 'sidebar-nav' }, views.map(([key, label]) => h('button', { 'data-k': key, onclick: () => go(key) }, label)));
   root.replaceChildren(h('div', { class: 'app-shell' },
     h('aside', { class: 'app-sidebar' },
@@ -508,6 +517,8 @@ function operatorShell() {
     nav.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.k === key));
     watch();
     const tools = { h, bridge, every, sheet: sheetEl, onDispose: (fn) => timers.push(fn), go };
+    // Setup is a full screen of its own: a binding change ends the Operator session, which must not throw the user out of the wizard.
+    if (key === 'setup') { bridge.programStatus?.().then((p) => (p?.running ? go('programs') : openRobotSetup(() => operatorLoginView()))); return; }
     if (key === 'programs') programsView(tools);
     else if (key === 'station') robotControlStationView();
     else overviewView(tools);
