@@ -179,6 +179,17 @@ async function main() {
     assert.deepEqual(after.map((e) => e.valid), [true, false]);
     pass('after restore the original resource is accepted again and the new one is blocked');
 
+    // -- reached from Operator mode too --------------------------------------------------------------------------------------------------------
+    await page.evaluate(() => window.vista.operatorLogout()); await page.reload(); await page.waitForSelector(id('open-robot-setup'));
+    const press = (label) => page.evaluate((l) => [...document.querySelectorAll('button')].find((el) => el.textContent.includes(l)).click(), label);
+    await press('Đăng nhập người vận hành');
+    await page.waitForSelector('input[type="email"]');
+    await page.type('input[type="email"]', 'admin-both@example.test'); await page.type('input[type="password"]', f.PASSWORD); await press('Đăng nhập Operator');
+    await page.waitForSelector('button[data-k="setup"]'); await click('button[data-k="setup"]');
+    await page.waitForSelector('[data-section="current"]'); await idle(); await click(id('close'));
+    await page.waitForSelector('input[type="email"]');
+    pass('the screen opens from the Operator menu and closes back to Operator sign-in');
+
     assert.equal(backend.state.calls.some((c) => /revoke|^DELETE/.test(c)), false);
     assert.deepEqual(errors, []);
     pass('no revoke or delete call; no renderer errors');
