@@ -92,7 +92,7 @@ test('enrollment creates a private identity file and verifies school and resourc
   await login(r, 'admin-new@example.test');
   const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW });
   const file = path.join(r.station.configDir, 'edge-identities', `${deviceId}.json`);
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);   // Windows has no POSIX mode
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), ['apiBase', 'deviceId', 'privateKeyPem']);
   assert.equal(r.binding.current().binding.deviceId, f.DEVICE_OLD, 'preparing changes nothing active');
 });
