@@ -1867,9 +1867,11 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .setup-fact dt { color: var(--faint); font-size: 12px; }
 .setup-fact dd { margin: 2px 0 0; overflow-wrap: anywhere; font-weight: 600; }
 .setup-checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.setup-checks li { display: grid; grid-template-columns: 84px minmax(180px, 300px) 1fr; gap: 10px; align-items: center; }
+.setup-checks li { display: grid; grid-template-columns: 132px minmax(180px, 300px) 1fr; gap: 10px; align-items: center; }
 .setup-checks li span:last-child { color: var(--muted); overflow-wrap: anywhere; }
 .setup-checks .op-badge { text-align: center; }
+[data-block="physical-status"] { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+[data-block="physical-status"] > ul:not(.setup-checks), [data-block="physical-status"] > div > ul { margin: 6px 0 0; padding-left: 20px; }
 .setup-list, .setup-edge, .setup-physical { display: flex; flex-direction: column; gap: 8px; }
 .setup-resource { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
 .setup-resource > span:first-of-type { flex: 1; display: flex; flex-direction: column; min-width: 260px; }

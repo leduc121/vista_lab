@@ -47,25 +47,51 @@ test('the current resource, school, device, follower and calibration are reporte
   assert.doesNotMatch(JSON.stringify(now), /PRIVATE KEY/);
 });
 
+const BINDING_CHECKS = ['usb_serial', 'follower_identity', 'calibration', 'joint_limits', 'station_auth', 'resource_match', 'school_authorization', 'edge_device', 'execution_readiness'];
+const states = (report) => Object.fromEntries(report.checks.map((c) => [c.id, c.state]));
+const codes = (report) => report.physical.blockers.map((b) => b.code);
+
 test('acceptance is never READY from USB discovery alone', async (t) => {
   const r = rig(t);
   r.backend.offline = true;
   const report = await r.binding.acceptance();
-  const by = Object.fromEntries(report.checks.map((c) => [c.id, c.state]));
-  assert.deepEqual(Object.keys(by), ['usb_serial', 'follower_identity', 'calibration', 'joint_limits', 'station_auth', 'resource_match', 'school_authorization', 'edge_device', 'execution_readiness', 'stop_availability']);
+  const by = states(report);
+  assert.deepEqual(Object.keys(by), BINDING_CHECKS);
   assert.equal(by.usb_serial, 'PASS');
   assert.equal(by.station_auth, 'BLOCKED');
   assert.equal(by.execution_readiness, 'BLOCKED');
-  assert.equal(by.stop_availability, 'BLOCKED');
   assert.notEqual(report.overall, 'PASS');
+  assert.ok(codes(report).includes('binding_not_ready'));
 });
 
-test('with the API reachable and the account signed in, identity checks pass but STOP stays unverified', async (t) => {
+test('a switched binding is READY without any STOP test; STOP and physical execution are reported apart and physical stays off', async (t) => {
+  const r = rig(t);
+  await r.binding.apply(await ready(r));
+  const report = await r.binding.acceptance();
+  for (const id of BINDING_CHECKS) assert.equal(states(report)[id], 'PASS', id);
+  assert.equal(report.overall, 'PASS');
+  assert.equal(report.stop.state, 'UNVERIFIED');
+  assert.deepEqual([report.physical.enabled, report.physical.configured], [false, false]);
+  assert.deepEqual(codes(report), ['stop_not_verified', 'physical_disabled']);
+  assert.ok(report.physical.perRun.length >= 3, 'conditions Setup cannot verify are named, not assumed');
+  assert.equal('commissioning' in JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'execution.json'), 'utf8')), false);
+});
+
+test('a station commissioned before Robot Setup is not blocked for lack of a recorded STOP', async (t) => {
   const r = rig(t);
   await login(r);
-  const by = Object.fromEntries((await r.binding.acceptance()).checks.map((c) => [c.id, c.state]));
-  for (const id of ['usb_serial', 'follower_identity', 'calibration', 'joint_limits', 'station_auth', 'resource_match', 'school_authorization', 'edge_device']) assert.equal(by[id], 'PASS', id);
-  assert.equal(by.stop_availability, 'BLOCKED');
+  const report = await r.binding.acceptance();
+  assert.equal(report.overall, 'PASS');
+  assert.equal(report.stop.state, 'UNVERIFIED');
+  assert.deepEqual([report.physical.enabled, report.physical.configured, codes(report)], [true, true, []]);
+});
+
+test('a failed binding check blocks physical execution even when it is enabled', async (t) => {
+  const r = rig(t, { adapters: [f.LEADER] });
+  await login(r);
+  const report = await r.binding.acceptance();
+  assert.equal(report.overall, 'FAIL');
+  assert.deepEqual([report.physical.configured, codes(report)], [false, ['binding_not_ready']]);
 });
 
 test('only staff with robot.control can sign in to setup; the token never leaves the process', async (t) => {
@@ -292,7 +318,9 @@ test('physical execution on a new binding needs an observed STOP and a typed con
   const now = r.binding.current().binding;
   assert.deepEqual([now.physicalEnabled, now.robotId], [true, f.ROBOT_NEW]);
   assert.notEqual(now.profile, null, 'the profile follows, so restore still works');
-  assert.equal(Object.fromEntries((await r.binding.acceptance()).checks.map((c) => [c.id, c.state])).stop_availability, 'PASS');
+  const report = await r.binding.acceptance();
+  assert.equal(report.stop.state, 'PASS');
+  assert.deepEqual(codes(report).filter((c) => c !== 'binding_not_ready'), []);
 });
 
 test('binding code has no motor, serial-port or shell access', () => {

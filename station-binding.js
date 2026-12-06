@@ -60,6 +60,27 @@ function calibrationState(pair, record) {
   return { ok: true, file, jointsOk: joints.ok, jointsError: joints.ok ? null : joints.error };
 }
 
+/** Checked for every physical run by the Operator screen, the server or the Edge runtime. Setup cannot verify them in advance. */
+const PER_RUN = [
+  'Đăng nhập Operator bằng tài khoản instructor hoặc school_admin (robot.control) của trường đang gắn.',
+  'Có lệnh chạy robot THẬT đã được Instructor duyệt cho đúng Resource, trong Lab Session đang mở. Máy chủ phải cho phép chạy thật.',
+  'Bấm "Kiểm tra tư thế (torque tắt)" đạt trong 60 giây trước khi chạy, đỡ tay máy và xác nhận.',
+  'Edge runtime kiểm lại calibration, giới hạn khớp, va chạm và cổng motor ngay trước khi chạy.',
+];
+
+/** What this machine's configuration still lacks for a physical run. Reporting only: nothing here enables anything. */
+function physicalState(now, enabled, overall, stopObserved) {
+  const blockers = [], block = (code, text) => blockers.push({ code, text });
+  if (overall !== 'PASS') block('binding_not_ready', 'Station binding chưa đạt (xem các mục ở trên).');
+  if (!now.record || now.record.robotId !== now.robotId || now.record.followerSerial !== now.followerSerial) block('commissioning_record_mismatch', 'Bản ghi commissioning không khớp Resource hoặc serial đang gắn.');
+  if (!enabled) {
+    if (!stopObserved) block('stop_not_verified', 'Chưa quan sát STOP trên binding này (điều kiện để bật chạy thật, không phải để chuyển Resource).');
+    block('physical_disabled', 'Chạy thật đang TẮT. Chỉ chủ sở hữu bật bằng "Bật chạy thật".');
+  }
+  return { enabled, configured: enabled && !blockers.length, blockers, perRun: PER_RUN,
+    note: enabled ? 'Mỗi lần chạy thật vẫn bắt buộc kiểm tra tư thế (torque tắt) và xác nhận đỡ tay máy.' : 'Chạy thật đang TẮT cho binding này.' };
+}
+
 class StationBinding {
   constructor({ configDir, api, discover, busyReason = () => null, env = process.env, writeFile = atomicWrite, now = () => Date.now(), log = () => {} }) {
     Object.assign(this, { configDir, api, discover, busyReason, env, writeFile, now, log });
@@ -149,12 +170,14 @@ class StationBinding {
     const busy = await this.busyReason();
     const runnable = view.runtime.available && !view.interrupted && !busy;
     checks.push(check('execution_readiness', 'Execution readiness', failed || view.interrupted || !view.runtime.available ? 'FAIL' : blocked || !runnable ? 'BLOCKED' : 'PASS',
-      !view.runtime.available ? 'Không thấy Edge runtime' : failed || blocked ? 'Còn mục chưa đạt ở trên' : runnable ? 'Sẵn sàng chạy với Follower giả. Chạy thật còn cần STOP và kiểm tra tư thế.' : `Đang bận: ${busy || 'chuyển dở'}`));
-    const stop = this._evidence(now);
-    checks.push(check('stop_availability', 'STOP availability', stop ? 'PASS' : 'BLOCKED', stop ? `STOP đã được quan sát lúc ${stop}` : 'Chưa quan sát STOP trên binding này (chạy thử Follower giả rồi bấm STOP)'));
+      !view.runtime.available ? 'Không thấy Edge runtime' : failed || blocked ? 'Còn mục chưa đạt ở trên' : runnable ? 'Chạy được Approved Programs (Follower giả). Chạy thật được xét riêng.' : `Đang bận: ${busy || 'chuyển dở'}`));
+    // `overall` is the binding only. STOP verification and physical execution are separate questions and never change it.
     const states = checks.map((c) => c.state);
-    return { checks, overall: states.includes('FAIL') ? 'FAIL' : states.includes('BLOCKED') ? 'BLOCKED' : 'PASS',
-      physical: { enabled: view.binding.physicalEnabled, note: view.binding.physicalEnabled ? 'Mỗi lần chạy thật vẫn bắt buộc kiểm tra tư thế (torque tắt) và xác nhận đỡ tay máy.' : 'Chạy thật đang TẮT cho binding này.' } };
+    const overall = states.includes('FAIL') ? 'FAIL' : states.includes('BLOCKED') ? 'BLOCKED' : 'PASS';
+    const observed = this._evidence(now);
+    const stop = check('stop_availability', 'Xác minh STOP', observed ? 'PASS' : 'UNVERIFIED',
+      observed ? `STOP đã được quan sát trên binding này lúc ${observed}` : 'Chưa quan sát STOP trên binding này. Không ảnh hưởng trạng thái binding.');
+    return { checks, overall, stop, physical: physicalState(now, view.binding.physicalEnabled, overall, observed) };
   }
 
   resources(organizationId) { return this.api.resources(organizationId); }

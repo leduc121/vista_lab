@@ -1,4 +1,4 @@
-# Thiết lập robot (Robot Setup), Desktop 0.3.0
+# Thiết lập robot (Robot Setup), Desktop 0.3.1
 
 Đổi Robot Resource mà SO-101 Follower của máy này phục vụ, ngay trong VISTA Lab Station. Không cần terminal hay F12.
 Máy chủ không lưu serial USB: liên kết cánh tay ↔ Resource chỉ là cấu hình trên máy này.
@@ -29,7 +29,7 @@ Chuẩn bị trên Web như trước: trường, Robot Resource, cấp robot cho
 4. **C, bước 6**: **Kiểm tra lệnh và phiên đang mở**, sau đó tích ô và **Tạm ngưng Edge Device cũ**. Phải kiểm tra trước khi suspend. Nếu tài khoản không tự kiểm được, tích ô xác nhận thủ công.
 5. **Bước 1**: **Chạy preflight**. Mọi dòng phải PASS (dòng xác nhận chỉ kiểm khi áp dụng).
 6. **Bước 7, 8**: nhập serial Follower, tên người phê duyệt, tích xác nhận → **Áp dụng**.
-7. **Bước 9** và **D**: kiểm tra trạng thái nghiệm thu. Bấm **Bật mô phỏng (MuJoCo)** để Python Practical của trường mới chạy được. Đóng màn hình, đăng nhập **Operator** bằng tài khoản trường mới.
+7. **Bước 9** và **D**: **Station binding: PASS** nghĩa là việc chuyển đã xong. Không cần chạy Follower giả hay bấm STOP. Bấm **Bật mô phỏng (MuJoCo)** để Python Practical của trường mới chạy được. Đóng màn hình, đăng nhập **Operator** bằng tài khoản trường mới.
 
 Sau khi áp dụng:
 
@@ -37,9 +37,17 @@ Sau khi áp dụng:
 - Chương trình của Resource khác bị khóa.
 - Bản sao cấu hình cũ nằm ở `profiles/backup-…` (hoặc profile đã có sẵn khớp từng byte).
 
+## Ba trạng thái tách riêng
+
+| Trạng thái | Ý nghĩa |
+| --- | --- |
+| **Station binding** | 9 mục ở D: USB, Follower, calibration, giới hạn khớp, xác thực Station, Resource, quyền trường, Edge Device, khả năng chạy Approved Programs. Mục School authorization cần đăng nhập Setup, nên chưa đăng nhập thì là BLOCKED. |
+| **Xác minh STOP** | PASS hoặc CHƯA XÁC MINH. Không làm đổi trạng thái binding. |
+| **Chạy thật** | Bật/tắt trên máy, kèm danh sách còn thiếu và các điều kiện kiểm ở mỗi lần chạy. Không bao giờ tự bật khi đổi Resource. |
+
 ## Bật chạy thật (tùy chọn, do chủ sở hữu quyết định)
 
-1. Chạy một lệnh đã duyệt với Follower giả và bấm **STOP**; mục **STOP availability** chuyển PASS.
+1. Chạy một lệnh đã duyệt với Follower giả và bấm **STOP**; mục **Xác minh STOP** chuyển PASS. Đây là điều kiện để bật chạy thật, không phải để chuyển Resource.
 2. Bước 9: nhập serial, tích ô cho phép → **Bật chạy thật**.
 3. Mỗi lần chạy thật vẫn bắt buộc **Kiểm tra tư thế (torque tắt)**, đỡ tay máy và xác nhận. HOME 0° không được coi là tư thế nghỉ đã hiệu chỉnh.
 
@@ -51,7 +59,7 @@ STOP quan sát được với Follower giả **không** chứng minh STOP trên 
 2. Bước 6: **Tạm ngưng** Edge Device đang dùng.
 3. Bước 10: chọn bản sao → nhập serial → tích xác nhận → **Khôi phục**.
 4. **Resume Edge Device đang gắn** (thiết bị cũ).
-5. Mục D phải trở lại PASS. STOP availability phụ thuộc việc đã quan sát trên binding đó.
+5. **Station binding** phải trở lại PASS. Xác minh STOP phụ thuộc việc đã quan sát trên binding đó.
 
 Khôi phục trả lại đúng từng byte `execution.json` và `so101-pair.json`. Khi mất mạng, tích ô "Khôi phục cả khi không kiểm được".
 

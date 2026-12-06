@@ -117,7 +117,7 @@ async function main() {
     assert.equal(await checkState('school_authorization'), 'BLOCKED');
     await signIn();
     assert.equal(await checkState('station_auth'), 'PASS');
-    assert.equal(await checkState('stop_availability'), 'BLOCKED');
+    assert.equal(await checkState('stop_availability'), 'CHƯA XÁC MINH');
     await shot('01-current-connection'); await shot('02-acceptance', '[data-section="acceptance"]'); pass('current resource, school, device and calibration are displayed');
 
     // -- target and wizard ----------------------------------------------------------------------------------------------------------------
@@ -138,6 +138,12 @@ async function main() {
     assert.equal(bindingOnDisk().boundRobotId, f.ROBOT_NEW);
     assert.equal('commissioning' in bindingOnDisk(), false);
     assert.equal(station.calibrationBytes(), calibration);
+    // No STOP was run: the binding is complete anyway, STOP is reported apart and physical execution stays off.
+    assert.equal(await text('[data-section="acceptance"] .setup-row .op-badge'), 'PASS');
+    assert.equal(await checkState('stop_availability'), 'CHƯA XÁC MINH');
+    assert.deepEqual(await page.$$eval('[data-blocker]', (els) => els.map((el) => el.dataset.blocker)), ['stop_not_verified', 'physical_disabled']);
+    assert.equal(await page.$eval(id('enable-physical'), (el) => el.disabled), true);
+    await shot('07b-binding-ready-stop-unverified', '[data-section="acceptance"]'); pass('binding is PASS without any STOP test; STOP unverified; physical off');
     await shot('06-applied', '[data-step="8"]'); await shot('07-bound-to-new'); pass('binding applied from the screen; physical off; calibration unchanged; backup created');
     await click(id('worker-start')); await until(async () => /đang chạy/.test(await text('[data-step="9"]')), 'worker'); await click(id('worker-stop')); await idle();
     pass('simulation worker starts and stops from the screen');

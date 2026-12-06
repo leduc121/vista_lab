@@ -48,6 +48,7 @@ export function setupError(error) {
 }
 
 const BADGE = { PASS: 'ok', FAIL: 'bad', BLOCKED: 'warn' };
+const STATE_TEXT = { UNVERIFIED: 'CHƯA XÁC MINH' };
 const short = (id) => (id ? String(id).slice(0, 8) : '—');
 
 export function robotSetupView({ h, bridge, root, onClose }) {
@@ -85,7 +86,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     box.addEventListener('change', () => { set(box.checked); render(); });
     return h('label', { class: 'setup-tick' }, box, h('span', {}, label));
   };
-  const badge = (state) => h('span', { class: `op-badge ${BADGE[state] || ''}` }, state);
+  const badge = (state) => h('span', { class: `op-badge ${BADGE[state] || ''}` }, STATE_TEXT[state] || state);
   const checks = (list) => h('ul', { class: 'setup-checks' }, list.map((c) => h('li', { 'data-check': c.id }, badge(c.state), h('strong', {}, c.label), h('span', {}, c.detail || ''))));
   const fact = (label, value, id) => h('div', { class: 'setup-fact' }, h('dt', {}, label), h('dd', { 'data-id': id }, value));
   const section = (title, id, ...kids) => h('section', { class: 'setup-section', 'data-section': id }, h('h2', {}, title), ...kids);
@@ -133,7 +134,8 @@ export function robotSetupView({ h, bridge, root, onClose }) {
       fact('Robot Resource', binding.robotId ? `${robot ? `${robot} — ` : ''}${binding.robotId}` : '—', 'robot'),
       fact('School', schoolName(binding.organizationId), 'school'),
       fact('Edge Device', binding.deviceId || '—', 'device'),
-      fact('Trạng thái Station', s.acceptance ? s.acceptance.overall : 'chưa kiểm tra', 'overall'),
+      fact('Station binding', s.acceptance ? s.acceptance.overall : 'chưa kiểm tra', 'overall'),
+      fact('Xác minh STOP', !s.acceptance ? 'chưa kiểm tra' : s.acceptance.stop.state === 'PASS' ? 'Đã quan sát' : 'Chưa xác minh', 'stop'),
       fact('Calibration', calibration.ok ? 'Khớp mã đã ghim' : `LỖI: ${calibration.reason}`, 'calibration'),
       fact('Runtime', runtime.version || runtime.agentDir || '—', 'runtime'),
       fact('Chạy thật', binding.physicalEnabled ? 'Đã commissioning (vẫn cần kiểm tra tư thế)' : 'ĐANG TẮT', 'physical'),
@@ -142,9 +144,18 @@ export function robotSetupView({ h, bridge, root, onClose }) {
 
   function acceptanceSection() {
     return section('D. Trạng thái nghiệm thu', 'acceptance',
-      h('div', { class: 'setup-row' }, button('Kiểm tra lại', () => run('acceptance', refreshAcceptance), { id: 'acceptance' }), s.acceptance ? h('span', {}, 'Tổng thể: ', badge(s.acceptance.overall)) : h('span', {}, 'Đang kiểm tra…')),
+      h('div', { class: 'setup-row' }, button('Kiểm tra lại', () => run('acceptance', refreshAcceptance), { id: 'acceptance' }), s.acceptance ? h('span', {}, 'Station binding: ', badge(s.acceptance.overall)) : h('span', {}, 'Đang kiểm tra…')),
       s.acceptance ? checks(s.acceptance.checks) : '',
-      s.acceptance ? h('p', { class: 'setup-hint' }, s.acceptance.physical.note) : '');
+      s.acceptance ? executionStatus(s.acceptance) : '');
+  }
+
+  function executionStatus({ stop, physical }) {
+    return h('div', { 'data-block': 'physical-status' }, h('h4', {}, 'Chạy thật (tách khỏi trạng thái binding)'),
+      checks([stop]),
+      h('p', { class: 'setup-hint' }, physical.note),
+      physical.blockers.length ? h('div', {}, h('p', {}, 'Cấu hình máy còn thiếu:'), h('ul', {}, physical.blockers.map((b) => h('li', { 'data-blocker': b.code }, b.text))))
+        : h('p', {}, 'Cấu hình máy đã đủ để chạy thật. Các điều kiện từng lần chạy vẫn phải đạt.'),
+      h('p', {}, 'Kiểm ở mỗi lần chạy (màn hình này không kiểm trước được):'), h('ul', {}, physical.perRun.map((text) => h('li', {}, text))));
   }
 
   function targetSection() {
@@ -227,15 +238,14 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   function physicalPanel() {
     const { binding, follower } = s.status;
     if (binding.physicalEnabled) return h('p', { class: 'setup-hint' }, 'Chạy thật: đã commissioning. Mỗi lần chạy vẫn cần kiểm tra tư thế và xác nhận.');
-    const stop = s.acceptance?.checks.find((c) => c.id === 'stop_availability');
     return h('div', { class: 'setup-physical' }, h('h4', {}, 'Chạy thật đang tắt'),
-      h('p', {}, 'Chỉ bật được sau khi STOP đã được quan sát trên binding này (chạy lệnh Follower giả rồi bấm STOP).'),
+      h('p', {}, 'Việc chuyển Resource đã xong mà không cần bước này. Chỉ khi muốn chạy thật: STOP phải được quan sát trên binding này (một lệnh đã duyệt với Follower giả, bấm STOP).'),
       field('Nhập lại serial Follower để bật', s.physical.serial, (v) => { s.physical.serial = v; }, { 'data-id': 'physical-serial' }),
       tick('Chủ sở hữu cho phép commissioning chạy thật cho Resource này', s.physical.ok, (v) => { s.physical.ok = v; }, 'physical-ok'),
       button('Bật chạy thật', () => run('physical', async () => {
         await api.enablePhysical({ confirmSerial: s.physical.serial.trim(), confirmed: true });
         s.physical = { serial: '', ok: false }; await refreshAcceptance();
-      }), { danger: true, disabled: stop?.state !== 'PASS' || !s.physical.ok || s.physical.serial.trim() !== follower.expected, id: 'enable-physical' }));
+      }), { danger: true, disabled: s.acceptance?.stop.state !== 'PASS' || !s.physical.ok || s.physical.serial.trim() !== follower.expected, id: 'enable-physical' }));
   }
 
   function restorePanel() {
