@@ -224,6 +224,10 @@ app.whenReady().then(() => {
   const requireLocalSession = () => {
     if (!config.mock && !client.getSession?.()) throw new Error('Sign in before using the local Edge Runtime.');
   };
+  // D4: every channel that can arm, move or reconfigure the physical robot needs a CURRENTLY verified Operator (robot.control in an active membership of the pinned
+  // school, staff role only), re-asked from the Education API at the moment of the call. A Student session - or Demo mode - is never enough. Fail closed.
+  // Deliberately open: edge:safety-estop, edge:physical-disarm, edge:disconnect, edge:calibration-stop, edge:teleop-disable/estop/disconnect, program:stop, lelab:disarm/stop/hide.
+  const requireOperator = () => operatorAuth.assertAuthorized();
   registerHandle('policy:list', async () => { requireLocalSession(); return edgeSupervisor.request('policy_list'); });
   registerHandle('policy:inspect', async (repositoryId, revision) => { requireLocalSession(); return edgeSupervisor.request('policy_inspect', { repositoryId, revision: revision || 'main' }, 30000); });
   registerHandle('policy:import', async (repositoryId, revision) => {
@@ -382,7 +386,7 @@ app.whenReady().then(() => {
   });
   registerHandle('edge:ports', async () => { requireLocalSession(); return edgeSupervisor.request('ports'); });
   registerHandle('edge:connect', async (selection = {}) => {
-    requireLocalSession();
+    await requireOperator();
     robotStation.assertEdgeMayUseHardware(); // LeLab teleoperation/calibration and the Edge never own the arms at the same time
     if (!selection || typeof selection.port !== 'string' || typeof selection.deviceId !== 'string') throw new Error('Choose a discovered serial port and robot ID.');
     const roles = { 'leader-a': 'leader', 'follower-a': 'follower', 'leader-b': 'leader', 'follower-b': 'follower' };
@@ -411,7 +415,7 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('calibration_profiles', { role });
   });
   registerHandle('edge:calibration-start', async (params = {}) => {
-    requireLocalSession();
+    await requireOperator();
     robotStation.assertEdgeMayUseHardware();
     if (!params || typeof params !== 'object') throw new Error('Calibration selection is invalid.');
     const expectedRole = params.slot?.startsWith?.('leader-') ? 'leader' : params.slot?.startsWith?.('follower-') ? 'follower' : params.role;
@@ -421,14 +425,14 @@ app.whenReady().then(() => {
       confirmed: params.confirmed === true
     }, 5000);
   });
-  registerHandle('edge:calibration-complete-step', async () => { requireLocalSession(); return edgeSupervisor.request('calibration_complete_step'); });
+  registerHandle('edge:calibration-complete-step', async () => { await requireOperator(); return edgeSupervisor.request('calibration_complete_step'); });
   registerHandle('edge:calibration-stop', async () => { requireLocalSession(); return edgeSupervisor.request('calibration_stop', {}, 10000); });
   registerHandle('edge:teleop-status', async () => { requireLocalSession(); return edgeSupervisor.request('teleop_status'); });
   registerHandle('edge:safety-status', async () => { requireLocalSession(); return edgeSupervisor.request('safety_status'); });
   // Physical commissioning (operator arming). Status/arming need the local session; disarming and e-stop are always available.
   registerHandle('edge:physical-status', async () => { requireLocalSession(); return edgeSupervisor.request('physical_status'); });
   registerHandle('edge:physical-arm', async (ttlSeconds, confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     robotStation.assertEdgeMayUseHardware();
     if (confirmed !== true) throw new Error('Arming requires explicit operator confirmation at the robot.');
     const ttl = Number(ttlSeconds);
@@ -439,12 +443,12 @@ app.whenReady().then(() => {
   // A stop request is always safe and must remain available after session expiry.
   registerHandle('edge:safety-estop', async () => edgeSupervisor.request('safety_estop', {}));
   registerHandle('edge:safety-reset', async (confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     if (confirmed !== true) throw new Error('Safety reset requires explicit operator confirmation.');
     return edgeSupervisor.request('safety_reset', { confirmed: true });
   });
   registerHandle('edge:teleop-configure', async (pairId, confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select one of the two fake simulation pairs.');
     if (confirmed !== true) throw new Error('Fake-pair setup requires explicit operator confirmation.');
     return edgeSupervisor.request('teleop_configure', {
@@ -452,12 +456,12 @@ app.whenReady().then(() => {
     });
   });
   registerHandle('edge:teleop-enable', async (pairId, confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select one of the two fake simulation pairs.');
     return edgeSupervisor.request('teleop_enable', { pairId, confirmed: confirmed === true });
   });
   registerHandle('edge:teleop-deadman', async (pairId, held, confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     if (!['pair-a', 'pair-b'].includes(pairId) || typeof held !== 'boolean') throw new Error('Fake pair or deadman state is invalid.');
     return edgeSupervisor.request('teleop_deadman', { pairId, held, confirmed: confirmed === true });
   });
@@ -467,7 +471,7 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('teleop_disable', { pairId });
   });
   registerHandle('edge:teleop-step', async (frame = {}) => {
-    requireLocalSession();
+    await requireOperator();
     if (!frame || !['pair-a', 'pair-b'].includes(frame.pairId)) throw new Error('Select a fake simulation pair.');
     return edgeSupervisor.request('teleop_step', {
       pairId: frame.pairId, leader: frame.leader, sequence: frame.sequence,
@@ -480,7 +484,7 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('teleop_estop', { pairId });
   });
   registerHandle('edge:teleop-reset', async (pairId, confirmed) => {
-    requireLocalSession();
+    await requireOperator();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select a fake simulation pair.');
     return edgeSupervisor.request('teleop_reset', { pairId, confirmed: confirmed === true });
   });
@@ -710,6 +714,7 @@ app.whenReady().then(() => {
   registerHandle('iot:status', iotProvisioningStatus);
   registerHandle('iot:runtime-connect', async (request) => {
     // Explicit, per-connection opt-in. Deny by default: operator policy (env) + local session + confirmation + credentials.
+    await requireOperator();
     const before = await iotProvisioningStatus();
     assertMayConnect({ envEnabled: process.env.VISTA_IOT_ENABLED === 'true', confirmed: request?.confirmed === true,
       certificateReady: before.certificateReady, localSession: (() => { try { requireLocalSession(); return true; } catch { return false; } })() });
