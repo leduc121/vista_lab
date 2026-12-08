@@ -115,5 +115,8 @@ test('the iot runtime connect handler and the program/LeLab channels keep their 
   assert.match(handler('iot:runtime-connect'), /await requireOperator\(\)/);
   for (const name of ['program:list', 'program:preflight', 'program:start', 'lelab:arm', 'lelab:start']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, name);
   for (const name of ['program:stop', 'lelab:stop', 'lelab:disarm', 'edge:safety-estop', 'edge:physical-disarm']) assert.doesNotMatch(handler(name), /requireOperator|assertAuthorized|requireLocalSession/, `${name} must never be blockable`);
-  assert.equal((main.match(/requireOperator\(\)/g) || []).length, PRIVILEGED.length + 1, '10 channels + iot connect');
+  // DSK-1 added the control-CONFIGURATION channels (they choose the runtime executable/profile, the IoT credential files and the Leader/Follower serials and calibration the Station uses).
+  const CONFIGURATION = ['runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
+  for (const name of CONFIGURATION) assert.match(handler(name), /await requireOperator\(\)/, name);
+  assert.equal((main.match(/requireOperator\(\)/g) || []).length, PRIVILEGED.length + 1 + CONFIGURATION.length, '10 channels + iot connect + 7 configuration channels (exact count: no gate may disappear or appear unnoticed)');
 });

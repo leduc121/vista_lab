@@ -26,6 +26,8 @@ const { StationBinding } = require('./station-binding');
 const { registerRobotSetup, stationBusyReason } = require('./robot-setup');
 const { SimWorker, installedPaths } = require('./sim-worker');
 const { createAssignmentDeepLinkQueue } = require('./assignment-deep-link');
+const { loadBuildInfo, windowTitle } = require('./build-info');
+const buildInfo = loadBuildInfo(__dirname, require('./package.json').version);
 const { readEnvironmentConfig, withEnvironmentConfig } = require('./environment-config');
 
 const defaults = {
@@ -204,6 +206,7 @@ app.whenReady().then(() => {
   edgeSupervisor.start();
 
   registerHandle('cfg:get', () => ({
+    build: buildInfo,
     mock: config.mock,
     fakeRobot: true,
     hardwareEnabled: false,
@@ -257,17 +260,19 @@ app.whenReady().then(() => {
   };
   registerHandle('edge:diagnostics', async () => { requireLocalSession(); return edgeSupervisor.diagnostics(); });
   registerHandle('runtime:select-python', async () => {
+    await requireOperator();   // DSK-1: it chooses the executable the robotics runtime is launched with
     const result = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'], title: 'Select isolated Python 3.12 robotics environment executable' });
     if (!result.canceled && result.filePaths?.[0]) config.roboticsPython = result.filePaths[0];
     return { roboticsPython: config.roboticsPython };
   });
   registerHandle('runtime:select-source', async () => {
+    await requireOperator();
     const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'], title: 'Select VISTA Edge source root (contains edge/runtime.py)' });
     if (!result.canceled && result.filePaths?.[0]) config.roboticsSource = result.filePaths[0];
     return { roboticsSource: config.roboticsSource };
   });
   registerHandle('runtime:profile', async (profile) => {
-    requireLocalSession();
+    await requireOperator();   // DSK-1: switching to the robotics profile loads the hardware-capable runtime (an Operator has no Student session, so this replaces the local-session check)
     if (!['simulation', 'robotics'].includes(profile)) throw new Error('Choose simulation or robotics runtime profile.');
     const runtimeCheck = await edgeSupervisor.diagnostics();
     if (Object.values(runtimeCheck.status?.arms || {}).some((arm) => arm?.connected) || runtimeCheck.status?.safety?.state === 'EXECUTING') throw new Error('Runtime profile cannot change while an arm is connected or execution is active. Disconnect and stop first.');
@@ -554,19 +559,22 @@ app.whenReady().then(() => {
   const onboardingEnv = () => ({ pairFile: pairConfigPath, devicesFile: devicesConfigPath, calibrationRoot, python: lelabPython, guardDir: guardDirRun });
   const resetPair = () => { robotStation.pair = null; robotStation.pairError = null; };
   registerHandle('onboarding:status', () => onboarding.onboardingStatus(onboardingEnv()));
-  registerHandle('onboarding:save-devices', (req) => {
+  registerHandle('onboarding:save-devices', async (req) => {
+    await requireOperator();   // DSK-1: assigns the Leader/Follower serials the Station controls
     const adapters = onboarding.discoverAdapters().adapters;
     const result = onboarding.saveDevicesConfig(devicesConfigPath, { leaderSerial: req?.leaderSerial, followerSerial: req?.followerSerial, calibrationRoot, organizationId: req?.organizationId, roleCodes: req?.roleCodes, adapters }, { replace: req?.replace === true });
     resetPair(); stationLog({ event: 'onboarding_devices_saved' }); return result;
   });
-  registerHandle('onboarding:import-calibration', (req) => {
+  registerHandle('onboarding:import-calibration', async (req) => {
+    await requireOperator();
     const st = onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
     const serial = req?.role === 'leader' ? st.leader.usbSerial : req?.role === 'follower' ? st.follower.usbSerial : null;
     if (!serial) throw new Error('role_invalid');
     const result = onboarding.importCalibration({ src: req?.sourcePath, role: req.role, serial, root: calibrationRoot });
     stationLog({ event: 'onboarding_calibration_imported', role: req.role }); return result;
   });
-  registerHandle('onboarding:finalize', (req) => {
+  registerHandle('onboarding:finalize', async (req) => {
+    await requireOperator();
     if (req?.confirmed !== true) throw new Error('confirmation_required');
     const result = onboarding.finalizePair(pairConfigPath, devicesConfigPath, { leaderConfig: req?.leaderConfig, followerConfig: req?.followerConfig }, { replace: req?.replace === true });
     resetPair(); stationLog({ event: 'onboarding_pair_finalized' }); return result;
@@ -735,6 +743,7 @@ app.whenReady().then(() => {
     return iotProvisioningStatus();
   });
   registerHandle('iot:select-file', async (kind) => {
+    await requireOperator();   // DSK-1: credential paths for the IoT connection are control configuration
     const key = { ca: 'caPath', certificate: 'certificatePath', privateKey: 'privateKeyPath' }[kind];
     if (!key) throw new Error('Select a supported certificate file role.');
     const result = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'], title: 'Select externally provisioned AWS IoT credential' });
@@ -875,7 +884,7 @@ app.whenReady().then(() => {
 
   mainWindow = new BrowserWindow({
     width: 1320, height: 860, minWidth: 980, minHeight: 680,
-    title: 'VISTA Lab Station',
+    title: windowTitle(buildInfo),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true
@@ -886,6 +895,7 @@ app.whenReady().then(() => {
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://' + path.join(__dirname, 'renderer', 'index.html'))) event.preventDefault();
   });
+  mainWindow.on('page-title-updated', (event) => event.preventDefault());   // the title names the build (version + commit); the page may not replace it
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html')).then(() => assignmentDeepLinks.setReady());
 });
 
