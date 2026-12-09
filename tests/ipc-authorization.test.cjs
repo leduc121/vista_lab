@@ -23,8 +23,10 @@ const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon',
 const OPERATOR = ['edge:connect', 'edge:calibration-start', 'edge:calibration-complete-step', 'edge:physical-arm', 'edge:safety-reset', 'edge:teleop-configure', 'edge:teleop-enable',
   'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start',
   'iot:runtime-connect', 'runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
-const EMERGENCY_OPEN = ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout'];
-const STOP_LOCAL_SESSION = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect', 'iot:runtime-disconnect'];
+// SEC-1 (F-D): the five edge stop/disconnect channels need NO session at all (before, they asked for a Student/local session, so an Operator-only station could not call them).
+const OPERATOR_STOPS = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect'];
+const EMERGENCY_OPEN = ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout', ...OPERATOR_STOPS];
+const STOP_LOCAL_SESSION = ['iot:runtime-disconnect'];   // MQTT only, not a robot stop: unchanged
 const OPERATOR_SESSION_CHECK = ['lelab:bounds', 'operator:login'];   // own check inside the handler
 // Reading, simulation-only (MuJoCo / fake:// ports), Student LMS, local data, provisioning. None of them reaches a motor; see HARDWARE_CALLS below.
 const NO_MOTOR = ['cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge:ports', 'edge:joint-state', 'edge:calibration-status', 'edge:calibration-profiles', 'edge:teleop-status',
@@ -77,7 +79,7 @@ test('stop and disarm paths are not Operator-gated and never ask for a sign-in f
     assert.doesNotMatch(body, GATE, `${ch} must stay available without an Operator`);
     assert.doesNotMatch(body, /isAuthorized\(\)/, `${ch}`);
   }
-  for (const ch of ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout']) assert.doesNotMatch(handlers.get(ch), /requireLocalSession\(\)/, `${ch}: not even a local session is needed`);
+  for (const ch of ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout', ...OPERATOR_STOPS]) assert.doesNotMatch(handlers.get(ch), /requireLocalSession\(\)/, `${ch}: not even a local session is needed`);
 });
 
 test('outside the OPERATOR channels no handler can connect, arm, move or start a program', () => {
@@ -97,7 +99,7 @@ test('Robot Setup channels never arm or move anything; the ones that change the 
 
 // ---- behaviour: real handler source, real OperatorAuth, fake API --------------------------------------------------------------------------------------
 const member = (roleCode, codes = ['robot.control'], status = 'active', org = ORG) => ({ memberships: [{ membershipId: 'm', organizationId: org, roleCode, status, permissionCodes: codes }] });
-function station({ localSession = true, perms, mock = false, expiresIn = 3600, now = () => Date.now(), api = 'up' } = {}) {
+function station({ localSession = true, perms, mock = false, expiresIn = 3600, now = () => Date.now(), api = 'up', record = false } = {}) {
   const state = { perms, api, calls: [], token: 'jwt' };
   const fetchImpl = async (url, init = {}) => {
     const res = (status, b) => ({ ok: status < 300, status, json: async () => b });
@@ -110,11 +112,11 @@ function station({ localSession = true, perms, mock = false, expiresIn = 3600, n
   const trap = (name) => new Proxy({}, { get: (_t, prop) => (...args) => { reached.push(`${name}.${String(prop)}`); throw new Error(`REACHED:${name}.${String(prop)}`); } });
   const scope = { registerHandle: (channel, fn) => scope.map.set(channel, fn), map: new Map(), operatorAuth, config: { mock }, reached,
     client: { getSession: () => (localSession ? { user: { id: 'student' } } : null) },
-    robotStation: Object.assign(trap('robotStation'), { assertEdgeMayUseHardware() {} }), edgeSupervisor: trap('edgeSupervisor'), programs: trap('programs'),
+    robotStation: Object.assign(trap('robotStation'), { assertEdgeMayUseHardware() {} }), edgeSupervisor: record ? { request: async (method, params) => { state.calls.push({ method, params }); return { ok: true }; } } : trap('edgeSupervisor'), programs: trap('programs'),
     dialog: trap('dialog'), onboarding: trap('onboarding'), fs: trap('fs'), calls: state.calls };
   const defs = (name) => { const i = MAIN.indexOf(`const ${name} =`); assert.ok(i > 0, name); const first = MAIN.indexOf('\n', i); return /\{$/.test(MAIN.slice(i, first)) ? MAIN.slice(i, MAIN.indexOf('\n  };', i) + 5) : MAIN.slice(i, first); };
   const names = Object.keys(scope);
-  const body = [defs('requireLocalSession'), defs('requireOperator'), ...OPERATOR.filter((c) => !['lelab:show'].includes(c)).map((c) => handlers.get(c))].join('\n');
+  const body = [defs('requireLocalSession'), defs('requireOperator'), ...OPERATOR.filter((c) => !['lelab:show'].includes(c)).map((c) => handlers.get(c)), ...OPERATOR_STOPS.map((c) => handlers.get(c))].join('\n');
   // The handlers close over names that only exist inside Electron's ready callback; anything not injected is a ReferenceError, which also proves the gate came first.
   new Function(...names, body)(...names.map((n) => scope[n]));
   return { map: scope.map, operatorAuth, state, reached };
@@ -286,4 +288,40 @@ test('program execution: a physical run needs a fresh pose preflight, the commis
   assert.throws(() => run.start(ID), /support_not_confirmed/);
   run.start(ID, { supported: true });
   assert.ok(spawned.at(-1).args.includes('--confirm-physical'));
+});
+
+// ---- SEC-1 / F-D: the stop channels are callable by an Operator-only station, with no session, with an expired token, with the API down -------------------------
+const STOP_ARGS = { 'edge:disconnect': [{ slot: 'follower-a' }], 'edge:calibration-stop': [], 'edge:teleop-disable': ['pair-a'], 'edge:teleop-estop': ['pair-a'], 'edge:teleop-disconnect': ['pair-a'] };
+const STOP_METHODS = { 'edge:disconnect': 'disconnect', 'edge:calibration-stop': 'calibration_stop', 'edge:teleop-disable': 'teleop_disable', 'edge:teleop-estop': 'teleop_estop', 'edge:teleop-disconnect': 'teleop_disconnect' };
+
+test('F-D: every edge stop/disconnect channel works with no session at all, for an Operator-only station, after the Operator token expired, with the API down and after revocation', async () => {
+  const scenarios = [
+    ['nobody signed in', () => station({ localSession: false, perms: member('student'), record: true })],
+    ['Demo mode', () => station({ localSession: false, mock: true, perms: member('student'), record: true })],
+    ['Student session only', () => station({ localSession: true, perms: member('student'), record: true })],
+    ['Operator only (no Student/local session)', async () => { const s = station({ localSession: false, perms: member('instructor'), record: true }); await s.operatorAuth.login({ email: 'o@s.test', password: 'pw' }); return s; }],
+    ['Operator whose token expired', async () => { let clock = 1_000_000; const s = station({ localSession: false, perms: member('instructor'), expiresIn: 60, now: () => clock, record: true }); await s.operatorAuth.login({ email: 'o@s.test', password: 'pw' }); clock += 61_000; return s; }],
+    ['Operator, API unreachable', async () => { const s = station({ localSession: false, perms: member('instructor'), record: true }); await s.operatorAuth.login({ email: 'o@s.test', password: 'pw' }); s.state.api = 'down'; return s; }],
+    ['Operator revoked', async () => { const s = station({ localSession: false, perms: member('instructor'), record: true }); await s.operatorAuth.login({ email: 'o@s.test', password: 'pw' }); s.state.perms = member('instructor', []); return s; }],
+  ];
+  for (const [label, make] of scenarios) {
+    const s = await make();
+    for (const ch of OPERATOR_STOPS) {
+      s.state.calls.length = 0;
+      await assert.doesNotReject(s.map.get(ch)(...STOP_ARGS[ch]), `${ch} blocked: ${label}`);
+      // exactly one call to the edge, and it is the stop/disconnect method itself: nothing that connects, arms, starts or moves rides along
+      assert.deepEqual(s.state.calls.map((c) => c.method), [STOP_METHODS[ch]], `${ch}: ${label}`);
+    }
+    // the same station still cannot connect / arm / start: opening the stops did not open anything else
+    if (label !== 'Operator only (no Student/local session)') for (const ch of ['edge:connect', 'edge:physical-arm', 'program:start', 'lelab:arm']) await assert.rejects(s.map.get(ch)(...(ARGS[ch] || [])), /operator_required|not defined|ReferenceError/, `${ch}: ${label}`);
+  }
+});
+
+test('F-D: the stop channels carry no gate in the source and call only the stop/disconnect method', () => {
+  for (const ch of OPERATOR_STOPS) {
+    const body = handlers.get(ch);
+    assert.doesNotMatch(body, /requireLocalSession|requireOperator|assertAuthorized|isAuthorized|client\.getSession/, ch);
+    const calls = [...body.matchAll(/request\('([a-z_]+)'/g)].map((m) => m[1]);
+    assert.deepEqual(calls, [STOP_METHODS[ch]], `${ch} may only request its own stop method`);
+  }
 });

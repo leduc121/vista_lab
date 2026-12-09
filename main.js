@@ -229,7 +229,8 @@ app.whenReady().then(() => {
   };
   // D4: every channel that can arm, move or reconfigure the physical robot needs a CURRENTLY verified Operator (robot.control in an active membership of the pinned
   // school, staff role only), re-asked from the Education API at the moment of the call. A Student session - or Demo mode - is never enough. Fail closed.
-  // Deliberately open: edge:safety-estop, edge:physical-disarm, edge:disconnect, edge:calibration-stop, edge:teleop-disable/estop/disconnect, program:stop, lelab:disarm/stop/hide.
+  // Deliberately open (SEC-1: NO session of any kind, not even a local/Student one, and no Operator token that could expire): edge:safety-estop, edge:physical-disarm, edge:disconnect,
+  // edge:calibration-stop, edge:teleop-disable/estop/disconnect, program:stop, lelab:disarm/stop/hide. Each only releases, disables, disconnects or latches the E-stop; none can connect, arm, start or move.
   const requireOperator = () => operatorAuth.assertAuthorized();
   registerHandle('policy:list', async () => { requireLocalSession(); return edgeSupervisor.request('policy_list'); });
   registerHandle('policy:inspect', async (repositoryId, revision) => { requireLocalSession(); return edgeSupervisor.request('policy_inspect', { repositoryId, revision: revision || 'main' }, 30000); });
@@ -400,7 +401,6 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('connect', { ...selection, slot, role: roles[slot], mode: 'PHYSICAL ROBOT READ ONLY', confirmed: selection.confirmed === true }, 15000);
   });
   registerHandle('edge:disconnect', async (selection) => {
-    requireLocalSession();
     if (typeof selection === 'string') selection = { role: selection };
     if (selection && typeof selection !== 'object') throw new Error('Select one arm slot to disconnect.');
     const slots = ['leader-a', 'follower-a', 'leader-b', 'follower-b'];
@@ -431,7 +431,7 @@ app.whenReady().then(() => {
     }, 5000);
   });
   registerHandle('edge:calibration-complete-step', async () => { await requireOperator(); return edgeSupervisor.request('calibration_complete_step'); });
-  registerHandle('edge:calibration-stop', async () => { requireLocalSession(); return edgeSupervisor.request('calibration_stop', {}, 10000); });
+  registerHandle('edge:calibration-stop', async () => { return edgeSupervisor.request('calibration_stop', {}, 10000); });
   registerHandle('edge:teleop-status', async () => { requireLocalSession(); return edgeSupervisor.request('teleop_status'); });
   registerHandle('edge:safety-status', async () => { requireLocalSession(); return edgeSupervisor.request('safety_status'); });
   // Physical commissioning (operator arming). Status/arming need the local session; disarming and e-stop are always available.
@@ -471,7 +471,6 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('teleop_deadman', { pairId, held, confirmed: confirmed === true });
   });
   registerHandle('edge:teleop-disable', async (pairId) => {
-    requireLocalSession();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select one of the two fake simulation pairs.');
     return edgeSupervisor.request('teleop_disable', { pairId });
   });
@@ -484,7 +483,6 @@ app.whenReady().then(() => {
     }, 1000);
   });
   registerHandle('edge:teleop-estop', async (pairId) => {
-    requireLocalSession();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select a fake simulation pair.');
     return edgeSupervisor.request('teleop_estop', { pairId });
   });
@@ -494,7 +492,6 @@ app.whenReady().then(() => {
     return edgeSupervisor.request('teleop_reset', { pairId, confirmed: confirmed === true });
   });
   registerHandle('edge:teleop-disconnect', async (pairId) => {
-    requireLocalSession();
     if (!['pair-a', 'pair-b'].includes(pairId)) throw new Error('Select a fake simulation pair.');
     return edgeSupervisor.request('teleop_disconnect', { pairId });
   });
@@ -642,14 +639,23 @@ app.whenReady().then(() => {
   registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
   registerHandle('program:recording', () => (programs ? programs.recording() : { id: null, samples: [], truncated: false }));
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
-  registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); return programs ? programs.list() : []; });
+  // SEC-1 (F-A): Operator school == pinned Station school == Edge Identity school (asked of the backend) == bound Robot Resource; else nothing is listed, checked or started
+  // (called right AFTER the Operator gate, which has just re-verified the Operator against the Education API)
+  const requireStationConsistent = async () => {
+    const check = await binding.reconcile({ operatorOrganizationId: operatorAuth.verified?.organizationId });
+    if (!check.ok) throw new Error(`station_inconsistent:${check.reason}`);
+    return check;
+  };
+  registerHandle('program:list', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return programs ? programs.list() : []; });
   registerHandle('program:preflight', async () => {
     await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
     if (!programs) throw new Error('program_execution_disabled');
     return programs.preflight();
   });
   registerHandle('program:start', async (id, confirmed, supported) => {
     await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
     if (!programs) throw new Error('program_execution_disabled');
     if (confirmed !== true) throw new Error('Cần người vận hành xác nhận rõ ràng trước khi chạy chương trình.');
     robotStation.disarmHardware();                  // a teleoperation permission never carries over into a program run

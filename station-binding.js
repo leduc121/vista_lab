@@ -137,6 +137,30 @@ class StationBinding {
     return !bound || robotId === bound;
   }
 
+  /**
+   * SEC-1 (F-A): before an Operator lists, preflights or starts a program, the school of the Edge Identity (asked of the BACKEND with that
+   * identity's own key: /devices/me), the school pinned for this Station, the school the Operator was verified in and the Robot Resource bound
+   * here must be one and the same. Nothing is taken from a local file alone, and any doubt (no identity, no pin, server unreachable, rejected,
+   * unbound device) fails closed: an unpinned station never picks a school for itself. Returns { ok, reason } and never any secret.
+   */
+  async reconcile({ operatorOrganizationId } = {}) {
+    const fail = (reason) => { this.log({ event: 'station_reconcile_denied', reason }); return { ok: false, reason }; };
+    const now = this._configuration(this.configDir);
+    if (!now.organizationId) return fail('station_school_not_pinned');
+    if (!now.identity || !now.deviceId) return fail('edge_identity_missing');
+    if (!operatorOrganizationId) return fail('operator_school_unknown');
+    if (operatorOrganizationId !== now.organizationId) return fail('operator_wrong_school');
+    let session;
+    try { session = await this.api.deviceSession(now.identity); } catch { session = { state: 'unreachable' }; }
+    if (session.state === 'unreachable') return fail('edge_identity_unverifiable');
+    if (session.state !== 'active' || !session.device) return fail('edge_identity_rejected');
+    if (session.device.id && session.device.id !== now.deviceId) return fail('edge_identity_mismatch');
+    if (session.device.organizationId !== now.organizationId) return fail('edge_identity_wrong_school');
+    if (!session.device.robotId) return fail('edge_identity_not_bound_to_resource');
+    if (now.robotId && session.device.robotId !== now.robotId) return fail('edge_identity_wrong_resource');
+    return { ok: true, organizationId: now.organizationId, robotId: session.device.robotId };
+  }
+
   async acceptance() {
     const now = this._configuration(this.configDir), view = this.current(), calibration = calibrationState(now.pair, now.record);
     const serial = now.followerSerial, present = view.follower.present;

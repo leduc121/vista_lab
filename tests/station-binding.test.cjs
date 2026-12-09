@@ -345,3 +345,85 @@ test('binding code has no motor, serial-port or shell access', () => {
     assert.doesNotMatch(source, /child_process|serialport|lerobot|\/dev\/tty|move-arm|start-calibration|robot_execution/, name);
   }
 });
+
+// ---- SEC-1 / F-A: the Edge Identity's school, the Station's pinned school, the Operator's school and the bound Resource must agree (asked of the backend) ------------
+const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+function reconcileRig(t) {
+  const logs = [];
+  const r = rig(t, {});
+  const binding = r.make({ log: (e) => logs.push(e) });
+  const pin = (organizationId) => { const file = path.join(r.station.configDir, 'so101-pair.json'); const j = JSON.parse(fs.readFileSync(file, 'utf8')); if (organizationId === null) delete j.operatorOrganizationId; else j.operatorOrganizationId = organizationId; fs.writeFileSync(file, JSON.stringify(j)); };
+  return { ...r, binding, logs, pin, device: () => r.backend.devices.get(f.DEVICE_OLD) };
+}
+const reason = async (r, org) => (await r.binding.reconcile({ operatorOrganizationId: org })).reason;
+
+test('F-A: device, pinned school, Operator school and bound Resource agree: allowed', async (t) => {
+  const r = reconcileRig(t);
+  assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: true, organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+});
+
+test('F-A: Device of school A with an Operator of school B is denied', async (t) => {
+  const r = reconcileRig(t);
+  assert.equal(await reason(r, f.ORG_NEW), 'operator_wrong_school');
+});
+
+test('F-A: Device of school A with a Station pinned to school B is denied (the school comes from the backend, not from the local pin)', async (t) => {
+  const r = reconcileRig(t);
+  r.pin(f.ORG_NEW);
+  assert.equal(await reason(r, f.ORG_NEW), 'edge_identity_wrong_school');
+});
+
+test('F-A: a revoked / suspended Edge Identity is denied', async (t) => {
+  const r = reconcileRig(t);
+  for (const status of ['suspended', 'revoked']) { r.device().status = status; assert.equal(await reason(r, f.ORG_OLD), 'edge_identity_rejected', status); }
+});
+
+test('F-A: an identity the backend cannot be asked about fails closed, and so does a missing identity or an API that is down', async (t) => {
+  const r = reconcileRig(t);
+  const down = r.make({ api: { deviceSession: async () => ({ state: 'unreachable' }) } });
+  assert.equal((await down.reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_unverifiable');
+  const throws = r.make({ api: { deviceSession: async () => { throw new Error('boom'); } } });
+  assert.equal((await throws.reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_unverifiable');
+  fs.rmSync(path.join(r.station.configDir, 'edge-identity.json'), { force: true });
+  const execution = JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'execution.json'), 'utf8'));
+  fs.rmSync(execution.identity, { force: true });
+  assert.equal(await reason(r, f.ORG_OLD), 'edge_identity_missing');
+});
+
+test('F-A: a Station with no pinned school never picks one for itself, and an Operator with no verified school is denied', async (t) => {
+  const r = reconcileRig(t);
+  assert.equal(await reason(r, null), 'operator_school_unknown');
+  assert.equal(await reason(r, undefined), 'operator_school_unknown');
+  r.pin(null);
+  for (const org of [f.ORG_OLD, f.ORG_NEW, null]) assert.equal(await reason(r, org), 'station_school_not_pinned');
+});
+
+test('F-A: a device not bound to any Robot Resource, or bound to a different one, is denied', async (t) => {
+  const r = reconcileRig(t);
+  r.device().robotId = null;
+  assert.equal(await reason(r, f.ORG_OLD), 'edge_identity_not_bound_to_resource');
+  r.device().robotId = f.ROBOT_NEW;
+  assert.equal(await reason(r, f.ORG_OLD), 'edge_identity_wrong_resource');
+});
+
+test('F-A: nothing is cached between calls (a device revoked after one good check is refused at the next) and the log never carries a secret', async (t) => {
+  const r = reconcileRig(t);
+  assert.equal((await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD })).ok, true);
+  r.device().status = 'revoked';
+  assert.equal((await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD })).ok, false);
+  await reason(r, f.ORG_NEW);
+  const text = JSON.stringify(r.logs);
+  assert.match(text, /station_reconcile_denied/);
+  assert.doesNotMatch(text, /PRIVATE KEY|privateKey|token|vd1\./i);
+});
+
+test('F-A: the Operator-facing program channels reconcile AFTER the Operator gate; there is no other way to list, check or start a program', () => {
+  for (const ch of ['program:list', 'program:preflight', 'program:start']) {
+    const i = mainSource.indexOf(`registerHandle('${ch}'`); assert.ok(i > 0, ch);
+    const body = mainSource.slice(i, mainSource.indexOf('\n  registerHandle(', i + 10));
+    assert.ok(body.indexOf('operatorAuth.assertAuthorized()') > -1 && body.indexOf('requireStationConsistent()') > body.indexOf('operatorAuth.assertAuthorized()'), `${ch}: Operator gate, then reconcile`);
+    if (ch === 'program:start') assert.ok(body.indexOf('requireStationConsistent()') < body.indexOf('programs.start('), 'reconcile before start');
+  }
+  // switching the Station's school drops the Operator, so no old school carries over
+  assert.match(mainSource, /afterSwitch:[^\n]*\n?[^\n]*operatorAuth\.logout\(\)/);
+});
