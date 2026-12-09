@@ -79,8 +79,8 @@ function physicalState(now, enabled, overall) {
 }
 
 class StationBinding {
-  constructor({ configDir, api, discover, busyReason = () => null, env = process.env, writeFile = atomicWrite, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { configDir, api, discover, busyReason, env, writeFile, now, log });
+  constructor({ configDir, api, discover, busyReason = () => null, env = process.env, writeFile = atomicWrite, now = () => Date.now(), log = () => {}, pinnedOrganization = null }) {
+    Object.assign(this, { configDir, api, discover, busyReason, env, writeFile, now, log, pinnedOrganization });
     this.sessionCheck = null; this.working = false;
   }
 
@@ -146,13 +146,16 @@ class StationBinding {
   async reconcile({ operatorOrganizationId } = {}) {
     const fail = (reason) => { this.log({ event: 'station_reconcile_denied', reason }); return { ok: false, reason }; };
     const now = this._configuration(this.configDir);
+    // P2-3: the school is read from the SAME source the Operator login uses (a finalized so101-pair.json, else the so101-devices.json of a Station that has just been onboarded),
+    // so a freshly onboarded Station is not logged in for one school and pinned to none. Nothing is assumed: no pin from either file = denied.
+    if (this.pinnedOrganization) { try { now.organizationId = this.pinnedOrganization() || null; } catch { now.organizationId = null; } }
     if (!now.organizationId) return fail('station_school_not_pinned');
     if (!now.identity || !now.deviceId) return fail('edge_identity_missing');
     if (!operatorOrganizationId) return fail('operator_school_unknown');
     if (operatorOrganizationId !== now.organizationId) return fail('operator_wrong_school');
     let session;
     try { session = await this.api.deviceSession(now.identity); } catch { session = { state: 'unreachable' }; }
-    if (session.state === 'unreachable') return fail('edge_identity_unverifiable');
+    if (session.state === 'unreachable') return fail(session.reason === 'rate_limited' ? 'edge_identity_rate_limited' : 'edge_identity_unverifiable');
     if (session.state !== 'active' || !session.device) return fail('edge_identity_rejected');
     if (session.device.id && session.device.id !== now.deviceId) return fail('edge_identity_mismatch');
     if (session.device.organizationId !== now.organizationId) return fail('edge_identity_wrong_school');
@@ -164,7 +167,7 @@ class StationBinding {
   async acceptance() {
     const now = this._configuration(this.configDir), view = this.current(), calibration = calibrationState(now.pair, now.record);
     const serial = now.followerSerial, present = view.follower.present;
-    const session = now.identity ? await this.api.deviceSession(now.identity) : { state: 'missing' };
+    const session = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'missing' };
     const sessionState = { active: ['PASS', 'Máy chủ chấp nhận Edge Device'], inactive: ['FAIL', 'Máy chủ từ chối Edge Device (tạm ngưng, thu hồi hoặc sai khóa)'],
       unreachable: ['BLOCKED', 'Không liên lạc được máy chủ'], missing: ['FAIL', 'Chưa có danh tính Edge Device'] }[session.state];
     const checks = [
@@ -224,7 +227,7 @@ class StationBinding {
   }
 
   async _verifyIdentity(identity, organizationId, robotId) {
-    const session = await this.api.deviceSession(identity);
+    const session = await this.api.deviceSession(identity, { fresh: true });
     if (session.state !== 'active') return { state: session.state === 'unreachable' ? 'BLOCKED' : 'FAIL', detail: session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected' };
     if (session.device.organizationId !== organizationId) return { state: 'FAIL', detail: 'edge_identity_wrong_school' };
     if (session.device.robotId && session.device.robotId !== robotId) return { state: 'FAIL', detail: 'edge_identity_wrong_resource' };
@@ -267,7 +270,7 @@ class StationBinding {
   async checkSessions() {
     const now = this._configuration(this.configDir);
     let pending = 'unknown', count = 0;
-    const session = now.identity ? await this.api.deviceSession(now.identity) : { state: 'missing' };
+    const session = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'missing' };
     if (session.state === 'active') {
       try { count = (await session.pending()).filter((e) => !e.robotId || e.robotId === now.robotId).length; pending = count ? 'some' : 'none'; } catch { /* stays unknown */ }
     }
@@ -337,7 +340,7 @@ class StationBinding {
     } catch (error) { add('new_identity', 'Edge identity mới hợp lệ', false, error.message); }
 
     const labSession = await this._labSession(now);
-    const old = now.identity ? await this.api.deviceSession(now.identity) : { state: 'inactive' };
+    const old = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'inactive' };
     let pending = 'unknown';
     const cached = this.sessionCheck;
     if (cached && cached.deviceId === now.deviceId && this.now() - cached.at <= SESSION_CHECK_VALID_MS) pending = cached.pending;
@@ -458,14 +461,14 @@ class StationBinding {
       if (!calibration.ok || (recordFile(target.execution) && !target.record)) throw new Error(calibration.reason || 'commissioning_missing');
       if (!target.identity) throw new Error('edge_identity_missing');
       if (now.identity && now.deviceId !== target.deviceId) {
-        const session = await this.api.deviceSession(now.identity);
+        const session = await this.api.deviceSession(now.identity, { fresh: true });
         if (session.state === 'active') throw new Error('new_device_still_active');
         if (session.state === 'unreachable' && acknowledgeUnverified !== true) throw new Error('new_device_unverified');
       }
       if (await this.busyReason()) throw new Error('station_busy');
       this._switch(this._backup(), profile);
       this.sessionCheck = null;
-      const restored = await this.api.deviceSession(target.identity);
+      const restored = await this.api.deviceSession(target.identity, { fresh: true });
       this.log({ event: 'setup_binding_restored', profile });
       return { profile, deviceState: restored.state };
     });

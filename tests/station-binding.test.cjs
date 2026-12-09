@@ -427,3 +427,48 @@ test('F-A: the Operator-facing program channels reconcile AFTER the Operator gat
   // switching the Station's school drops the Operator, so no old school carries over
   assert.match(mainSource, /afterSwitch:[^\n]*\n?[^\n]*operatorAuth\.logout\(\)/);
 });
+
+// ---- Desktop acceptance closure: P2-3 (one source for the pinned school) and P2-4 (reconcile no longer spends the device's authentications) -------------------------
+test('P2-3: the school comes from the same source as the Operator login; a just-onboarded Station (devices file only) is reconciled, nothing is assumed when there is no pin', async (t) => {
+  const r = reconcileRig(t);
+  r.pin(null);                                                                              // no so101-pair.json pin (a Station that has only so101-devices.json)
+  const fromDevices = (value) => r.make({ pinnedOrganization: value });
+  assert.equal((await fromDevices(() => f.ORG_OLD).reconcile({ operatorOrganizationId: f.ORG_OLD })).ok, true);
+  assert.equal((await fromDevices(() => null).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'station_school_not_pinned');
+  assert.equal((await fromDevices(() => { throw new Error('devices_config_corrupt'); }).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'station_school_not_pinned');
+  assert.equal((await fromDevices(() => f.ORG_NEW).reconcile({ operatorOrganizationId: f.ORG_NEW })).reason, 'edge_identity_wrong_school');     // the backend still decides the device's school
+  assert.equal((await fromDevices(() => f.ORG_OLD).reconcile({ operatorOrganizationId: f.ORG_NEW })).reason, 'operator_wrong_school');
+  assert.match(mainSource, /pinnedOrganization: \(\) => loadStationPair\(\)\.operatorOrganizationId/);   // main.js wires the Operator login's own source
+});
+
+function countingApi(r, over = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push(`${init?.method || 'GET'} ${url.replace(f.API, '')}`); return over.fetch ? over.fetch(url, init, r.station.backend.fetchImpl) : r.station.backend.fetchImpl(url, init); };
+  let clock = Date.parse('2026-12-09T08:00:00Z');
+  const api = new StationApi({ getConfig: () => ({ educationApi: f.API, supabaseUrl: f.SUPABASE, supabaseAnonKey: 'anon' }), fetchImpl, now: () => clock });
+  return { api, calls, advance: (ms) => { clock += ms; }, identity: JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'execution.json'), 'utf8')).identity, 'utf8')) };
+}
+const authCalls = (calls) => calls.filter((c) => /auth\/(challenge|token)/.test(c)).length;
+
+test('P2-4: thirty guarded calls authenticate the device once; /devices/me is still asked every time, so a revoked device is refused at the very next call', async (t) => {
+  const r = reconcileRig(t); const c = countingApi(r);
+  for (let i = 0; i < 30; i += 1) assert.equal((await c.api.deviceSession(c.identity)).state, 'active');
+  assert.equal(authCalls(c.calls), 2, 'one challenge + one token');
+  assert.equal(c.calls.filter((x) => x.endsWith('/devices/me')).length, 30);
+  r.device().status = 'revoked';
+  assert.equal((await c.api.deviceSession(c.identity)).state, 'inactive');
+  r.device().status = 'active';
+  c.advance(16 * 60 * 1000);                                                                // the access token expired: a new one is obtained, not reused
+  const before = authCalls(c.calls); assert.equal((await c.api.deviceSession(c.identity)).state, 'active'); assert.equal(authCalls(c.calls) - before, 2);
+});
+
+test('P2-4: a rate-limit refusal is reported as such (fail closed, no retry); an unreachable server is reported as unreachable', async (t) => {
+  const r = reconcileRig(t);
+  const limited = countingApi(r, { fetch: async (url, init, real) => (/auth\/challenge/.test(url) ? { ok: false, status: 429, json: async () => ({}) } : real(url, init)) });
+  const session = await limited.api.deviceSession(limited.identity);
+  assert.deepEqual([session.state, session.reason], ['unreachable', 'rate_limited']);
+  assert.equal(limited.calls.length, 1, 'no retry loop');
+  assert.equal((await r.make({ api: limited.api }).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_rate_limited');
+  const down = countingApi(r, { fetch: async () => { throw new Error('ECONNREFUSED'); } });
+  assert.equal((await r.make({ api: down.api }).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_unverifiable');
+});

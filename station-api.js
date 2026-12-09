@@ -131,16 +131,33 @@ class StationApi {
    * What the server says about a device identity, using that identity's key:
    * `active` (with its record), `inactive` (the server refuses it: suspended, revoked or wrong key) or `unreachable`.
    */
-  async deviceSession(identity) {
+  async deviceSession(identity, { fresh = false } = {}) {
+    const cacheKey = `${identity?.deviceId}:${crypto.createHash('sha256').update(String(identity?.privateKeyPem || '')).digest('hex').slice(0, 16)}`;   // another key for the same device never reuses a token
     try {
       const base = trustedBase(String(identity.apiBase || '').replace(/\/+$/, ''), '/api/v1', 'device apiBase');
-      const challenge = await this._request(`${base}/devices/auth/challenge`, { method: 'POST', body: { deviceId: identity.deviceId } });
-      const signature = crypto.sign(null, Buffer.from(`vista-device-auth:v1:${identity.deviceId}:${challenge.nonce}`), crypto.createPrivateKey(identity.privateKeyPem)).toString('base64url');
-      const { accessToken } = await this._request(`${base}/devices/auth/token`, { method: 'POST', body: { deviceId: identity.deviceId, nonce: challenge.nonce, signature } });
-      const device = await this._request(`${base}/devices/me`, { token: accessToken });
+      const cache = this.deviceTokens || (this.deviceTokens = new Map());
+      let accessToken = null, device = null;
+      // P2-4: the device ACCESS token (15 min, memory only) is reused so that every guarded call does not spend two of the device's few authentications per minute.
+      // This caches no authorization: /devices/me is asked every time and the server re-reads the device (status, credential version, school) on each request.
+      const cached = fresh ? null : cache.get(cacheKey);   // Setup (enrol / apply / acceptance) always proves possession of the key afresh
+      if (cached && cached.expiresAt > this.now()) {
+        try { device = await this._request(`${base}/devices/me`, { token: cached.token }); accessToken = cached.token; }
+        catch (error) { cache.delete(cacheKey); if (error.status !== 401) throw error; }
+      }
+      if (!device) {
+        const challenge = await this._request(`${base}/devices/auth/challenge`, { method: 'POST', body: { deviceId: identity.deviceId } });
+        const signature = crypto.sign(null, Buffer.from(`vista-device-auth:v1:${identity.deviceId}:${challenge.nonce}`), crypto.createPrivateKey(identity.privateKeyPem)).toString('base64url');
+        const issued = await this._request(`${base}/devices/auth/token`, { method: 'POST', body: { deviceId: identity.deviceId, nonce: challenge.nonce, signature } });
+        accessToken = issued.accessToken;
+        cache.set(cacheKey, { token: accessToken, expiresAt: this.now() + Math.max(0, (Number(issued.expiresIn) || 0) - 60) * 1000 });
+        device = await this._request(`${base}/devices/me`, { token: accessToken });
+      }
       return { state: 'active', device, pending: async () => (await this._request(`${base}/devices/me/robot-executions`, { token: accessToken })).executions };
     } catch (error) {
-      return { state: error.status === 401 ? 'inactive' : 'unreachable' };
+      this.deviceTokens?.delete(cacheKey);
+      if (error.status === 401) return { state: 'inactive' };
+      // a refusal because of the rate limit is told apart from a dead server; BOTH stay fail-closed and nothing is retried here
+      return { state: 'unreachable', reason: error.status === 429 ? 'rate_limited' : 'unreachable' };
     }
   }
 }

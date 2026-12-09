@@ -621,6 +621,7 @@ app.whenReady().then(() => {
   let programs = null;
   setupApi = new StationApi({ getConfig: () => config });
   const binding = new StationBinding({ configDir: app.getPath('userData'), api: setupApi, log: stationLog,
+    pinnedOrganization: () => loadStationPair().operatorOrganizationId,
     discover: testSerials ? () => ({ adapters: testSerials.split(',').map((serial) => ({ serial })) }) : () => onboarding.discoverAdapters(),
     busyReason: stationBusyReason({ programStatus: () => programs?.status(), arbiterOwner: () => robotStation.arbiter.owner, edgeBusy: () => robotStation.edgeBusy() }) });
   const recovery = binding.recover();
