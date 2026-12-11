@@ -133,9 +133,29 @@ test('Operator and Student sessions are independent: the Operator token never re
   assert.match(handler('lelab:bounds'), /operatorAuth\.isAuthorized\(\)/);
   for (const name of ['program:list', 'program:start']) assert.match(handler(name), /operatorAuth\.assertAuthorized\(\)/, `${name} needs the operator`);
   for (const name of ['lelab:stop', 'lelab:disarm', 'lelab:hide', 'lelab:status', 'program:stop', 'program:status']) assert.doesNotMatch(handler(name), /assertAuthorized/, `${name} must never be blockable`);
-  assert.match(main, /\['login', 'setupStudent', 'logout'\]\.includes\(method\)[^\n]*operatorAuth\.logout\(\)/, 'a Student sign-in/out ends any Operator session');
+  assert.match(main, /registerHandle\('api', async \(method\) => \(\{ ok: false, error: allowed\.has\(method\) \? 'Student learning workflows are not available in Operator Desktop\.'/);
+  assert.match(main, /registerHandle\('session:restore', async \(\) => \{ clearPersistedSession\(\); activeDraftOwner = null; return \{ user: null/);
   // no hardcoded credentials / service-role key
   const src = fs.readFileSync(path.join(__dirname, '..', 'operator-auth.js'), 'utf8'); assert.doesNotMatch(src, /service[_-]?role/i);
+});
+
+test('model catalogue uses the verified Operator token and the read-only Education API route', async () => {
+  const requests = [];
+  const auth = new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: async (url, options = {}) => {
+    requests.push({ url: String(url), options });
+    if (String(url).includes('grant_type=password')) return Response.json({ access_token: 'operator-token', refresh_token: 'refresh', expires_in: 3600 });
+    if (String(url).endsWith('/me/permissions')) return Response.json(perms(member(['robot.control'])));
+    if (String(url).includes('/ai-models?')) return Response.json({ items: [{ id: 'model-id', name: 'Public model' }], page: 1, pageSize: 50 });
+    throw new Error('unexpected request');
+  } });
+  await auth.login({ email: 'operator@example.test', password: 'pw-ok' });
+  const catalogue = await auth.getModelCatalogue();
+  const request = requests.at(-1);
+  assert.equal(request.options.method, 'GET');
+  assert.match(request.url, /\/api\/v1\/ai-models\?page=1&pageSize=50$/);
+  assert.equal(request.options.headers.Authorization, 'Bearer operator-token');
+  assert.deepEqual(catalogue.items, [{ id: 'model-id', name: 'Public model' }]);
+  auth.logout();
 });
 
 test('pair config: operatorOrganizationId is optional but must be a UUID', () => {

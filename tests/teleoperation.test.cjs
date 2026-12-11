@@ -96,9 +96,10 @@ test('physical motion lock has a dedicated state and Electron exposes no physica
   const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
   const preload = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
   assert.match(renderer, /data-physical-motion-lock': 'disabled'/);
-  assert.match(smoke, /\[data-physical-motion-lock\]/);
-  assert.match(smoke, /primaryAction\?\.label\.includes\('Connect fake pair'\)/);
-  assert.doesNotMatch(smoke, /robot-teleop-panel button\.primary', \(button\) => button\.disabled/);
+  assert.match(smoke, /Operator-only login mode/);
+  assert.match(smoke, /AI Models \/ VLA/);
+  assert.match(smoke, /Devices & Station/);
+  assert.match(smoke, /Execution History/);
   for (const source of [main, preload]) {
     assert.doesNotMatch(source, /(?:edge|robot):(?:physical-command|move|actuate|follower-command)/i);
   }

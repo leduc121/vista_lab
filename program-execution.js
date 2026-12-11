@@ -102,7 +102,7 @@ class ProgramExecution {
       this.last = { ...(result || { state: 'FAILED', code: `PROCESS_EXIT_${code}` }), program, detail: result ? '' : this.errors.join('\n') };
       this.child = null; this.running = null; this.listed.delete(id);
       this.arbiter.release(OWNERS.APPROVED_PROGRAM);
-      this.log({ event: 'program_finished', id, state: this.last.state });
+      this.log({ event: 'program_finished', id, state: this.last.state, code: this.last.code || null, detail: this.last.detail || null, durationMs: Math.max(0, this.now() - this.startedAt), program: { id: program.id, robotId: program.robotId, physical: Boolean(program.physical), sourceSha256: program.sourceSha256 || null, planSha256: program.planSha256 || null, context: { studentName: program.context?.studentName || null, assignmentTitle: program.context?.assignmentTitle || null, className: program.context?.className || null, courseTitle: program.context?.courseTitle || null, robot: program.context?.robot ? { name: program.context.robot.name, serialNo: program.context.robot.serialNo } : null } } });
     };
     try {
       this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this._sample(m); else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });

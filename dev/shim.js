@@ -220,6 +220,18 @@
     teleopDisconnect: async (pairId) => teleopDisconnect(pairId),
     loadSO101Model: null
   };
+  // Operator-only UI smoke fixture. It never authenticates to VISTA or claims hardware/API readiness.
+  Object.assign(window.vista, {
+    operatorLogin: async () => ({ authorized: true, signedIn: true, scope: 'preview' }),
+    operatorLogout: async () => ({ authorized: false, signedIn: false }),
+    operatorStatus: async () => ({ authorized: true, signedIn: true, scope: 'preview' }),
+    operatorModels: async () => ({ items: [], page: 1, pageSize: 50 }),
+    programStatus: async () => ({ enabled: false, running: null, last: null, commissioned: false }),
+    programList: async () => [],
+    programHistory: async () => [],
+    lelabStatus: async () => ({ service: { state: 'STOPPED' }, hardware: { owner: 'NONE' } }),
+    setup: { status: async () => ({ binding: { deviceId: null, robotId: null, organizationId: null, follower: { present: false } } }), acceptance: async () => ({ overall: 'BLOCKED', checks: [] }) }
+  });
   window.vista.__demoFailures = [];
   for (const [name, method] of Object.entries(window.vista)) {
     if (typeof method !== 'function') continue;

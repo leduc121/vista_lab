@@ -129,6 +129,20 @@ class OperatorAuth {
     if (!v?.ok || !this.isAuthorized()) throw new Error(`operator_required:${v?.reason || 'not_signed_in'}`);
   }
 
+  /** Read-only, permission-scoped Education API request. Access token never leaves main. */
+  async getModelCatalogue() {
+    await this.assertAuthorized();
+    const cfg = this.getConfig();
+    const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API');
+    let response;
+    try { response = await this.fetchImpl(`${base}/ai-models?page=1&pageSize=50`, { method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${this.session.token}` }, signal: AbortSignal.timeout(10000) }); }
+    catch { throw new Error('model_catalogue_unavailable'); }
+    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 || response.status === 404 ? 'model_catalogue_not_authorized' : `model_catalogue_http_${response.status}`);
+    const data = await response.json().catch(() => null);
+    if (!data || !Array.isArray(data.items)) throw new Error('model_catalogue_response_invalid');
+    return data;
+  }
+
   logout() { this._revoke('logout'); this.verified = null; return this.status(); }
   status() { return { signedIn: Boolean(this.session), authorized: this.isAuthorized(), reason: this.verified?.ok ? null : (this.verified?.reason || 'not_signed_in'), scope: this.verified?.scope || null, expiresAt: this.session?.expiresAt || null }; }
 }

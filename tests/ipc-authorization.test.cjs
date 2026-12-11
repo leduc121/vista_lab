@@ -21,7 +21,7 @@ const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon',
 
 // ---- the classification: a NEW channel fails this test until somebody decides which class it belongs to ------------------------------------------------
 const OPERATOR = ['edge:connect', 'edge:calibration-start', 'edge:calibration-complete-step', 'edge:physical-arm', 'edge:safety-reset', 'edge:teleop-configure', 'edge:teleop-enable',
-  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start',
+  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start', 'program:history', 'operator:models',
   'iot:runtime-connect', 'runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
 // SEC-1 (F-D): the five edge stop/disconnect channels need NO session at all (before, they asked for a Student/local session, so an Operator-only station could not call them).
 const OPERATOR_STOPS = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect'];
@@ -31,7 +31,7 @@ const OPERATOR_SESSION_CHECK = ['lelab:bounds', 'operator:login'];   // own chec
 // Reading, simulation-only (MuJoCo / fake:// ports), Student LMS, local data, provisioning. None of them reaches a motor; see HARDWARE_CALLS below.
 const NO_MOTOR = ['cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge:ports', 'edge:joint-state', 'edge:calibration-status', 'edge:calibration-profiles', 'edge:teleop-status',
   'edge:safety-status', 'edge:physical-status', 'edge:simulate', 'edge:cartesian-move', 'edge:cancel-simulation', 'edge:pause-simulation', 'edge:resume-simulation', 'simulation:select-model',
-  'policy:list', 'policy:inspect', 'policy:import', 'policy:load', 'policy:unload', 'policy:stop', 'policy:run', 'recording:list', 'recording:get', 'recording:start', 'recording:stop',
+  'policy:list', 'policy:inspect', 'policy:import', 'policy:load', 'policy:unload', 'policy:stop', 'policy:run', 'operator:models', 'program:history', 'recording:list', 'recording:get', 'recording:start', 'recording:stop',
   'recording:cancel', 'recording:upload', 'onboarding:status', 'lelab:status', 'operator:status', 'program:status', 'program:recording', 'program:telemetry', 'provisioning:status',
   'provisioning:create-key', 'provisioning:enroll', 'provisioning:refresh', 'iot:status', 'evidence:open', 'session:restore', 'api', 'draft:load', 'draft:save', 'asset:twin-urdf', 'asset:twin-mesh'];
 // Robot Setup (robot-setup.js) has its OWN server-verified account (StationApi: staff role + robot.control in an active membership); tested below.
@@ -176,7 +176,7 @@ test('revoked permission, expired token, unreachable API and logout each end the
   assert.deepEqual(s.reached, []);
 });
 
-test('account switching: a successful sign-in as someone else drops the old authority at once; a Student sign-in/out always ends the Operator session (main.js api handler)', async () => {
+test('account switching refuses Student operator login; the Student API IPC cannot create a Student session', async () => {
   const s = station({ perms: member('instructor') });
   await s.operatorAuth.login({ email: 'teacher@school.test', password: 'pw' });
   assert.equal(s.operatorAuth.isAuthorized(), true);
@@ -185,7 +185,8 @@ test('account switching: a successful sign-in as someone else drops the old auth
   assert.equal(s.operatorAuth.isAuthorized(), false, 'the previous Operator authority must not survive the switch');
   await assert.rejects(invoke(s, 'edge:physical-arm'), /operator_required/);
   const api = MAIN.slice(MAIN.indexOf("registerHandle('api'"), MAIN.indexOf("registerHandle('draft:load'"));
-  assert.match(api, /\['login', 'setupStudent', 'logout'\]\.includes\(method\)[^\n]*operatorAuth\.logout\(\)/);
+  assert.match(api, /registerHandle\('api', async \(method\) => \(\{ ok: false, error: allowed\.has\(method\) \? 'Student learning workflows are not available in Operator Desktop\.'/);
+  assert.match(MAIN, /registerHandle\('session:restore', async \(\) => \{ clearPersistedSession\(\); activeDraftOwner = null; return \{ user: null/);
   assert.match(MAIN, /registerHandle\('operator:login'[\s\S]{0,260}client\.logout\?\.\(\)/, 'an Operator sign-in ends the Student session');
 });
 

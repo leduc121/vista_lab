@@ -105,7 +105,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   function renderList() {
     if (disposed || execution) return;
     page.replaceChildren(
-      title(h, 'Approved Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
+      title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
       loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')

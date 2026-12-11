@@ -225,37 +225,22 @@ app.whenReady().then(() => {
   }));
   registerHandle('edge:status', () => edgeRuntime.status());
   const requireLocalSession = () => {
-    if (!config.mock && !client.getSession?.()) throw new Error('Sign in before using the local Edge Runtime.');
+    if (!operatorAuth?.isAuthorized?.()) throw new Error('operator_required');
   };
   // D4: every channel that can arm, move or reconfigure the physical robot needs a CURRENTLY verified Operator (robot.control in an active membership of the pinned
   // school, staff role only), re-asked from the Education API at the moment of the call. A Student session - or Demo mode - is never enough. Fail closed.
   // Deliberately open (SEC-1: NO session of any kind, not even a local/Student one, and no Operator token that could expire): edge:safety-estop, edge:physical-disarm, edge:disconnect,
   // edge:calibration-stop, edge:teleop-disable/estop/disconnect, program:stop, lelab:disarm/stop/hide. Each only releases, disables, disconnects or latches the E-stop; none can connect, arm, start or move.
   const requireOperator = () => operatorAuth.assertAuthorized();
-  registerHandle('policy:list', async () => { requireLocalSession(); return edgeSupervisor.request('policy_list'); });
-  registerHandle('policy:inspect', async (repositoryId, revision) => { requireLocalSession(); return edgeSupervisor.request('policy_inspect', { repositoryId, revision: revision || 'main' }, 30000); });
-  registerHandle('policy:import', async (repositoryId, revision) => {
-    requireLocalSession();
-    return edgeSupervisor.request('policy_import', { repositoryId, revision: revision || 'main' }, 10 * 60_000,
-      (progress) => { if (!mainWindow?.isDestroyed()) mainWindow.webContents.send('policy:progress', progress); });
-  });
-  registerHandle('policy:load', async (policyId, device) => { requireLocalSession(); return edgeSupervisor.request('policy_load', { policyId, device: device || 'cpu' }, 120000); });
-  registerHandle('policy:unload', async () => { requireLocalSession(); return edgeSupervisor.request('policy_unload'); });
-  registerHandle('policy:stop', async () => { requireLocalSession(); return edgeSupervisor.request('policy_stop'); });
+  const policyDisabled = () => { throw new Error('VLA model runtime is disabled in Operator Desktop; model integration required.'); };
+  registerHandle('policy:list', policyDisabled);
+  registerHandle('policy:inspect', policyDisabled);
+  registerHandle('policy:import', policyDisabled);
+  registerHandle('policy:load', policyDisabled);
+  registerHandle('policy:unload', policyDisabled);
+  registerHandle('policy:stop', policyDisabled);
   policyActionRecorder = new PolicyActionRecorder(app.getPath('userData'));
-  registerHandle('policy:run', async (prompt, context = {}) => {
-    requireLocalSession();
-    if (typeof prompt !== 'string' || prompt.length > 1000) throw new Error('VLA instruction must be at most 1000 characters.');
-    if (!context || typeof context !== 'object' || Array.isArray(context) ||
-        Object.keys(context).some((key) => !['experimentId', 'attemptId', 'episodeId'].includes(key)) ||
-        Object.values(context).some((value) => typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value))) {
-      throw new Error('VLA experiment context must contain only valid experiment, attempt, or episode UUIDs.');
-    }
-    const result = await edgeSupervisor.request('policy_run', { prompt, experiment: context }, 30000,
-      (frame) => { if (!mainWindow?.isDestroyed()) mainWindow.webContents.send('policy:frame', frame); });
-    result.actionRecord = policyActionRecorder.record(result, prompt, context);
-    return result;
-  });
+  registerHandle('policy:run', policyDisabled);
   const stopFakeTeleoperation = () => {
     for (const pairId of ['pair-a', 'pair-b']) void edgeSupervisor.request('teleop_disconnect', { pairId }).catch(() => {});
   };
@@ -589,6 +574,7 @@ app.whenReady().then(() => {
   });
   registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
+  registerHandle('operator:models', async () => { await operatorAuth.assertAuthorized(); return operatorAuth.getModelCatalogue(); });
   registerHandle('lelab:start', async (confirmed) => {
     await operatorAuth.assertAuthorized();
     if (confirmed !== true) throw new Error('Cần xác nhận rõ ràng để khởi động Robot Control Station (không điều khiển motor).');
@@ -639,6 +625,14 @@ app.whenReady().then(() => {
     afterSwitch: async () => { programs = loadPrograms(); operatorAuth.logout(); resetPair(); } });
   registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
   registerHandle('program:recording', () => (programs ? programs.recording() : { id: null, samples: [], truncated: false }));
+  registerHandle('program:history', async () => {
+    await operatorAuth.assertAuthorized();
+    const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
+    try {
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-1000);
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+    } catch { return []; }
+  });
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   // SEC-1 (F-A): Operator school == pinned Station school == Edge Identity school (asked of the backend) == bound Robot Resource; else nothing is listed, checked or started
   // (called right AFTER the Operator gate, which has just re-verified the Operator against the Education API)
@@ -807,70 +801,10 @@ app.whenReady().then(() => {
     return { mock: config.mock, fakeRobot: true, hardwareEnabled: false, deviceMappings: config.deviceMappings, educationApi: config.educationApi, twinWsUrl: config.twinWsUrl, twinWsConfigurationError: config.twinWsConfigurationError, twinWsManagedByEnvironment: Boolean(process.env.VISTA_TWIN_WS_URL), rememberedUsername: config.rememberedUsername, persistentSession: secureStorageAvailable(), runtimeProfile: config.runtimeProfile, roboticsPython: config.roboticsPython ? path.basename(config.roboticsPython) : '', roboticsSource: config.roboticsSource ? path.basename(config.roboticsSource) : '' };
   });
 
-  registerHandle('session:restore', async () => {
-    const saved = readPersistedSession();
-    if (!saved && config.mock) return { user: null, persistent: secureStorageAvailable() };
-    try {
-      const user = await client.restoreSession(saved);
-      if (!user) return { user: null, persistent: secureStorageAvailable() };
-      persistSession(client.getSession());
-      if (!user.passwordChangeRequired) rememberDraftOwner(user);
-      return user.passwordChangeRequired
-        ? { user: null, passwordChangeRequired: true, persistent: secureStorageAvailable() }
-        : { user, persistent: secureStorageAvailable() };
-    } catch {
-      activeDraftOwner = null;
-      clearPersistedSession();
-      await client.logout();
-      return { user: null, persistent: secureStorageAvailable(), expired: true };
-    }
-  });
+  registerHandle('session:restore', async () => { clearPersistedSession(); activeDraftOwner = null; return { user: null, persistent: secureStorageAvailable() }; });
 
-  registerHandle('api', async (method, ...args) => {
-    const allowed = new Set([
-      'login', 'setupStudent', 'changeStudentPassword', 'recoverStudent', 'logout', 'me', 'listLabs', 'pythonAssignments', 'pythonJobs', 'pythonJob', 'createPythonJob', 'cancelPythonJob', 'submitPythonJob', 'myRobotExecutions', 'enrollments', 'learningPath', 'history', 'assignment',
-      'startAttempt', 'getAttempt', 'getProgram', 'createProgram', 'updateProgram',
-      'createProgramVersion', 'submitAttempt', 'createSchematicExperiment', 'runSchematic',
-      'experimentStatus', 'experimentEvents', 'experimentResult', 'physicalEligibility',
-      'activePhysicalExecution', 'physicalStatus', 'programVersions',
-      'experimentArtifacts', 'digitalTwinAvailability', 'issueTwinViewerScope', 'requestRecordingUpload', 'experimentRecordings', 'recordingDownload'
-    ]);
-    if (!allowed.has(method) || typeof client[method] !== 'function') return { ok: false, error: 'Method not allowed' };
-    if (['login', 'setupStudent', 'logout'].includes(method) && typeof operatorAuth !== 'undefined') operatorAuth.logout(); // a Student sign-in/out always ends any Operator session
-    if (['login', 'setupStudent', 'logout'].includes(method)) setupApi?.logout();
-    try {
-      const data = await client[method](...args);
-      if (method === 'submitAttempt') { edgeRuntime.revokeAuthorization(); void edgeSupervisor.request('cancel_simulation').catch(() => {}); void edgeSupervisor.request('disconnect').catch(() => {}); }
-      if (method === 'logout' || (method === 'login' && data?.password_change_required)) activeDraftOwner = null;
-      if (method === 'login' || method === 'setupStudent') persistSession(client.getSession());
-      if (method === 'logout') { clearPersistedSession(); edgeRuntime.revokeAuthorization(); void edgeSupervisor.request('cancel_simulation').catch(() => {}); void edgeSupervisor.request('disconnect').catch(() => {}); stopFakeTeleoperation(); }
-      else if (client.getSession?.()) persistSession(client.getSession());
-      if (method === 'login' && data?.password_change_required) {
-        return { ok: true, data: { passwordChangeRequired: true, persistentSession: secureStorageAvailable() } };
-      }
-      if (method === 'changeStudentPassword') {
-        const user = await client.me(); rememberDraftOwner(user);
-        return { ok: true, data: { user, persistentSession: secureStorageAvailable() } };
-      }
-      if (method === 'login' || (method === 'setupStudent' && client.getSession())) {
-        const user = await client.me(); rememberDraftOwner(user);
-        return { ok: true, data: { user, persistentSession: secureStorageAvailable() } };
-      }
-      if (method === 'me') rememberDraftOwner(data);
-      return { ok: true, data };
-    } catch (error) {
-      if (['SESSION_EXPIRED', 'SESSION_ROTATED', 'TEMPORARY_PASSWORD_EXPIRED'].includes(error?.code) || (['login', 'setupStudent'].includes(method) && client.getSession?.())) {
-        activeDraftOwner = null;
-        edgeRuntime.revokeAuthorization();
-        void edgeSupervisor.request('cancel_simulation').catch(() => {});
-        void edgeSupervisor.request('disconnect').catch(() => {});
-        stopFakeTeleoperation();
-        clearPersistedSession();
-        await client.logout();
-      }
-      return apiError(error);
-    }
-  });
+  const allowed = new Set(['login','setupStudent','changeStudentPassword','recoverStudent','logout','me','listLabs','pythonAssignments','pythonJobs','pythonJob','createPythonJob','cancelPythonJob','submitPythonJob','myRobotExecutions','enrollments','learningPath','history','assignment','startAttempt','getAttempt','getProgram','createProgram','updateProgram','createProgramVersion','submitAttempt','createSchematicExperiment','runSchematic','experimentStatus','experimentEvents','experimentResult','physicalEligibility','activePhysicalExecution','physicalStatus','programVersions','experimentArtifacts','digitalTwinAvailability','issueTwinViewerScope','requestRecordingUpload','experimentRecordings','recordingDownload']);
+  registerHandle('api', async (method) => ({ ok: false, error: allowed.has(method) ? 'Student learning workflows are not available in Operator Desktop.' : 'Method not allowed' }));
 
   registerHandle('draft:load', (assignmentId) => {
     const file = draftPath(assignmentId);
