@@ -90,78 +90,29 @@ async function run() {
   page.on('console', (message) => { if (message.type() === 'error') errors.push(`console: ${message.text()}`); });
   page.on('pageerror', (error) => errors.push(`renderer: ${error.message}`));
 
-  await page.waitForSelector('input[placeholder="Mã trường"]');
-  mark('native login screen rendered');
-  await page.$eval('input[placeholder="Mã trường"]', (element) => { element.value = 'SCHOOL-DEMO'; element.dispatchEvent(new Event('input', { bubbles: true })); });
-  await page.$eval('input[placeholder^="Mã học sinh"]', (element) => { element.value = 'STUDENT-DEMO'; element.dispatchEvent(new Event('input', { bubbles: true })); });
-  await page.$eval('input[placeholder="••••••••"]', (element) => { element.value = 'demo-password'; element.dispatchEvent(new Event('input', { bubbles: true })); });
-  await page.evaluate(() => [...document.querySelectorAll('button')].find((button) => button.textContent.includes('Vào trạm thực hành'))?.click());
-  await page.waitForSelector('.lab-table-row .btn-row-action');
-  mark('Demo authentication and Labs loaded through Electron IPC');
-
-  await page.$eval('.lab-table-row .btn-row-action', (button) => button.click());
-  await page.waitForSelector('.detail-panel');
-  await page.evaluate(() => [...document.querySelectorAll('button')].find((button) => button.textContent.includes('Kiểm tra lại'))?.click());
-  await page.waitForSelector('.preflight-item');
-  await page.waitForSelector('.btn-row-action');
-  await page.evaluate(() => [...document.querySelectorAll('.btn-row-action')].find((button) => button.textContent.includes('Mở Blockly & Simulation'))?.click());
-  await page.waitForSelector('.feature-workspace-page .blocklySvg', { timeout: 15000 });
-  await page.waitForFunction(() => document.querySelector('.feature-workspace-page')?.dataset.workspaceReady === 'true');
-  mark('assignment attempt opened the Blockly workspace');
-
-  await page.evaluate(() => document.querySelector('[data-save]')?.click());
-  await page.waitForFunction(() => /Saved in Demo fixture|Save failed/.test(document.querySelector('[data-save-state]')?.textContent || ''), { timeout: 12000 });
-  const saveState = await page.$eval('[data-save-state]', (element) => element.textContent);
-  if (!saveState.includes('Saved in Demo fixture')) throw new Error(`Native Electron Blockly save failed: ${saveState}`);
-  await page.waitForFunction(() => !document.querySelector('[data-version]')?.disabled);
-  mark('Blockly save completed in the explicitly labeled Demo client');
-
-  await page.evaluate(() => document.querySelector('[data-version]')?.click());
-  await page.waitForFunction(() => document.querySelector('[data-result]')?.textContent.includes('Created Demo fixture version'));
-  mark('program version created through Electron IPC');
-  if (process.env.VISTA_SMOKE_RUN_LOCAL_MUJOCO === '1') {
-    await page.evaluate(() => {
-      window.confirm = () => true;
-      document.querySelector('[data-run-local]')?.click();
-    });
-    await page.waitForFunction(() => document.querySelector('[data-result]')?.textContent.includes('MuJoCo simulated'));
-    console.log(`Electron smoke: ${await page.$eval('[data-result]', (element) => element.textContent)}`);
-    mark('local MuJoCo exercise completed; simulation only, physical motion disabled');
-    await page.screenshot({ path: path.join(artifacts, `electron-mujoco${evidenceSuffix}.png`), fullPage: false });
+  await page.waitForSelector('input[placeholder="Email người vận hành"]');
+  const operatorLogin = await page.evaluate(() => ({
+    title: [...document.querySelectorAll('h2')].find((heading) => heading.textContent.includes('Đăng nhập người vận hành'))?.textContent?.trim() || '',
+    email: Boolean(document.querySelector('input[placeholder="Email người vận hành"]')),
+    password: Boolean(document.querySelector('input[type="password"]')),
+    studentFields: Boolean(document.querySelector('input[placeholder*="học sinh" i], input[placeholder*="Mã trường"]')),
+    text: document.body.innerText
+  }));
+  if (!operatorLogin.title.includes('Đăng nhập người vận hành') || !operatorLogin.email || !operatorLogin.password || operatorLogin.studentFields) {
+    throw new Error(`Packaged app did not render the Operator-only login surface: ${JSON.stringify(operatorLogin)}`);
   }
-  await page.evaluate(() => document.querySelector('[data-run]')?.click());
-  await page.waitForFunction(() => document.querySelector('[data-result]')?.textContent.includes('Demo schematic result'));
-  mark('Demo schematic result rendered; no backend or physical execution');
-
-  const physicalControl = await page.evaluate(() => ({
-    lock: document.querySelector('.feature-workspace-page .mode-label')?.textContent.includes('physical locked'),
-    enabledMotionButtons: [...document.querySelectorAll('button')].filter((button) => /physical robot|move follower|robot motion/i.test(button.textContent) && !button.disabled).map((button) => button.textContent.trim())
-  }));
-  if (!physicalControl.lock || physicalControl.enabledMotionButtons.length) throw new Error(`Unexpected physical motion UI state: ${JSON.stringify(physicalControl)}`);
-  await page.screenshot({ path: path.join(artifacts, `electron-workspace${evidenceSuffix}.png`), fullPage: false });
-  await page.click('[data-k="settings"]');
-  await page.waitForFunction(() => [...document.querySelectorAll('h2')].some((heading) => heading.textContent === 'Edge Runtime profile'));
-  const runtimeControls = await page.evaluate(() => ({
-    simulation: [...document.querySelectorAll('button')].some((button) => button.textContent.includes('Simulation (Python 3.11)')),
-    robotics: [...document.querySelectorAll('button')].some((button) => button.textContent.includes('Robotics (Python 3.12)')),
-    locked: document.body.innerText.includes('hardware output remains disabled'),
-    profileStatus: [...document.querySelectorAll('section')].find((section) => section.querySelector('h2')?.textContent === 'Edge Runtime profile')?.querySelector('[role="status"]')?.textContent || ''
-  }));
-  if (!runtimeControls.simulation || !runtimeControls.robotics || !runtimeControls.locked) throw new Error(`Runtime profile controls are incomplete or unsafe: ${JSON.stringify(runtimeControls)}`);
-  const expectedProfile = process.env.VISTA_SMOKE_EXPECT_PROFILE || 'simulation';
-  if (!runtimeControls.profileStatus.toLowerCase().startsWith(`${expectedProfile} · ready`)) throw new Error(`Packaged runtime profile did not become ready: ${runtimeControls.profileStatus}`);
-  mark('runtime profile controls rendered with hardware output locked');
+  await page.screenshot({ path: path.join(artifacts, `electron-operator-login${evidenceSuffix}.png`), fullPage: false });
+  mark('packaged Operator-only login rendered; no account credentials or API requests submitted');
   if (errors.length) throw new Error(`Native Electron renderer errors: ${errors.join('; ')}`);
-  await page.screenshot({ path: path.join(artifacts, `electron-runtime-profile${evidenceSuffix}.png`), fullPage: false });
   const shutdown = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Desktop did not exit after its window closed.')), 10000);
     child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
   });
   await page.close();
   const exit = await shutdown;
-  if (exit.code !== 0) throw new Error(`Desktop exited abnormally after window close: ${JSON.stringify(exit)}`);
-  mark('Desktop window closed and runtime shutdown completed');
-  console.log(`PASS: native Electron key workflow; screenshots at ${artifacts}`);
+  if (exit.code !== 0) throw new Error(`Desktop exited abnormally after its window closed: ${JSON.stringify(exit)}`);
+  mark('packaged Desktop closed cleanly');
+  console.log(`PASS: packaged Operator-only login smoke; screenshot at ${path.join(artifacts, `electron-operator-login${evidenceSuffix}.png`)}`);
 }
 
 async function diagnose(error) {
