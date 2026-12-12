@@ -6,12 +6,13 @@ const { pathToFileURL } = require('node:url');
 const { createClient } = require('../api');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('../ipc-security');
 
-test('Electron IPC permits authenticated experiment evidence listing', () => {
+test('Operator Desktop blocks all Student Education API methods at IPC', () => {
   const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const allowlist = mainSource.match(/const allowed = new Set\(\[([\s\S]*?)\]\);/);
   assert.ok(allowlist, 'main process API method allowlist must exist');
   const methods = [...allowlist[1].matchAll(/'([^']+)'/g)].map((match) => match[1]);
-  assert.ok(methods.includes('experimentArtifacts'), 'renderer evidence listing must reach the authenticated Education API client');
+  assert.ok(methods.includes('experimentArtifacts'), 'Student client methods remain identifiable for explicit denial');
+  assert.match(mainSource, /registerHandle\('api', async \(method\) => \([\s\S]*?Student learning workflows are not available in Operator Desktop/);
 });
 
 test('Demo assignment fixtures declare the Blockly programming contract', async () => {

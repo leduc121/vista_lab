@@ -7,7 +7,7 @@ const { ProgramExecution, fromEnvironment } = require('../program-execution');
 const { HardwareArbiter, OWNERS } = require('../lelab-policy');
 
 const ID = 'abcdef12-0000-4000-8000-000000000000';
-function rig({ list = [{ id: ID, robotId: 'r', steps: [{ op: 'home' }], valid: true }] } = {}) {
+function rig({ list = [{ id: ID, robotId: 'r', steps: [{ op: 'home' }], valid: true }], log = () => {}, now = Date.now } = {}) {
   const arbiter = new HardwareArbiter(), spawned = [];
   const spawn = (cmd, args) => {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.written = [];
@@ -16,7 +16,7 @@ function rig({ list = [{ id: ID, robotId: 'r', steps: [{ op: 'home' }], valid: t
     if (args.includes('--list')) setImmediate(() => { child.say({ type: 'list', executions: list }); child.emit('exit', 0); });
     return child;
   };
-  return { arbiter, spawned, run: new ProgramExecution({ python: 'py', agentDir: '/agent', identity: '/id.json', arbiter, spawn }) };
+  return { arbiter, spawned, run: new ProgramExecution({ python: 'py', agentDir: '/agent', identity: '/id.json', arbiter, spawn, log, now }) };
 }
 
 test('disabled unless the agent directory, python and identity are all configured', () => {
@@ -38,6 +38,19 @@ test('start takes the motor lease, so Teleoperation cannot start; the result rel
   child.emit('exit', 0);
   assert.equal(arbiter.owner, OWNERS.NONE);
   assert.equal(run.status().last.state, 'COMPLETED'); assert.equal(run.status().running, null);
+});
+
+test('completion history records approved submission identity, hashes, duration, and result without source text', async () => {
+  const events = [], startAt = 1000;
+  const program = { id: ID, robotId: 'r', sourceSha256: 'a'.repeat(64), planSha256: 'b'.repeat(64), source: 'print(secret)', steps: [{ op: 'home' }], valid: true, context: { studentName: 'Student', assignmentTitle: 'Pick and place', courseTitle: 'Robotics', className: '8A', robot: { name: 'SO-101', serialNo: 'SERIAL' } } };
+  const { run, spawned } = rig({ list: [program], log: (event) => events.push(event), now: () => startAt });
+  await run.list(); run.start(ID); const child = spawned.at(-1);
+  child.say({ type: 'result', state: 'FAILED', code: 'edge_failed' }); child.emit('exit', 1);
+  const event = events.find((entry) => entry.event === 'program_finished');
+  assert.equal(event.program.id, ID); assert.equal(event.program.sourceSha256, 'a'.repeat(64)); assert.equal(event.program.planSha256, 'b'.repeat(64));
+  assert.equal(event.program.context.studentName, 'Student'); assert.equal(event.program.context.robot.name, 'SO-101');
+  assert.equal(event.state, 'FAILED'); assert.equal(event.code, 'edge_failed'); assert.equal(event.durationMs, 0);
+  assert.equal(JSON.stringify(event).includes('print(secret)'), false);
 });
 
 test('start is refused while Teleoperation holds the motors, and for anything that was not listed as a valid approved program', async () => {

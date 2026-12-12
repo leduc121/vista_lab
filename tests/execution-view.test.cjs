@@ -85,3 +85,64 @@ test('an agent that never sends motion data is shown as running without data, no
   assert.equal(dataSource(at(15000), { sample: null }).live, false);
   assert.equal(executionState({ running: ID, stopping: true }, { sample: null, startedAt: 1000 }, 16000).code, 'STOPPING');
 });
+
+// ---- recording and replay: what happened after the run is shown from data, and planned motion is never passed off as robot telemetry ----------------
+const PROGRAM = [{ op: 'home' }, { op: 'move_joint', joint: 'shoulder_lift', degrees: 20, duration_s: 2 }, { op: 'move_joint', joint: 'elbow_flex', degrees: -20, duration_s: 2 },
+  { op: 'gripper', percent: 100, duration_s: 1 }, { op: 'gripper', percent: 0, duration_s: 1 }, { op: 'home' }];
+
+test('every telemetry sample of a run is recorded and stays available after COMPLETED and FAILED, until the next run', async () => {
+  for (const state of ['COMPLETED', 'FAILED']) {
+    const { run, spawned } = rig();
+    await run.list(); assert.deepEqual(run.recording(), { id: null, samples: [], truncated: false });
+    run.start(ID); const child = spawned.at(-1);
+    child.say(message({ seq: 1, t: 0.1, measured: { shoulder_lift: 1 } })); child.say(message({ seq: 2, t: 0.2, measured: { shoulder_lift: 2 } }));
+    child.say({ type: 'telemetry', schema: 'other', t: 0.3 }); child.say(message({ seq: 3, t: 0.3, source: 'camera' }));
+    child.say({ type: 'result', state }); child.emit('exit', 0);
+    const rec = run.recording();
+    assert.equal(rec.id, ID); assert.deepEqual(rec.samples.map((s) => [s.t, s.measured.shoulder_lift]), [[0.1, 1], [0.2, 2]]); assert.equal(rec.truncated, false);
+    assert.equal(run.status().last.state, state);
+    await run.list(); run.start(ID);
+    assert.deepEqual(run.recording().samples, [], 'a new run starts a new recording');
+  }
+});
+
+test('the recording is bounded and says when it was cut', async () => {
+  const { run, spawned } = rig();
+  await run.list(); run.start(ID); const child = spawned.at(-1);
+  for (let i = 1; i <= 6100; i += 1) child.say(message({ seq: i, t: i / 10 }));
+  const rec = run.recording();
+  assert.equal(rec.samples.length, 6000); assert.equal(rec.truncated, true); assert.equal(rec.samples[0].t, 0.1);
+});
+
+test('without telemetry the replay is the approved plan, labelled as a plan; with telemetry it is the recorded measurement', async () => {
+  const { replaySource } = await import('../renderer/execution-model.mjs');
+  const planned = replaySource({ recording: { samples: [] }, steps: PROGRAM, state: 'COMPLETED' });
+  assert.equal(planned.kind, 'planned'); assert.match(planned.label, /KẾ HOẠCH/); assert.match(planned.label, /không phải dữ liệu đo/);
+  assert.equal(planned.duration, 3 + 2 + 2 + 1 + 1 + 3);
+  const at = (t) => planned.at(t);
+  assert.equal(at(0).measured, null, 'a plan has no measured values');
+  assert.deepEqual([at(0).commanded.shoulder_lift, at(3).commanded.shoulder_lift, at(4).commanded.shoulder_lift, at(5).commanded.shoulder_lift], [0, 0, 10, 20]);
+  assert.deepEqual([at(7).commanded.elbow_flex, at(7.5).commanded.gripper, at(8).commanded.gripper, at(9).commanded.gripper], [-20, 50, 100, 0]);
+  assert.deepEqual([at(12).commanded.shoulder_lift, at(12).commanded.elbow_flex, at(99).commanded.gripper], [0, 0, 0]);
+  assert.equal(at(4).step, 1); assert.equal(at(99).step, 5);
+
+  const samples = [0, 1, 2].map((t) => ({ t, source: 'so101-follower', phase: 'program', step: 1, measured: { shoulder_lift: t * 10 }, commanded: { shoulder_lift: t * 10 + 1 } }));
+  const measured = replaySource({ recording: { id: ID, samples }, steps: PROGRAM, state: 'FAILED' });
+  assert.equal(measured.kind, 'measured'); assert.match(measured.label, /ENCODER FOLLOWER SO-101/); assert.doesNotMatch(measured.label, /KẾ HOẠCH/); assert.equal(measured.duration, 2);
+  assert.deepEqual([measured.at(0.5).measured.shoulder_lift, measured.at(0.5).commanded.shoulder_lift, measured.at(9).measured.shoulder_lift], [5, 6, 20]);
+  const fake = replaySource({ recording: { samples: samples.map((s) => ({ ...s, source: 'fake-follower' })) }, steps: PROGRAM, state: 'COMPLETED' });
+  assert.match(fake.label, /FOLLOWER GIẢ/);
+  assert.equal(replaySource({ recording: null, steps: [], state: 'COMPLETED' }), null);
+});
+
+test('a failed run with no data is replayed as a plan and says the robot may not have done all of it', async () => {
+  const { replaySource } = await import('../renderer/execution-model.mjs');
+  const failed = replaySource({ recording: null, steps: PROGRAM, state: 'FAILED' });
+  assert.equal(failed.kind, 'planned'); assert.match(failed.label, /FAILED/); assert.match(failed.label, /chưa chắc/);
+});
+
+test('the empty-data message tells the Operator what is missing and what the replay is', async () => {
+  const { executionState, dataSource } = await import('../renderer/execution-model.mjs');
+  const done = executionState({ running: false, last: { state: 'COMPLETED' } }, {});
+  assert.match(dataSource(done, {}).label, /Edge runtime/);
+});

@@ -32,6 +32,20 @@ function evaluatePermissions(perms, requiredOrganizationId, allowedRoles = DEFAU
   return hit ? { ok: true, scope: 'organization', organizationId: hit.organizationId } : { ok: false, reason: 'wrong_organization_or_inactive' };
 }
 
+/** One registry row as the Desktop shows it. `usable` is the only "may be used" state: registered or READY alone is not enough. */
+function normalizeSchoolModel(row) {
+  if (!row || typeof row !== 'object' || typeof row.id !== 'string') return null;
+  const text = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : null);
+  const status = text(row.status, 20);
+  const validation = row.validation && typeof row.validation === 'object' ? row.validation : {};
+  return {
+    id: row.id, catalogKey: text(row.catalogKey), name: text(row.name), version: text(row.version), source: text(row.source), license: text(row.license, 600),
+    robotType: text(row.robotType), runtime: text(row.runtime), status, active: row.active === true, usable: row.active === true && status === 'READY',
+    inferenceVerified: validation.inferenceVerified === true, checksumMatches: validation.checksumMatches === true,
+    createdAt: text(row.createdAt, 40), updatedAt: text(row.updatedAt, 40),
+  };
+}
+
 class OperatorAuth {
   constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, log = () => {} }) {
     Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, log });
@@ -129,8 +143,28 @@ class OperatorAuth {
     if (!v?.ok || !this.isAuthorized()) throw new Error(`operator_required:${v?.reason || 'not_signed_in'}`);
   }
 
+  /**
+   * Models the School Admin registered for THIS school (the organisation the Operator was verified against). Read-only; the access token never leaves main.
+   * Route: GET /education-admin/organizations/{orgId}/ai-models -> a bare ARRAY. A School Admin sees every status, an Instructor only the active ones.
+   */
+  async getModelCatalogue() {
+    await this.assertAuthorized();
+    const organizationId = this.verified?.organizationId;
+    if (!organizationId) throw new Error('model_catalogue_organization_missing');
+    const cfg = this.getConfig();
+    const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API');
+    let response;
+    try { response = await this.fetchImpl(`${base}/education-admin/organizations/${encodeURIComponent(organizationId)}/ai-models`, { method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${this.session.token}` }, signal: AbortSignal.timeout(10000) }); }
+    catch { throw new Error('model_catalogue_unavailable'); }
+    if (response.status === 503) throw new Error('model_catalogue_not_available');
+    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 || response.status === 404 ? 'model_catalogue_not_authorized' : `model_catalogue_http_${response.status}`);
+    const data = await response.json().catch(() => null);
+    if (!Array.isArray(data)) throw new Error('model_catalogue_response_invalid');
+    return { organizationId, items: data.map(normalizeSchoolModel).filter(Boolean) };
+  }
+
   logout() { this._revoke('logout'); this.verified = null; return this.status(); }
   status() { return { signedIn: Boolean(this.session), authorized: this.isAuthorized(), reason: this.verified?.ok ? null : (this.verified?.reason || 'not_signed_in'), scope: this.verified?.scope || null, expiresAt: this.session?.expiresAt || null }; }
 }
 
-module.exports = { OperatorAuth, evaluatePermissions, REQUIRED, DEFAULT_OPERATOR_ROLES };
+module.exports = { OperatorAuth, evaluatePermissions, normalizeSchoolModel, REQUIRED, DEFAULT_OPERATOR_ROLES };

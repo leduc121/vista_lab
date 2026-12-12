@@ -64,3 +64,4 @@ renderer/assets/SO-Arm101.glb
 Thumbs.db
 .idea/
 .vscode/
+build-info.json

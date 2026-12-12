@@ -2,6 +2,7 @@ import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
+import { robotSetupView } from './robot-setup.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -335,7 +336,7 @@ async function loginView(prefillUsername) {
       forgotBtn
     ),
     h('div', { style: 'margin-top: 12px;' }, setupBtn),
-    h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => operatorLoginView() }, 'Đăng nhập người vận hành (Operator)')),
+    h('div', { style: 'margin-top: 8px;' }, h('button', { type: 'button', class: 'link-btn', 'data-id': 'open-robot-setup', onclick: () => openRobotSetup(() => loginView()) }, 'Thiết lập robot (Robot Setup)')),
     cfg.persistentSession === false
       ? h('div', { class: 'faint', style: 'margin-top: 10px;' }, 'Lưu phiên an toàn chưa khả dụng trên thiết bị này; bạn sẽ cần đăng nhập lại khi đóng ứng dụng.')
       : false,
@@ -481,16 +482,77 @@ function operatorLoginView(message) {
       h('label', { class: 'f-label' }, 'Email'), fEmail,
       h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
       err, btn,
-      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => loginView() }, '← Đăng nhập học sinh'))))));
+      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => openRobotSetup(() => operatorLoginView()) }, 'Thiết lập robot (đổi trường hoặc Resource)')),
+      ))));
   fEmail.focus();
+}
+
+function operatorModelsView() {
+  const page = h('div', { class: 'sheet-container op-page' }); sheetEl.replaceChildren(page);
+  const list = h('div', { class: 'op-grid' }), notice = h('div', { class: 'faint', role: 'status' }); let loading = false;
+  const refresh = async () => {
+    if (loading) return; loading = true; notice.textContent = 'Loading authorized model catalogue…';
+    try {
+      const response = await bridge.operatorModels(), items = Array.isArray(response?.items) ? response.items : [];
+      const stateOf = (m) => m.usable ? ['ok', 'ACTIVE'] : m.status === 'READY' ? ['warn', 'READY · NOT ACTIVE'] : m.status === 'FAILED' ? ['bad', 'CHECK FAILED'] : m.status === 'DISABLED' ? ['warn', 'DISABLED'] : ['warn', String(m.status || 'REGISTERED')];
+      list.replaceChildren(...items.map((model) => { const [tone, label] = stateOf(model); return h('article', { class: 'op-tile', 'data-testid': 'model-tile' }, h('h3', {}, model.name || model.catalogKey || 'Unnamed registered model'), h('span', { class: `op-badge ${tone}` }, label), h('p', {}, `Version: ${model.version || '—'} · Robot: ${model.robotType || '—'} · Runtime: ${model.runtime || '—'}`), h('p', { class: 'faint' }, `Source: ${model.source || '—'}`), h('p', { class: 'faint' }, model.inferenceVerified ? 'Inference verified.' : 'Inference not verified. Registered metadata only.'), model.license ? h('details', {}, h('summary', {}, 'License'), h('p', {}, model.license)) : '', h('small', {}, `Registered ${model.createdAt ? new Date(model.createdAt).toLocaleString() : 'date unavailable'} · ID ${model.id}`)); }));
+      const usable = items.filter((m) => m.usable).length;
+      notice.textContent = items.length ? `${items.length} registered for your school, ${usable} active. Registration and activation are managed by the School Admin in Web LMS.` : 'No models are visible for your school yet. A School Admin registers and activates them in Web LMS (an Instructor sees only active models).';
+    } catch (error) { list.replaceChildren(); notice.textContent = error.message.includes('not_available') ? 'The model registry is not available on this server yet.' : error.message.includes('not_authorized') ? 'This account cannot view the model registry of the configured school. Check the school bound to this station.' : `Model catalogue unavailable: ${error.message}`; }
+    finally { loading = false; }
+  };
+  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Registered metadata only. No checkpoint downloads, model selection persistence, inference, or robot execution.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
+  const preparation = h('section', { class: 'op-tile' }, h('h2', {}, 'Station preparation'), h('p', {}, 'Registered, selected, runtime available, and ready for inference are separate states. No station model selection contract exists, so nothing is presented as selected or ready.'), h('div', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'), h('p', {}, 'Model registration is performed in Web LMS by authorized School Admins. This view does not import checkpoints or produce model outputs.'), h('button', { class: 'ghost', disabled: true }, 'Selection unavailable'));
+  const workspace = h('section', { class: 'op-tile vla-workspace' }, h('h2', {}, 'Future VLA workspace'),
+    h('div', { class: 'vla-fields' }, h('label', {}, 'Selected model', h('input', { disabled: true, placeholder: 'No model selected' })), h('label', {}, 'Robot target', h('input', { disabled: true, placeholder: 'SO-101 target not configured for VLA' })), h('label', {}, 'Prompt', h('textarea', { disabled: true, placeholder: 'Model integration required' }))),
+    h('div', { class: 'vla-state-grid' }, h('div', {}, h('strong', {}, 'Camera preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Action preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Simulation results'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Inference status'), h('span', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'))));
+  page.append(heading, notice, list, preparation, workspace);
+  void refresh();
+}
+
+function operatorHistoryView() {
+  const page = h('div', { class: 'sheet-container op-page' }); sheetEl.replaceChildren(page);
+  const list = h('div', { class: 'program-list' }), notice = h('div', { class: 'faint', role: 'status' });
+  const load = async () => {
+    notice.textContent = 'Loading local execution records…';
+    try { const rows = await bridge.programHistory();
+      list.replaceChildren(...rows.map((row) => h('article', { class: 'program-card' }, h('div', { class: 'program-card-head' }, h('h3', {}, row.assignmentTitle || 'Approved program'), h('span', { class: `op-badge ${row.state === 'SUCCEEDED' ? 'ok' : 'warn'}` }, row.state || 'UNKNOWN')),
+        h('dl', { class: 'program-summary' }, h('dt', {}, 'Execution'), h('dd', {}, row.id || '—'), h('dt', {}, 'Robot'), h('dd', {}, row.robotName || row.robotId || '—'), h('dt', {}, 'Student'), h('dd', {}, row.studentName || '—'), h('dt', {}, 'Date'), h('dd', {}, row.at ? new Date(row.at).toLocaleString() : '—'), h('dt', {}, 'Duration'), h('dd', {}, row.durationMs ? `${Math.round(row.durationMs / 1000)} s` : '—')),
+        row.code || row.detail ? h('details', {}, h('summary', {}, 'Error/result details'), h('pre', {}, [row.code, row.detail].filter(Boolean).join('\n'))) : '')));
+      notice.textContent = rows.length ? `Showing ${rows.length} recent local execution records. Server-side completion history is not exposed by the current Desktop contract.` : 'No completed execution records are available in this station log yet.';
+    } catch (error) { notice.textContent = `Execution history unavailable: ${error.message}`; }
+  };
+  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Execution History'), h('p', { class: 'view-subline' }, 'Recent approved-program attempts recorded by this station.')), h('button', { class: 'ghost', onclick: load }, 'Refresh')), notice, list); void load();
+}
+
+function operatorDevicesView() {
+  const page = h('div', { class: 'sheet-container op-page' }); sheetEl.replaceChildren(page);
+  const grid = h('div', { class: 'op-grid' }), notice = h('div', { class: 'faint', role: 'status' });
+  const refresh = async () => {
+    notice.textContent = 'Checking station and Edge diagnostics…';
+    const [setup, edge, lab, program, acceptance] = await Promise.all([bridge.setup.status().catch((e) => ({ error: e.message })), bridge.edgeDiagnostics().catch((e) => ({ error: e.message })), bridge.lelabStatus().catch((e) => ({ error: e.message })), bridge.programStatus().catch((e) => ({ error: e.message })), bridge.setup.acceptance().catch((e) => ({ error: e.message }))]);
+    const binding = setup?.binding || setup || {};
+    const tile = (title, value, detail, tone = '') => h('article', { class: `op-tile ${tone}` }, h('h3', {}, title), h('strong', {}, value || 'Unknown'), h('p', {}, detail || ''));
+    const checks = Array.isArray(acceptance?.checks) ? acceptance.checks : [];
+    grid.replaceChildren(tile('Station identity', binding.deviceId || 'Not enrolled', `Robot: ${binding.robotId || 'not bound'} · School: ${binding.organizationId || 'not pinned'}`, binding.deviceId ? 'ok' : 'warn'), tile('Desktop Edge Runtime', edge?.health?.version || edge?.state || 'Unknown', edge?.error || `${edge?.runtimeProfile || 'profile unknown'} · MuJoCo ${edge?.simulationReady ? 'ready' : 'not ready'} · LeRobot drivers ${edge?.driversReady ? 'ready' : 'not ready'}`, edge?.state === 'READY' ? 'ok' : 'warn'), tile('SO-101 USB visibility', binding.follower?.present ? 'Follower detected' : 'Not detected', binding.follower?.serial || binding.followerSerial || 'No configured follower serial', binding.follower?.present ? 'ok' : 'warn'), tile('Robot binding', binding.robotName || binding.robotId || 'Not bound', binding.robotId ? `Robot ${binding.robotId}` : 'Use Robot Setup to assign a station Resource.', binding.robotId ? 'ok' : 'warn'), tile('Robot Control Station', lab?.service?.state || 'Unknown', `Owner: ${lab?.hardware?.owner || 'NONE'} · Program: ${program?.running ? 'running' : program?.last?.state || 'idle'}`), tile('Installed Edge Agent', 'Not monitored by Desktop', 'External service/API polling and heartbeat are not exposed in this Desktop contract. Process presence does not prove registration or connectivity.', 'warn'));
+    notice.textContent = acceptance?.overall ? `Station readiness: ${acceptance.overall}. ${checks.map((c) => `${c.label || c.name}: ${c.state}`).join(' · ')}` : acceptance?.error || 'Readiness checks are unavailable.';
+  };
+  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Devices & Station'), h('p', { class: 'view-subline' }, 'Station identity, robot binding, Edge health, USB visibility, and readiness.')), h('div', {}, h('button', { class: 'ghost', onclick: refresh }, 'Refresh'), h('button', { class: 'primary', onclick: () => { void bridge.programStatus().then((p) => p?.running ? alert('A program is running. Setup is unavailable until it stops.') : openRobotSetup(() => operatorLoginView())); } }, 'Robot Setup'))), notice, grid, h('button', { class: 'ghost', onclick: () => robotControlStationView() }, 'Open Robot Control Station'), h('details', { class: 'op-tile' }, h('summary', {}, 'Readiness limits'), h('p', {}, 'USB presence and a simulation engine do not prove API authentication, device registration, or a real SO-101 connection. No physical test was run.'))); void refresh();
+}
+
+function openRobotSetup(back) {
+  clearTimers();
+  user = null;
+  robotSetupView({ h, bridge, root, onClose: back });
 }
 
 function operatorShell() {
   clearTimers();
+  view = 'operator';
   sheetEl = h('div', { class: 'work-sheet' });
   const state = h('div', { class: 'profile-meta' }, 'Operator · robot.control');
   const stop = stopBar({ h, bridge });
-  const views = [['overview', 'Tổng quan trạm'], ['programs', 'Approved Programs'], ['station', 'Robot Control Station']];
+  const views = [['programs', 'Robot Programs'], ['models', 'AI Models / VLA'], ['devices', 'Devices & Station'], ['history', 'Execution History']];
   const nav = h('nav', { class: 'sidebar-nav' }, views.map(([key, label]) => h('button', { 'data-k': key, onclick: () => go(key) }, label)));
   root.replaceChildren(h('div', { class: 'app-shell' },
     h('aside', { class: 'app-sidebar' },
@@ -509,8 +571,9 @@ function operatorShell() {
     watch();
     const tools = { h, bridge, every, sheet: sheetEl, onDispose: (fn) => timers.push(fn), go };
     if (key === 'programs') programsView(tools);
-    else if (key === 'station') robotControlStationView();
-    else overviewView(tools);
+    else if (key === 'models') operatorModelsView();
+    else if (key === 'devices') operatorDevicesView();
+    else if (key === 'history') operatorHistoryView();
   }
   // Authorization can end at any time (token expiry, revoked permission): fall back to the Operator login. While a program is still running the
   // screen stays, so that Stop remains in reach; motor permission is withdrawn either way.
@@ -523,7 +586,7 @@ function operatorShell() {
       if (!programs?.running) operatorLoginView('Phiên Operator đã hết hạn hoặc bị thu hồi. Đăng nhập lại để tiếp tục.');
     }, 1000);
   }
-  go('overview');
+  go('programs');
 }
 
 /* ==========================================================================
@@ -2216,14 +2279,7 @@ window.addEventListener('vista:temporary-password-expired', async () => {
   await call('logout').catch(() => {});
   loginView().then(() => { const error = root.querySelector('.err'); if (error) error.textContent = 'Mật khẩu tạm đã hết hạn. Liên hệ trường để được cấp lại.'; });
 });
-if (bridge.restoreSession) {
-  bridge.restoreSession().then((state) => {
-    if (state?.passwordChangeRequired) passwordChangeView();
-    else if (state?.user) { user = state.user; shell(); }
-    else loginView();
-  }).catch(() => loginView());
-} else if (urlParams && urlParams.get('screen') === 'labs') {
-  call('me').then((u) => { user = u; shell(); }).catch(() => loginView());
-} else {
-  loginView();
-}
+window.addEventListener('vista:session-expired', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
+window.addEventListener('vista:session-rotated', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
+window.addEventListener('vista:password-change-required', () => operatorLoginView('Student workflows are disabled in Operator Desktop.'));
+operatorLoginView();

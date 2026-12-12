@@ -2,7 +2,7 @@
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
 import { preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
-import { dataSource, executionState, jointRows, progressText, stepText, JOINT_LABELS } from './execution-model.mjs';
+import { dataSource, executionState, jointRows, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
 let dismissed = null;   // the finished run the Operator has closed
@@ -105,7 +105,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   function renderList() {
     if (disposed || execution) return;
     page.replaceChildren(
-      title(h, 'Approved Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
+      title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
       loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')
@@ -122,7 +122,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const stop = h('button', { class: 'danger-action execution-stop', onclick: async () => { await bridge.programStop(); } }, 'STOP');
     const back = h('button', { class: 'ghost', hidden: true, onclick: () => { dismissed = id; closeExecution(); draw(); load(); } }, 'Về danh sách');
     const camera = h('button', { class: 'ghost', onclick: () => view.viewer?.resetCamera() }, 'Đặt lại camera');
-    const view = { id, viewer: null, closed: false, telemetry: {}, timer: null };
+    const view = { id, viewer: null, closed: false, telemetry: {}, timer: null, replay: null, replayTimer: null };
+    const replayButton = h('button', { class: 'ghost', hidden: true, onclick: () => (view.replay && !view.replay.done ? endReplay() : beginReplay()) }, 'Phát lại');
     page.replaceChildren(h('div', { class: 'execution-view' },
       title(h, program.context?.assignmentTitle || 'Thực thi chương trình',
         `${program.context?.studentName || '—'} · ${robotName(program)} · lượt ${id.slice(0, 8)}`, modeBadge(h, program), badge),
@@ -131,7 +132,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         h('section', { class: 'execution-side' },
           h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
           h('h3', {}, 'Chương trình đã duyệt'), steps)),
-      h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, back, stop))));
+      h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, replayButton, back, stop))));
     mountTwinViewer(holder).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
       .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
 
@@ -140,6 +141,9 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       const current = executionState({ running: state.running === id, stopping: state.stopping, last: state.running === id ? null : state.last }, t);
       const data = dataSource(current, t);
       badge.textContent = `${current.code} · ${current.label}`; badge.className = `op-badge ${current.tone}`;
+      replayButton.hidden = state.running === id;
+      if (view.replay && state.running === id) { clearInterval(view.replayTimer); view.replay = null; replayButton.textContent = 'Phát lại'; }   // a run starting ends any playback
+      if (view.replay) return finishUpdate(current);      // a playback owns the pose, the table and the source line until it is stopped
       source.textContent = data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
       holder.classList.toggle('frozen', Boolean(t.sample) && !data.live);
       joints.replaceChildren(...jointRows(t.sample).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
@@ -153,11 +157,44 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         view.viewer.setPose(pose.radians);
         outside.textContent = pose.outside.length ? `Ngoài dải của mô hình 3D (hình vẽ bị giữ ở giới hạn): ${pose.outside.map((n) => JOINT_LABELS[n]).join(', ')}` : '';
       }
+      finishUpdate(current);
+    };
+    const finishUpdate = (current) => {
+      const running = state.running === id;
       stop.disabled = !running; back.hidden = running;
       const last = !running ? state.last : null;
       result.replaceChildren(last ? h('div', { class: `execution-result ${current.tone}` },
         h('strong', {}, `Kết quả: ${last.state}`), last.code ? h('div', {}, `${last.code}: ${resultText(last.code)}`) : '', last.detail ? h('pre', {}, last.detail) : '') : '');
       log.textContent = (state.lines || []).join('\n') || 'Chưa có dòng nhật ký.';
+    };
+    /** Playback of a finished run: the recorded measurement when the agent reported one, otherwise the approved plan, labelled as such. */
+    const drawFrame = (src, t) => {
+      const frame = src.at(t);
+      joints.replaceChildren(...jointRows({ commanded: frame.commanded, measured: frame.measured }).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
+      source.textContent = `${src.label} · ${t.toFixed(1)} / ${src.duration.toFixed(1)} s`; source.className = 'twin-source';
+      progress.textContent = progressText({ phase: frame.phase, step: frame.step }, program.steps);
+      [...steps.children].forEach((li, i) => li.classList.toggle('current', frame.phase === 'program' && i === frame.step));
+      if (view.viewer) {
+        const pose = poseFromReadings(frame.measured || frame.commanded);
+        view.viewer.setPose(pose.radians);
+        outside.textContent = pose.outside.length ? `Ngoài dải của mô hình 3D (hình vẽ bị giữ ở giới hạn): ${pose.outside.map((n) => JOINT_LABELS[n]).join(', ')}` : '';
+      }
+    };
+    const endReplay = () => { clearInterval(view.replayTimer); view.replay = null; replayButton.textContent = 'Phát lại'; view.update(); };
+    const beginReplay = async () => {
+      if (state.running === id) return;
+      clearInterval(view.replayTimer);
+      const recording = await bridge.programRecording?.().catch(() => null);
+      const src = replaySource({ recording: recording?.id === id ? recording : null, steps: program.steps, state: state.last?.state });
+      if (!src) { source.textContent = 'Không có dữ liệu hay chương trình để phát lại.'; return; }
+      const started = performance.now();
+      view.replay = { src, done: false }; replayButton.textContent = 'Dừng phát lại';
+      const frame = () => {
+        const t = Math.min((performance.now() - started) / 1000, src.duration);
+        drawFrame(src, t);
+        if (t >= src.duration) { clearInterval(view.replayTimer); view.replay.done = true; replayButton.textContent = 'Phát lại'; }
+      };
+      view.replayTimer = setInterval(frame, 50); frame();
     };
     const poll = async () => {
       if (view.closed || state.running !== id || !bridge.programTelemetry) return;
@@ -174,7 +211,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
 
   function closeExecution() {
     if (!execution) return;
-    execution.closed = true; clearInterval(execution.timer); execution.viewer?.dispose(); execution = null; listKey = '';
+    execution.closed = true; clearInterval(execution.timer); clearInterval(execution.replayTimer); execution.viewer?.dispose(); execution = null; listKey = '';
   }
 
   function draw() {

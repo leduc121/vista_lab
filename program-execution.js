@@ -11,6 +11,7 @@ const { OWNERS } = require('./lelab-policy');
 
 const PREFLIGHT_VALID_MS = 60000;
 const TELEMETRY_SCHEMA = 'vista.so101.telemetry.v1';
+const MAX_RECORDED = 6000;     // 10 min at the agent's 10 Hz: far above the 120 s plan limit plus transit
 const JOINTS = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 
 /** A telemetry line from the Edge executor, reduced to known fields with finite numbers; anything else is dropped (display only). */
@@ -22,11 +23,13 @@ function telemetrySample(m, receivedAt) {
 }
 
 class ProgramExecution {
-  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now }) {
+  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true }) {
     this.now = now; this.checked = null;
+    this.allows = allows;             // Robot Setup: the station serves exactly one Robot Resource
     this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
     this.listed = new Map(); this.child = null; this.running = null; this.program = null; this.lines = []; this.errors = []; this.last = null;
     this.sample = null; this.startedAt = null; this.stopping = false;
+    this.recorded = { id: null, samples: [], truncated: false };
   }
 
   _spawn(extra, onMessage) {
@@ -51,8 +54,9 @@ class ProgramExecution {
       child.once('error', reject);
       child.once('exit', (code) => {
         if (code !== 0 || !found) return reject(new Error('program_list_failed'));
-        this.listed = new Map(found.map((e) => [e.id, e]));
-        return resolve(found);
+        const shown = found.map((e) => (this.allows(e.robotId) ? e : { ...e, valid: false, otherResource: true }));
+        this.listed = new Map(shown.map((e) => [e.id, e]));
+        return resolve(shown);
       });
     });
   }
@@ -82,6 +86,7 @@ class ProgramExecution {
   start(id, { supported = false } = {}) {
     if (this.child) throw new Error('program_already_running');
     const program = this.listed.get(id);
+    if (program && !this.allows(program.robotId)) throw new Error('resource_not_bound');
     if (!program?.valid) throw new Error('program_not_listed');
     if (program.physical && !this.commissioning) throw new Error('physical_not_commissioned');
     if (program.physical && supported !== true) throw new Error('support_not_confirmed');
@@ -90,21 +95,34 @@ class ProgramExecution {
     this.arbiter.acquire(OWNERS.APPROVED_PROGRAM, 'approved program');       // throws hardware_busy while Teleoperation or the Edge runtime holds the arms
     this.running = id; this.program = program; this.lines = []; this.errors = []; this.last = null;
     this.sample = null; this.startedAt = this.now(); this.stopping = false;
+    this.recorded = { id, samples: [], truncated: false };      // kept after the run ends (COMPLETED, STOPPED or FAILED) for replay, until the next run starts
     let result = null;
     const finish = (code) => {
       if (this.running !== id) return;
       this.last = { ...(result || { state: 'FAILED', code: `PROCESS_EXIT_${code}` }), program, detail: result ? '' : this.errors.join('\n') };
       this.child = null; this.running = null; this.listed.delete(id);
       this.arbiter.release(OWNERS.APPROVED_PROGRAM);
-      this.log({ event: 'program_finished', id, state: this.last.state });
+      this.log({ event: 'program_finished', id, state: this.last.state, code: this.last.code || null, detail: this.last.detail || null, durationMs: Math.max(0, this.now() - this.startedAt), program: { id: program.id, robotId: program.robotId, physical: Boolean(program.physical), sourceSha256: program.sourceSha256 || null, planSha256: program.planSha256 || null, context: { studentName: program.context?.studentName || null, assignmentTitle: program.context?.assignmentTitle || null, className: program.context?.className || null, courseTitle: program.context?.courseTitle || null, robot: program.context?.robot ? { name: program.context.robot.name, serialNo: program.context.robot.serialNo } : null } } });
     };
     try {
-      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample; else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
+      this.child = this._spawn(['--run', id, ...(program.physical ? ['--confirm-physical'] : [])], (m) => { if (m.type === 'result') result = m; else if (m.type === 'telemetry') this._sample(m); else if (m.type === 'log') this.lines = [...this.lines, String(m.text)].slice(-30); });
     } catch (error) { finish('spawn'); throw error; }
     this.child.once('error', () => finish('error'));
     this.child.once('exit', finish);
     this.log({ event: 'program_started', id });
   }
+
+  _sample(message) {
+    const sample = telemetrySample(message, this.now());
+    if (!sample) return;
+    this.sample = sample;
+    if (this.recorded.samples.length >= MAX_RECORDED) { this.recorded.truncated = true; return; }
+    const { receivedAt: _unused, seq: _seq, ...kept } = sample;
+    this.recorded.samples.push(kept);
+  }
+
+  /** Every sample the agent reported for the current or the last run. Display data only: memory, no process, no port. */
+  recording() { return { id: this.recorded.id, samples: this.recorded.samples.slice(), truncated: this.recorded.truncated }; }
 
   /** Never gated: asks the running program to stop. */
   stop() {
@@ -124,7 +142,7 @@ class ProgramExecution {
 }
 
 /** Environment variables (development) or `<userData>/execution.json` (installed app). Off unless python, agent directory and identity all exist. */
-function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
+function fromEnvironment(env, { arbiter, log, allows, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
   let saved = {};
   if (configFile) { try { saved = JSON.parse(readFile(configFile, 'utf8')) || {}; } catch { saved = {}; } }
   const agentDir = env.VISTA_EXECUTION_AGENT_DIR || saved.agentDir, python = env.VISTA_EXECUTION_PYTHON || saved.python, identity = env.VISTA_EXECUTION_IDENTITY || saved.identity;
@@ -134,7 +152,7 @@ function fromEnvironment(env, { arbiter, log, exists = fs.existsSync, configFile
   const installedModel = path.join(agentDir, '..', 'model', 'so101');
   const configuredModel = env.VISTA_SO101_MODEL_DIR || (typeof saved.modelDir === 'string' ? saved.modelDir : '');
   const modelDir = configuredModel || (exists(installedModel) ? installedModel : '');
-  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log });
+  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log, allows });
 }
 
 module.exports = { ProgramExecution, fromEnvironment, telemetrySample };

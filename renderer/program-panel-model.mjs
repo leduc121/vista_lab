@@ -44,6 +44,7 @@ export function programFacts(program) {
 
 /** Why Start is not offered, or '' when it is. */
 export function startBlocker(program, { running, commissioned, posed, supported, now = Date.now() } = {}) {
+  if (program.otherResource) return 'Station đang gắn với Robot Resource khác. Xem Thiết lập robot.';
   if (!program.valid) return 'Kế hoạch không hợp lệ hoặc không khớp dấu vân tay đã duyệt.';
   if (!program.context) return 'Không có thông tin học sinh/bài tập từ server.';
   if (running) return 'Đang có một chương trình chạy.';
