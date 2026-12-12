@@ -33,7 +33,7 @@ test('a code for this Station robot and school gives it a new identity; the old 
   assert.equal(r.station.bytes()['so101-pair.json'], pair);
   assert.equal(r.station.bytes()['commissioning.json'], commissioning);
   assert.equal(JSON.parse(fs.readFileSync(result.backup, 'utf8')).identity, before.identity, 'the backup holds the old execution.json');
-  assert.equal(fs.statSync(after.identity).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(after.identity).mode & 0o777, 0o600);   // POSIX modes only
   assert.equal(result.previousDeviceId, f.DEVICE_OLD);
 });
 
