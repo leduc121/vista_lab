@@ -57,6 +57,19 @@ test('a bad code, a missing Station file and a missing path are refused before a
   await assert.rejects(adopt(r, 'x'), /station_school_not_pinned/);
 });
 
+test('without a code, a School Admin account registers a device bound to THIS Station robot and the Station adopts it', async (t) => {
+  const station = f.fakeStation(); t.after(station.cleanup);
+  const api = new StationApi({ getConfig: () => ({ educationApi: f.API, supabaseUrl: f.SUPABASE, supabaseAnonKey: 'anon' }), fetchImpl: station.backend.fetchImpl });
+  let asked = null;
+  const result = await adoptPhysicalIdentity({ configDir: station.configDir, api, obtainCode: async (target) => {
+    asked = target; await api.login({ email: 'admin-both@example.test', password: f.PASSWORD });
+    return (await api.registerDevice(target.organizationId, { name: 'SO-101 Physical Edge', robotId: target.robotId })).enrollmentCode;
+  } });
+  assert.deepEqual(asked, { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  assert.equal(station.backend.state.devices.get(result.deviceId).robotId, f.ROBOT_OLD);
+  assert.equal(station.backend.state.devices.get(f.DEVICE_OLD).status, 'active');
+});
+
 test('--check validates the Station and enrols nothing; agentDir and python are repointed only when given', async (t) => {
   const r = await rig(t);
   const check = await adopt(r, '', { dryRun: true });
