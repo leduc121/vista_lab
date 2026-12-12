@@ -225,7 +225,7 @@
     operatorLogin: async () => ({ authorized: true, signedIn: true, scope: 'preview' }),
     operatorLogout: async () => ({ authorized: false, signedIn: false }),
     operatorStatus: async () => ({ authorized: true, signedIn: true, scope: 'preview' }),
-    operatorModels: async () => ({ items: [], page: 1, pageSize: 50 }),
+    operatorModels: async () => ({ organizationId: null, items: [] }),
     programStatus: async () => ({ enabled: false, running: null, last: null, commissioned: false }),
     programList: async () => [],
     programHistory: async () => [],

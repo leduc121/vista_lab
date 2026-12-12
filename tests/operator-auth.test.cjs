@@ -139,23 +139,39 @@ test('Operator and Student sessions are independent: the Operator token never re
   const src = fs.readFileSync(path.join(__dirname, '..', 'operator-auth.js'), 'utf8'); assert.doesNotMatch(src, /service[_-]?role/i);
 });
 
-test('model catalogue uses the verified Operator token and the read-only Education API route', async () => {
+test('model catalogue reads the school registry of the verified organisation (a bare array) and marks only active READY models usable', async () => {
   const requests = [];
+  const row = { id: 'model-id', organizationId: ORG, catalogKey: 'evo1-so101', name: 'Evo-1 SO-101', version: 'final-40k', source: 'huggingface:x/y', license: 'MIT', robotType: 'SO-101', runtime: 'lerobot', status: 'READY', active: true, validation: { inferenceVerified: false, checksumMatches: true }, createdAt: '2026-12-11T14:45:32.379Z', updatedAt: '2026-12-11T14:45:32.409Z' };
   const auth = new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: async (url, options = {}) => {
     requests.push({ url: String(url), options });
     if (String(url).includes('grant_type=password')) return Response.json({ access_token: 'operator-token', refresh_token: 'refresh', expires_in: 3600 });
     if (String(url).endsWith('/me/permissions')) return Response.json(perms(member(['robot.control'])));
-    if (String(url).includes('/ai-models?')) return Response.json({ items: [{ id: 'model-id', name: 'Public model' }], page: 1, pageSize: 50 });
+    if (String(url).includes('/education-admin/organizations/')) return Response.json([row, { ...row, id: 'b', status: 'READY', active: false }, { ...row, id: 'c', status: 'REGISTERED', active: false }, { nope: true }]);
     throw new Error('unexpected request');
   } });
   await auth.login({ email: 'operator@example.test', password: 'pw-ok' });
   const catalogue = await auth.getModelCatalogue();
   const request = requests.at(-1);
   assert.equal(request.options.method, 'GET');
-  assert.match(request.url, /\/api\/v1\/ai-models\?page=1&pageSize=50$/);
+  assert.match(request.url, new RegExp(`/api/v1/education-admin/organizations/${ORG}/ai-models$`));
   assert.equal(request.options.headers.Authorization, 'Bearer operator-token');
-  assert.deepEqual(catalogue.items, [{ id: 'model-id', name: 'Public model' }]);
+  assert.equal(catalogue.organizationId, ORG);
+  assert.deepEqual(catalogue.items.map((m) => [m.id, m.usable]), [['model-id', true], ['b', false], ['c', false]]);
+  assert.equal(catalogue.items[0].inferenceVerified, false);
+  assert.equal(JSON.stringify(catalogue).includes('operator-token'), false);
   auth.logout();
+});
+
+test('model catalogue maps registry failures to stable errors and rejects a response that is not an array', async () => {
+  const serve = (status, body) => new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: async (url) => {
+    if (String(url).includes('grant_type=password')) return Response.json({ access_token: 't', refresh_token: 'r', expires_in: 3600 });
+    if (String(url).endsWith('/me/permissions')) return Response.json(perms(member(['robot.control'])));
+    return new Response(JSON.stringify(body), { status });
+  } });
+  for (const [status, body, message] of [[404, {}, 'model_catalogue_not_authorized'], [403, {}, 'model_catalogue_not_authorized'], [503, { code: 'AI_MODELS_NOT_AVAILABLE' }, 'model_catalogue_not_available'], [500, {}, 'model_catalogue_http_500'], [200, { items: [] }, 'model_catalogue_response_invalid']]) {
+    const auth = serve(status, body); await auth.login({ email: 'operator@example.test', password: 'pw-ok' });
+    await assert.rejects(() => auth.getModelCatalogue(), { message }); auth.logout();
+  }
 });
 
 test('pair config: operatorOrganizationId is optional but must be a UUID', () => {
