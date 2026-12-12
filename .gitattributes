@@ -1,0 +1,8 @@
+# Several tests read the source files themselves (handler inventory, hardware gate) and split them on "\n": keep LF on every platform, including Windows CI.
+*.js    text eol=lf
+*.cjs   text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.py    text eol=lf
+*.sh    text eol=lf
+*.md    text eol=lf
