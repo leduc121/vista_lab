@@ -441,8 +441,19 @@ function accountCodeView(mode, initialSchool = '', initialStudent = '') {
    Operator mode: independent of the Student login. Only the Robot Control Station is reachable; authorization (`robot.control`) is decided
    by the Education API and re-checked by the main process on every guarded call. No password is stored.
    ========================================================================== */
+// Login art: the SO-101 3D model of the Twin viewer (renderer/assets/so101/urdf, the same URDF and meshes the Web LMS Homepage draws), at rest, orbitable.
+// It shows no live data. If WebGL or the meshes are unavailable the previous static drawing is used so the login never depends on 3D.
+let loginTwin = null;
+function disposeLoginTwin() { try { loginTwin?.dispose(); } catch { /* the view is going away */ } loginTwin = null; }
+function loginRobotArt() {
+  const holder = h('div', { class: 'login-robot-art login-robot-3d', 'data-testid': 'login-robot-3d', 'aria-label': 'SO-101 3D model' });
+  mountTwinViewer(holder).then((viewer) => { if (!holder.isConnected) viewer.dispose(); else { disposeLoginTwin(); loginTwin = viewer; } })
+    .catch(() => { holder.classList.remove('login-robot-3d'); holder.replaceChildren(robotSvg()); });
+  return holder;
+}
+
 function operatorLoginView(message) {
-  clearTimers();
+  clearTimers(); disposeLoginTwin();
   user = null;
   const fEmail = h('input', { type: 'email', placeholder: 'Email người vận hành', autocomplete: 'username' });
   const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
@@ -474,7 +485,7 @@ function operatorLoginView(message) {
   root.replaceChildren(h('div', { class: 'login-view' },
     h('div', { class: 'login-brand-panel' },
       h('div', { class: 'login-brand-head' }, h('h1', {}, 'VISTA Lab Station'), h('span', { class: 'pill-tag neutral' }, 'Operator mode')),
-      h('div', { class: 'login-robot-art' }, robotSvg()),
+      loginRobotArt(),
       h('div', { class: 'login-brand-foot' }, h('h2', {}, 'Robot Control Station'), h('p', {}, 'Chỉ dành cho người vận hành được ủy quyền (robot.control). Quyền được kiểm tra với máy chủ, không lưu mật khẩu trên thiết bị.'))),
     h('div', { class: 'login-form-panel' }, h('div', { class: 'login-sheet' },
       h('h2', {}, 'Đăng nhập người vận hành'),
@@ -547,6 +558,7 @@ function openRobotSetup(back) {
 }
 
 function operatorShell() {
+  disposeLoginTwin();
   clearTimers();
   view = 'operator';
   sheetEl = h('div', { class: 'work-sheet' });

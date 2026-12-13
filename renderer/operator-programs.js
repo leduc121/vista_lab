@@ -102,15 +102,37 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         h('button', { class: program.physical ? 'danger-action' : 'primary', disabled: Boolean(blocker), onclick: () => start(program) }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution')));
   };
 
+  // Search and filter act on the list already fetched (the whole approved queue); they never change what the server holds.
+  let query = '', classroomFilter = '';
+  const searchBox = h('input', { type: 'search', class: 'op-search', placeholder: 'Tìm học sinh, mã, bài tập…', 'aria-label': 'Tìm chương trình đã duyệt', oninput: (e) => { query = e.target.value; paintPrograms(); } });
+  const classroomSelect = h('select', { class: 'op-filter', 'aria-label': 'Lọc theo lớp', onchange: (e) => { classroomFilter = e.target.value; paintPrograms(); } });
+  const programHost = h('div', {}), countLine = h('div', { class: 'faint', 'aria-live': 'polite', 'data-testid': 'program-count' });
+  const matches = (p) => {
+    const c = p.context || {};
+    if (classroomFilter && c.classroomName !== classroomFilter) return false;
+    const q = query.trim().toLowerCase();
+    return !q || [c.studentName, c.studentCode, c.assignmentTitle, c.courseTitle, c.classroomName].some((v) => String(v || '').toLowerCase().includes(q));
+  };
+  function paintPrograms() {
+    if (disposed || execution) return;
+    const classrooms = [...new Set(programs.map((p) => p.context?.classroomName).filter(Boolean))].sort();
+    if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
+    classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
+    const shown = programs.filter(matches);
+    countLine.textContent = programs.length ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
+    programHost.replaceChildren(loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')
+      : shown.length ? h('div', { class: 'program-list' }, ...shown.map(card))
+        : programs.length ? h('div', { class: 'op-empty' }, 'Không có chương trình khớp bộ lọc.')
+          : h('div', { class: 'op-empty' }, 'Chưa có chương trình nào chờ chạy. Instructor duyệt một bài nộp trong Lab Session thì chương trình sẽ hiện ở đây.'));
+  }
   function renderList() {
     if (disposed || execution) return;
     page.replaceChildren(
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')
-        : programs.length ? h('div', { class: 'program-list' }, ...programs.map(card))
-          : h('div', { class: 'op-empty' }, 'Chưa có chương trình nào chờ chạy. Instructor duyệt một bài nộp trong Lab Session thì chương trình sẽ hiện ở đây.'));
+      h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), countLine, programHost);
+    paintPrograms();
   }
 
   /** One persistent screen per run: the 3D canvas is mounted once and only the text around it is redrawn. */

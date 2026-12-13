@@ -636,6 +636,15 @@ button.btn-row-action:disabled {
   margin: 32px 0;
 }
 
+.login-robot-3d {
+  width: 100%;
+  height: clamp(220px, 38vh, 380px);
+  border-radius: 14px;
+  overflow: hidden;
+  background: #111718;
+}
+.login-robot-3d canvas { width: 100%; height: 100%; display: block; }
+
 .login-brand-foot h2 {
   font-size: 18px;
   font-weight: 600;
