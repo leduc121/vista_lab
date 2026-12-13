@@ -19,6 +19,7 @@
     "dist:win": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --win nsis",
     "dist:mac": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --mac dmg",
     "release:checksums": "node scripts/finalize-release.cjs",
+    "test:package": "bash scripts/verify-installed-package.sh",
     "test:installer": "bash -n install.sh && node tests/assemble-download-release.test.cjs && node scripts/validate-download-release.cjs --artifact-dir dist/phase6-candidate && bash tests/linux-installer.test.sh"
   },
   "devDependencies": {
