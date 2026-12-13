@@ -610,7 +610,9 @@ button.btn-row-action:disabled {
 
 .login-brand-panel {
   background-color: var(--ground);
-  padding: 48px;
+  box-sizing: border-box;
+  height: 100vh;
+  padding: 40px 48px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -637,13 +639,24 @@ button.btn-row-action:disabled {
 }
 
 .login-robot-3d {
+  position: relative;
   width: 100%;
-  height: clamp(220px, 38vh, 380px);
-  border-radius: 14px;
+  flex: 1 1 0;
+  height: 0;
+  min-height: 320px;
+  margin: 16px 0;
+  border-radius: 16px;
   overflow: hidden;
-  background: #111718;
+  background: #0b1023;
+  color: #a3acc4;
+  font-size: 13px;
 }
-.login-robot-3d canvas { width: 100%; height: 100%; display: block; }
+.login-robot-3d.is-loading { display: flex; align-items: center; justify-content: center; }
+.login-robot-3d canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.login-robot-labels { position: absolute; inset: 0; pointer-events: none; }
+.login-robot-label { position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 6px; font: 12px/1 ui-monospace, 'JetBrains Mono', monospace; color: #c4cbde; white-space: nowrap; }
+.login-robot-label i { width: 6px; height: 6px; margin-left: -3px; border-radius: 50%; background: #c4e7e5; box-shadow: 0 0 0 2px rgba(196, 231, 229, 0.25); }
+.login-robot-label span::before { content: ''; display: inline-block; width: 18px; height: 1px; margin-right: 6px; vertical-align: middle; background: rgba(196, 231, 229, 0.55); }
 
 .login-brand-foot h2 {
   font-size: 18px;

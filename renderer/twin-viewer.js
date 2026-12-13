@@ -76,20 +76,20 @@ export function frameJointTargets(frame, now = Date.now()) {
   return targets;
 }
 
-function toArrayBuffer(value) {
+export function toArrayBuffer(value) {
   if (value instanceof ArrayBuffer) return value;
   if (value?.data) return Uint8Array.from(value.data).buffer;
   return Uint8Array.from(value).buffer;
 }
 
-async function readUrdf() {
+export async function readUrdf() {
   if (window.vista?.loadTwinUrdf) return window.vista.loadTwinUrdf();
   const response = await fetch('/renderer/assets/so101/urdf/so101_new_calib.urdf');
   if (!response.ok) throw new Error(`URDF request returned ${response.status}`);
   return response.text();
 }
 
-async function readMesh(filename) {
+export async function readMesh(filename) {
   if (!MESHES.has(filename)) throw new Error('URDF requested a mesh outside the VISTA SO-101 allowlist.');
   if (window.vista?.loadTwinMesh) return window.vista.loadTwinMesh(filename);
   const response = await fetch(`/renderer/assets/so101/meshes/${encodeURIComponent(filename)}`);

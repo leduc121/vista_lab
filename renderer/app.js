@@ -1,4 +1,5 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
+import { mountLoginRobot } from './login-robot.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
@@ -441,14 +442,15 @@ function accountCodeView(mode, initialSchool = '', initialStudent = '') {
    Operator mode: independent of the Student login. Only the Robot Control Station is reachable; authorization (`robot.control`) is decided
    by the Education API and re-checked by the main process on every guarded call. No password is stored.
    ========================================================================== */
-// Login art: the SO-101 3D model of the Twin viewer (renderer/assets/so101/urdf, the same URDF and meshes the Web LMS Homepage draws), at rest, orbitable.
+// Login art: the Web LMS Homepage hero SO-101 (renderer/login-robot.js: same URDF model, same STL meshes, materials, lights, camera and ready pose).
 // It shows no live data. If WebGL or the meshes are unavailable the previous static drawing is used so the login never depends on 3D.
 let loginTwin = null;
 function disposeLoginTwin() { try { loginTwin?.dispose(); } catch { /* the view is going away */ } loginTwin = null; }
 function loginRobotArt() {
   const holder = h('div', { class: 'login-robot-art login-robot-3d', 'data-testid': 'login-robot-3d', 'aria-label': 'SO-101 3D model' });
-  mountTwinViewer(holder).then((viewer) => { if (!holder.isConnected) viewer.dispose(); else { disposeLoginTwin(); loginTwin = viewer; } })
-    .catch(() => { holder.classList.remove('login-robot-3d'); holder.replaceChildren(robotSvg()); });
+  holder.classList.add('is-loading'); holder.textContent = 'Đang nạp mô hình SO-101…';
+  mountLoginRobot(holder).then((viewer) => { if (!holder.isConnected) viewer.dispose(); else { disposeLoginTwin(); loginTwin = viewer; } })
+    .catch(() => { holder.classList.remove('login-robot-3d', 'is-loading'); holder.replaceChildren(robotSvg()); });
   return holder;
 }
 
