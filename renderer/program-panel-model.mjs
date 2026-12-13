@@ -10,6 +10,14 @@ const RESULT_TEXT = {
   ROBOT_NOT_CONNECTED: 'Không thấy đúng follower đã đăng ký.',
   NOT_APPROVED: 'Không còn phê duyệt hợp lệ cho đúng chương trình này.',
   RUN_TIMEOUT: 'Quá thời gian chạy cho phép.',
+  // the server refused to hand the program over: nothing moved
+  SUBMISSION_CHANGED: 'Bài nộp không còn đúng bản đã được duyệt nên phê duyệt bị hủy. Robot không chạy. Nhờ Instructor xem lại và duyệt lại.',
+  SUBMISSION_SUPERSEDED: 'Học sinh đã nộp bản mới hơn nên phê duyệt cũ bị hủy. Robot không chạy. Nhờ Instructor duyệt bản mới.',
+  STUDENT_NOT_ACTIVE: 'Học sinh không còn hoạt động trong lớp nên phê duyệt bị hủy. Robot không chạy.',
+  ROBOT_BUSY: 'Robot đang chạy một chương trình khác. Đợi chương trình đó kết thúc rồi bấm chạy lại.',
+  NOT_CLAIMABLE: 'Lệnh này không còn chờ chạy (đã thu hồi, đã chạy hoặc thiết bị khác đã nhận). Bấm Tải lại danh sách.',
+  LAB_SESSION_REQUIRED: 'Lab Session của lệnh này đã kết thúc. Nhờ Instructor mở phiên mới và duyệt lại.',
+  CLAIM_REFUSED: 'Máy chủ từ chối giao chương trình này. Robot không chạy. Bấm Tải lại danh sách để xem trạng thái mới nhất.',
 };
 
 export const resultText = (code) => (code ? RESULT_TEXT[code] || code : '');

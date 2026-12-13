@@ -112,3 +112,18 @@ test('the executor is told where the SO-101 model is: configured path first, els
   const bare = built(base, (p) => !p.includes('model')); bare.spawn = spawn; bare._spawn(['--list'], () => {});
   assert.equal('VISTA_SO101_MODEL_DIR' in env, false);
 });
+
+test('a claim the server refuses is shown in words, never as a traceback', async () => {
+  const { resultText } = await import('../renderer/program-panel-model.mjs');
+  for (const code of ['SUBMISSION_CHANGED', 'STUDENT_NOT_ACTIVE', 'SUBMISSION_SUPERSEDED', 'ROBOT_BUSY', 'NOT_CLAIMABLE', 'LAB_SESSION_REQUIRED']) assert.notEqual(resultText(code), code, code);
+  // a current agent reports the code itself
+  const current = rig(); await current.run.list(); current.run.start(ID);
+  current.spawned.at(-1).say({ type: 'result', state: 'NOT_STARTED', code: 'SUBMISSION_CHANGED' }); current.spawned.at(-1).emit('exit', 0);
+  assert.deepEqual([current.run.status().last.state, current.run.status().last.code], ['NOT_STARTED', 'SUBMISSION_CHANGED']);
+  // an older installed agent ends with a traceback
+  const older = rig(); await older.run.list(); older.run.start(ID);
+  older.spawned.at(-1).stderr.emit('data', Buffer.from('Traceback ...\nvista_edge.agent.ApiError: HTTP 409\n')); older.spawned.at(-1).emit('exit', 1);
+  const last = older.run.status().last;
+  assert.deepEqual([last.state, last.code, last.detail], ['NOT_STARTED', 'CLAIM_REFUSED', '']);
+  assert.equal(older.arbiter.owner, OWNERS.NONE);
+});

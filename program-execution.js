@@ -99,6 +99,8 @@ class ProgramExecution {
     let result = null;
     const finish = (code) => {
       if (this.running !== id) return;
+      // an older installed agent does not report a refused claim: it ends with a traceback. Say that the server refused, never show the traceback
+      if (!result && /ApiError: HTTP 409/.test(this.errors.join('\n'))) result = { state: 'NOT_STARTED', code: 'CLAIM_REFUSED' };
       this.last = { ...(result || { state: 'FAILED', code: `PROCESS_EXIT_${code}` }), program, detail: result ? '' : this.errors.join('\n') };
       this.child = null; this.running = null; this.listed.delete(id);
       this.arbiter.release(OWNERS.APPROVED_PROGRAM);

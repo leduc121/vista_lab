@@ -5,7 +5,7 @@ export const FIRST_SAMPLE_WAIT_MS = 8000;
 export const JOINT_LABELS = { shoulder_pan: 'Xoay vai', shoulder_lift: 'Nâng vai', elbow_flex: 'Khuỷu', wrist_flex: 'Gập cổ tay', wrist_roll: 'Xoay cổ tay', gripper: 'Kẹp' };
 export const PHASE_LABELS = { approach: 'Đi từ tư thế hiện tại tới điểm bắt đầu', program: 'Đang chạy chương trình', return: 'Quay về tư thế ban đầu' };
 
-const TERMINAL = { COMPLETED: ['COMPLETED', 'ok', 'Hoàn thành'], STOPPED: ['STOPPED', 'warn', 'Đã dừng'], FAILED: ['FAILED', 'bad', 'Thất bại'], TIMED_OUT: ['FAILED', 'bad', 'Quá thời gian'] };
+const TERMINAL = { COMPLETED: ['COMPLETED', 'ok', 'Hoàn thành'], STOPPED: ['STOPPED', 'warn', 'Đã dừng'], FAILED: ['FAILED', 'bad', 'Thất bại'], TIMED_OUT: ['FAILED', 'bad', 'Quá thời gian'], NOT_STARTED: ['FAILED', 'warn', 'Không chạy'] };
 
 /** One of CONNECTING, RUNNING, STOPPING, DISCONNECTED, COMPLETED, STOPPED, FAILED, IDLE. */
 export function executionState({ running, stopping, last } = {}, telemetry = {}, now = Date.now()) {
