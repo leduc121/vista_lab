@@ -110,6 +110,7 @@
       "station-api.js",
       "station-binding.js",
       "robot-setup.js",
+      "robot-setup-auto.js",
       "sim-worker.js",
       "robot-runtime.js",
       "edge-supervisor.js",
