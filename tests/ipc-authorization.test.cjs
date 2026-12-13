@@ -36,7 +36,7 @@ const NO_MOTOR = ['cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge
   'provisioning:create-key', 'provisioning:enroll', 'provisioning:refresh', 'iot:status', 'evidence:open', 'session:restore', 'api', 'draft:load', 'draft:save', 'asset:twin-urdf', 'asset:twin-mesh'];
 // Robot Setup (robot-setup.js) has its OWN server-verified account (StationApi: staff role + robot.control in an active membership); tested below.
 const SETUP_ACCOUNT = ['setup:status', 'setup:login', 'setup:logout', 'setup:resources', 'setup:enroll', 'setup:acceptance', 'setup:check-sessions', 'setup:suspend-current', 'setup:resume-current',
-  'setup:preflight', 'setup:apply', 'setup:restore', 'setup:enable-physical', 'setup:worker-start', 'setup:worker-stop'];
+  'setup:preflight', 'setup:apply', 'setup:restore', 'setup:enable-physical', 'setup:worker-start', 'setup:worker-stop', 'setup:auto-prepare', 'setup:auto-start', 'setup:auto-status', 'setup:auto-cancel', 'setup:auto-diagnostics'];
 // Calls that arm, connect, move or start something that can move. Outside OPERATOR they must not appear in any handler.
 const HARDWARE_CALLS = [/request\('(connect|physical_arm|calibration_start|calibration_complete_step|safety_reset|teleop_configure|teleop_enable|teleop_deadman|teleop_step|teleop_reset|mqtt_connect)'/,
   /programs\??\.(start|preflight)\(/, /robotStation\.(start|armHardware)\(/, /\.armHardware\(/];

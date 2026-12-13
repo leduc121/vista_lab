@@ -50,7 +50,7 @@ const BADGE = { PASS: 'ok', FAIL: 'bad', BLOCKED: 'warn' };
 const STATE_TEXT = { UNVERIFIED: 'CHƯA XÁC MINH' };
 const short = (id) => (id ? String(id).slice(0, 8) : '—');
 
-export function robotSetupView({ h, bridge, root, onClose }) {
+export function robotSetupManualView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
   const s = { status: null, acceptance: null, resources: [], school: '', robotId: '', deviceId: '', preflight: null, sessions: null, ack: false, confirmSerial: '', approvedBy: '',
     confirmed: false, suspendOk: false, applied: null, restore: { profile: '', serial: '', ok: false, unverified: false }, physical: { serial: '', ok: false }, code: '', error: '', note: '', busy: '', open: true };

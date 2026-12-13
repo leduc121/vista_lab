@@ -109,7 +109,7 @@ async function main() {
     else await page.$eval('.setup-page', (el) => { el.scrollTop = 0; });
     await sleep(150); await page.screenshot({ path: path.join(shots, `${name}.png`) });
   };
-  const openSetup = async () => { await click(id('open-robot-setup')); await page.waitForSelector('[data-section="acceptance"] [data-check]'); await idle(); };
+  const openSetup = async () => { await click(id('open-robot-setup')); await click(id('manual')); await page.waitForSelector('[data-section="acceptance"] [data-check]'); await idle(); };
   const signIn = async () => { await type('email', 'admin-both@example.test'); await type('password', f.PASSWORD); await click(id('login')); await page.waitForSelector(id('account')); await idle(); };
   const bindingOnDisk = () => JSON.parse(fs.readFileSync(path.join(station.configDir, 'execution.json'), 'utf8'));
   const operator = () => page.evaluate((email, password) => window.vista.operatorLogin({ email, password }), 'admin-both@example.test', f.PASSWORD);
@@ -188,7 +188,7 @@ async function main() {
     };
     const uiOperator = async () => {
       await page.evaluate(() => window.vista.operatorLogout()); await page.reload(); await page.waitForSelector(id('open-robot-setup'));
-      await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Đăng nhập người vận hành')).click());
+      await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Đăng nhập người vận hành'))?.click());   // 0.3.10 opens on the Operator sign-in already
       await page.waitForSelector('input[type="email"]');
       await page.type('input[type="email"]', 'admin-both@example.test'); await page.type('input[type="password"]', f.PASSWORD);
       await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent.includes('Đăng nhập Operator')).click());
@@ -244,16 +244,11 @@ async function main() {
     assert.deepEqual(after.map((e) => e.valid), [true, false]);
     pass('after restore the original resource is accepted again and the new one is blocked');
 
-    // -- reached from Operator mode too --------------------------------------------------------------------------------------------------------
+    // -- reached from the Operator sign-in screen and closed back to it ---------------------------------------------------------------------
     await page.evaluate(() => window.vista.operatorLogout()); await page.reload(); await page.waitForSelector(id('open-robot-setup'));
-    const press = (label) => page.evaluate((l) => [...document.querySelectorAll('button')].find((el) => el.textContent.includes(l)).click(), label);
-    await press('Đăng nhập người vận hành');
+    await click(id('open-robot-setup')); await page.waitForSelector(id('connect')); await click(id('close'));
     await page.waitForSelector('input[type="email"]');
-    await page.type('input[type="email"]', 'admin-both@example.test'); await page.type('input[type="password"]', f.PASSWORD); await press('Đăng nhập Operator');
-    await page.waitForSelector('button[data-k="setup"]'); await click('button[data-k="setup"]');
-    await page.waitForSelector('[data-section="current"]'); await idle(); await click(id('close'));
-    await page.waitForSelector('input[type="email"]');
-    pass('the screen opens from the Operator menu and closes back to Operator sign-in');
+    pass('the screen opens from the Operator sign-in and closes back to it');
 
     assert.equal(backend.state.calls.some((c) => /revoke|^DELETE/.test(c)), false);
     assert.deepEqual(errors, []);

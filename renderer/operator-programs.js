@@ -78,10 +78,16 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const c = program.context || {};
     const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, posed: posed(), supported });
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
-    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}` },
+    const gradeText = c.grade && c.grade.score !== null && c.grade.score !== undefined ? `${c.grade.score}${c.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
+    const versionText = `${c.versionNumber ? `v${c.versionNumber}` : '—'}${c.attemptNumber ? ` · lần nộp ${c.attemptNumber}` : ''}${c.sourceSha256 ? ` · sha ${String(c.sourceSha256).slice(0, 10)}` : ''}`;
+    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-execution-id': program.id || '' },
       h('div', { class: 'program-card-head' }, h('h3', {}, c.assignmentTitle || 'Chương trình'), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'),
+        ...fact('Lớp', c.classroomName || '—'),
+        ...fact('Mã bài nộp', program.submissionId ? String(program.submissionId).slice(0, 8) : '—'),
+        ...fact('Phiên bản', versionText),
+        ...fact('Điểm', gradeText),
         ...fact('Robot', robotName(program)),
         ...fact('Mô phỏng', simulationText(c.simulation)),
         ...fact('Phê duyệt', c.approvedBy || '—'),

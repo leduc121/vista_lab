@@ -258,6 +258,25 @@ class StationBinding {
     return { deviceId: identity.deviceId };
   }
 
+  /**
+   * An Edge identity that may be reused for this school and this Resource, or null. Only two places are looked at: the identity the station already uses and the ones
+   * enrolled by Robot Setup. Each must be accepted by the server AND already belong to exactly this school and this Resource; an identity of another robot, or one that is
+   * not bound to any Resource, is never reused. No file is written.
+   */
+  async findReusableIdentity({ organizationId, robotId }) {
+    const now = this._configuration(this.configDir);
+    const candidates = [];
+    if (now.identity?.deviceId && now.execution?.identity) candidates.push({ identity: now.identity, current: true });
+    for (const id of this.identities()) { try { candidates.push({ identity: this._loadIdentity(id).identity, current: false }); } catch { /* unusable file: not a candidate */ } }
+    for (const { identity, current } of candidates) {
+      let session;
+      try { session = await this.api.deviceSession(identity, { fresh: true }); } catch { continue; }
+      const device = session.state === 'active' ? session.device : null;
+      if (device && device.organizationId === organizationId && device.robotId === robotId) return { deviceId: identity.deviceId, current };
+    }
+    return null;
+  }
+
   /** Identities enrolled from this screen that are not the active one (so an enrolment is not lost if the wizard is closed). */
   identities() {
     let names = []; try { names = fs.readdirSync(this._path('edge-identities')); } catch { /* none yet */ }
