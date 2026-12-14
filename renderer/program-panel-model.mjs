@@ -69,3 +69,18 @@ export function preflightText(report) {
   if (report.ok) return `Tư thế home ĐẠT (sai lệch ≤ ${report.tolerance}). Giữ nguyên tay và bấm Start.`;
   return `CHƯA ở home: ${Object.entries(report.away || {}).map(([joint, value]) => `${joint} ${value}`).join(', ')}. Đỡ tay và đưa về home bằng tay (torque đang tắt); robot không tự di chuyển.`;
 }
+
+/** Why the approved list could not be loaded, for the Operator. `kind` is shown as a short heading; the list is never presented as empty in these cases. */
+export function listProblem(error) {
+  const text = String(error?.message || error || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+  const station = /^station_inconsistent:(.+)$/.exec(text)?.[1];
+  if (/^operator_/.test(text)) return { kind: 'Phiên Operator đã hết hạn', text: 'Đăng nhập lại để tải danh sách.', code: text };
+  if (text === 'program_list_auth' || station === 'edge_identity_rejected') return { kind: 'Danh tính Edge của trạm bị từ chối', text: 'Máy chủ không chấp nhận thiết bị này (đã bị thu hồi hoặc hết hiệu lực). Kiểm tra trong Robot Setup.', code: station || text };
+  if (text === 'program_list_offline' || station === 'edge_identity_unverifiable') return { kind: 'Không kết nối được máy chủ', text: 'Kiểm tra mạng rồi bấm Thử lại.', code: station || text };
+  if (text === 'program_list_timeout') return { kind: 'Quá thời gian chờ', text: 'Trạm không nhận được danh sách trong 90 giây. Kiểm tra mạng rồi bấm Thử lại.', code: text };
+  if (text === 'program_list_rate_limited' || station === 'edge_identity_rate_limited') return { kind: 'Máy chủ đang giới hạn tần suất', text: 'Đợi một phút rồi bấm Thử lại.', code: station || text };
+  if (/^program_list_http_\d{3}$/.test(text)) return { kind: 'Máy chủ trả lỗi', text: `Education API trả HTTP ${text.slice(-3)}. Bấm Thử lại; nếu vẫn lỗi, báo quản trị.`, code: text };
+  if (text === 'program_list_pagination') return { kind: 'Lỗi khi đọc nhiều trang', text: 'Không đọc được đầy đủ hàng đợi nên không hiển thị danh sách thiếu.', code: text };
+  if (station) return { kind: 'Cấu hình trạm chưa khớp', text: 'Operator, trạm, danh tính Edge và robot phải cùng một trường và cùng Resource. Kiểm tra trong Robot Setup.', code: station };
+  return { kind: 'Không tải được danh sách', text: 'Trạm không chạy được phần đọc hàng đợi. Xem log trạm, rồi bấm Thử lại.', code: text || 'unknown' };
+}

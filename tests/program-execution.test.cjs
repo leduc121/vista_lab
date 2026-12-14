@@ -127,3 +127,58 @@ test('a claim the server refuses is shown in words, never as a traceback', async
   assert.deepEqual([last.state, last.code, last.detail], ['NOT_STARTED', 'CLAIM_REFUSED', '']);
   assert.equal(older.arbiter.owner, OWNERS.NONE);
 });
+
+test('a failed queue listing is an error with its cause, never an empty list, and it is logged', async () => {
+  const cases = [
+    [{ say: { type: 'list_error', status: 401 } }, 'program_list_auth'],
+    [{ say: { type: 'list_error', status: 429 } }, 'program_list_rate_limited'],
+    [{ say: { type: 'list_error', status: 503 } }, 'program_list_http_503'],
+    [{ err: 'Traceback…\nurllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n' }, 'program_list_offline'],
+    [{ err: 'RuntimeError: the approved queue has more pages than this station reads\n' }, 'program_list_pagination'],
+    [{ err: 'vista_edge.agent.ApiError: HTTP 403\n' }, 'program_list_auth'],
+    [{ err: 'boom\n' }, 'program_list_failed'],
+    [{ code: 0 }, 'program_list_failed'],                                   // exited cleanly without a list: not "nothing waiting"
+  ];
+  for (const [behaviour, expected] of cases) {
+    const events = [];
+    const spawn = () => {
+      const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+      setImmediate(() => {
+        if (behaviour.say) child.stdout.emit('data', Buffer.from(`${JSON.stringify(behaviour.say)}\n`));
+        if (behaviour.err) child.stderr.emit('data', Buffer.from(behaviour.err));
+        child.emit('exit', behaviour.code ?? 1);
+      });
+      return child;
+    };
+    const run = new ProgramExecution({ python: 'py', agentDir: '/a', identity: '/i', arbiter: new HardwareArbiter(), spawn, log: (e) => events.push(e) });
+    await assert.rejects(run.list(), { message: expected });
+    assert.deepEqual([events.at(-1).event, events.at(-1).code], ['program_list_failed', expected]);
+  }
+});
+
+test('a hung Edge agent times out and is killed; a later successful listing logs the count', async () => {
+  const events = []; let killed = 0;
+  const spawn = () => { const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => { killed += 1; }; return child; };
+  const run = new ProgramExecution({ python: 'py', agentDir: '/a', identity: '/i', arbiter: new HardwareArbiter(), spawn, log: (e) => events.push(e), listTimeoutMs: 20 });
+  const keepAlive = setTimeout(() => {}, 1000);
+  await assert.rejects(run.list(), { message: 'program_list_timeout' });
+  clearTimeout(keepAlive);
+  assert.equal(killed, 1);
+  const ok = rig({ log: (e) => events.push(e) });
+  await ok.run.list();
+  assert.deepEqual([events.at(-1).event, events.at(-1).count], ['program_list', 1]);
+});
+
+test('the Operator is told which problem it is', async () => {
+  const { listProblem } = await import('../renderer/program-panel-model.mjs');
+  const kind = (message) => listProblem(new Error(`Error invoking remote method 'program:list': Error: ${message}`)).kind;
+  assert.match(kind('operator_required'), /Operator đã hết hạn/);
+  assert.match(kind('program_list_offline'), /Không kết nối được/);
+  assert.match(kind('station_inconsistent:edge_identity_unverifiable'), /Không kết nối được/);
+  assert.match(kind('program_list_auth'), /bị từ chối/);
+  assert.match(kind('program_list_http_500'), /Máy chủ trả lỗi/);
+  assert.match(kind('program_list_pagination'), /nhiều trang/);
+  assert.match(kind('program_list_timeout'), /Quá thời gian/);
+  assert.match(kind('station_inconsistent:edge_identity_wrong_school'), /Cấu hình trạm/);
+  assert.match(kind('program_list_failed'), /Không tải được/);
+});

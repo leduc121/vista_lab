@@ -1,7 +1,7 @@
 // Operator screens: station overview, Approved Programs, and the Physical Execution view with the SO-101 Digital Twin.
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
+import { listProblem, preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
 import { dataSource, executionState, jointRows, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
@@ -51,14 +51,15 @@ export function overviewView({ h, bridge, every, sheet, go }) {
 
 export function programsView({ h, bridge, every, onDispose, sheet }) {
   let state = { enabled: false }, programs = [], note = '', loading = false, preflight = null, preflightAt = 0, supported = false, execution = null, disposed = false, listKey = '';
+  let statusKnown = false, loadedAt = 0, problem = null;   // "empty" is only ever said after a successful load
   const posed = () => preflight?.ok === true && Date.now() - preflightAt <= 60000;
   const page = h('div', { class: 'sheet-container op-page approved-programs' });
   sheet.replaceChildren(page);
 
   const load = async () => {
-    loading = true; renderList();
-    try { programs = await bridge.programList(); note = programs.length ? '' : 'Không có chương trình đã duyệt đang chờ.'; }
-    catch (error) { programs = []; note = `Không tải được danh sách: ${error.message}`; }
+    loading = true; problem = null; note = ''; renderList();
+    try { programs = await bridge.programList(); loadedAt = Date.now(); }
+    catch (error) { programs = []; loadedAt = 0; problem = listProblem(error); }
     loading = false; renderList();
   };
 
@@ -126,15 +127,22 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     const shown = programs.filter(matches);
     countLine.textContent = programs.length ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
-    programHost.replaceChildren(loading && !programs.length ? h('div', { class: 'op-empty' }, 'Đang tải danh sách…')
-      : shown.length ? h('div', { class: 'program-list' }, ...shown.map(card))
-        : programs.length ? h('div', { class: 'op-empty' }, 'Không có chương trình khớp bộ lọc.')
-          : h('div', { class: 'op-empty' }, 'Chưa có chương trình nào chờ chạy. Instructor duyệt một bài nộp trong Lab Session thì chương trình sẽ hiện ở đây.'));
+    programHost.replaceChildren(listState(shown));
+  }
+  function listState(shown) {
+    const empty = (key, ...kids) => h('div', { class: 'op-empty', 'data-testid': `program-state-${key}` }, ...kids);
+    if (shown.length) return h('div', { class: 'program-list' }, ...shown.map(card));
+    if (programs.length) return empty('filtered', 'Không có chương trình khớp bộ lọc.');
+    if (statusKnown && !state.enabled) return empty('not-configured', 'Máy này chưa được cấu hình để chạy chương trình đã duyệt. Mở Robot Setup để cấu hình.');
+    if (problem) return h('div', { class: 'op-empty', role: 'alert', 'data-testid': 'program-state-error' }, h('strong', {}, problem.kind), h('p', {}, problem.text), h('p', { class: 'faint' }, `Mã: ${problem.code}`),
+      h('button', { class: 'primary', disabled: loading || !state.enabled, onclick: load }, 'Thử lại'));
+    if (loading || !loadedAt) return empty('loading', 'Đang tải danh sách…');
+    return empty('empty', `Chưa có chương trình nào chờ chạy (kiểm tra lúc ${new Date(loadedAt).toLocaleTimeString('vi-VN')}). Sau khi Instructor duyệt một bài nộp, bấm Tải lại danh sách.`);
   }
   function renderList() {
     if (disposed || execution) return;
     page.replaceChildren(
-      title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.',
+      title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
       h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), countLine, programHost);
@@ -257,9 +265,11 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   }
 
   const refresh = async () => {
-    const next = await bridge.programStatus().catch(() => state);
+    const next = await bridge.programStatus().catch(() => null);
     if (disposed) return;
+    if (!next) return;       // the station did not answer: keep what is on screen, never invent a state
     const first = !state.enabled && next.enabled;
+    const learned = !statusKnown; statusKnown = true; if (learned) listKey = '';
     if (state.running && !next.running) {
       programs = programs.filter((p) => p.id !== state.running);   // an execution is used once: never offer Start again
       if (execution) { const last = await bridge.programTelemetry?.().catch(() => null); if (execution && last?.sample) execution.telemetry = last; }
