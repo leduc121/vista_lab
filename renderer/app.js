@@ -1,5 +1,6 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { mountLoginRobot } from './login-robot.js';
+import { mountVlaDemo } from './vla-panel.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
@@ -514,12 +515,10 @@ function operatorModelsView() {
     } catch (error) { list.replaceChildren(); notice.textContent = error.message.includes('not_available') ? 'The model registry is not available on this server yet.' : error.message.includes('not_authorized') ? 'This account cannot view the model registry of the configured school. Check the school bound to this station.' : `Model catalogue unavailable: ${error.message}`; }
     finally { loading = false; }
   };
-  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Registered metadata only. No checkpoint downloads, model selection persistence, inference, or robot execution.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
-  const preparation = h('section', { class: 'op-tile' }, h('h2', {}, 'Station preparation'), h('p', {}, 'Registered, selected, runtime available, and ready for inference are separate states. No station model selection contract exists, so nothing is presented as selected or ready.'), h('div', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'), h('p', {}, 'Model registration is performed in Web LMS by authorized School Admins. This view does not import checkpoints or produce model outputs.'), h('button', { class: 'ghost', disabled: true }, 'Selection unavailable'));
-  const workspace = h('section', { class: 'op-tile vla-workspace' }, h('h2', {}, 'Future VLA workspace'),
-    h('div', { class: 'vla-fields' }, h('label', {}, 'Selected model', h('input', { disabled: true, placeholder: 'No model selected' })), h('label', {}, 'Robot target', h('input', { disabled: true, placeholder: 'SO-101 target not configured for VLA' })), h('label', {}, 'Prompt', h('textarea', { disabled: true, placeholder: 'Model integration required' }))),
-    h('div', { class: 'vla-state-grid' }, h('div', {}, h('strong', {}, 'Camera preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Action preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Simulation results'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Inference status'), h('span', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'))));
-  page.append(heading, notice, list, preparation, workspace);
+  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Chạy thử mô hình VLA trên observation mẫu (chỉ hiển thị, không điều khiển robot), và xem danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
+  const demo = h('section', { class: 'op-tile vla-workspace' });
+  mountVlaDemo({ h, bridge, host: demo, onDispose: (fn) => timers.push(fn) });
+  page.append(heading, demo, h('h2', {}, 'Danh mục model của trường'), notice, list);
   void refresh();
 }
 

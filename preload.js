@@ -31,6 +31,16 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     ipcRenderer.on('policy:frame', listener);
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
+  vlaStatus: () => ipcRenderer.invoke('vla:status'),
+  vlaImport: (repo, revision) => ipcRenderer.invoke('vla:import', repo, revision),
+  vlaRun: (request) => ipcRenderer.invoke('vla:run', request),
+  vlaCancel: () => ipcRenderer.invoke('vla:cancel'),
+  onVlaProgress: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('vla:progress', listener);
+    return () => ipcRenderer.removeListener('vla:progress', listener);
+  },
   edgeDiagnostics: () => ipcRenderer.invoke('edge:diagnostics'),
   operatorLogin: (credentials) => ipcRenderer.invoke('operator:login', credentials),
   operatorLogout: () => ipcRenderer.invoke('operator:logout'),

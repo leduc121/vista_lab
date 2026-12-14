@@ -1,0 +1,6 @@
+# the versions the VLA demo was verified with (Python 3.12, Linux x86_64, CUDA 13 wheels from PyPI)
+lerobot==0.6.2
+torch==2.11.0
+transformers==5.5.4
+num2words
+av

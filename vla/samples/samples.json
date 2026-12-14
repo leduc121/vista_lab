@@ -1,0 +1,75 @@
+{
+ "dataset": "lerobot/svla_so100_pickplace",
+ "datasetRevision": "728583b5eaf9e739a7f119e2def466fa1d552402",
+ "license": "apache-2.0",
+ "robot": "so100",
+ "note": "Recorded observations from the dataset the default checkpoint was trained on. Not the state of any VISTA robot.",
+ "cameras": [
+  "top",
+  "wrist"
+ ],
+ "jointNames": [
+  "shoulder_pan",
+  "shoulder_lift",
+  "elbow_flex",
+  "wrist_flex",
+  "wrist_roll",
+  "gripper"
+ ],
+ "samples": [
+  {
+   "id": "s1",
+   "episode": 0,
+   "frame": 68,
+   "recordedTask": "Pick up the cube and place it in the box.",
+   "state": [
+    0.2637,
+    -86.8359,
+    75.0586,
+    71.8945,
+    82.0898,
+    0.3453
+   ],
+   "images": {
+    "top": "s1-top.png",
+    "wrist": "s1-wrist.png"
+   }
+  },
+  {
+   "id": "s2",
+   "episode": 12,
+   "frame": 166,
+   "recordedTask": "Pick up the cube and place it in the box.",
+   "state": [
+    -20.4785,
+    20.6543,
+    10.5469,
+    33.9258,
+    103.7109,
+    14.9171
+   ],
+   "images": {
+    "top": "s2-top.png",
+    "wrist": "s2-wrist.png"
+   }
+  },
+  {
+   "id": "s3",
+   "episode": 30,
+   "frame": 292,
+   "recordedTask": "Pick up the cube and place it in the box.",
+   "state": [
+    64.9512,
+    -64.8633,
+    47.373,
+    88.5938,
+    84.375,
+    14.0193
+   ],
+   "images": {
+    "top": "s3-top.png",
+    "wrist": "s3-wrist.png"
+   }
+  }
+ ]
+}

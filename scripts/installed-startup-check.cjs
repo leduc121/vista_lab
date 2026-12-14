@@ -24,7 +24,8 @@ async function main() {
   const port = await freePort();
   const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env;
   for (const key of Object.keys(env)) if (key.startsWith('VISTA_') && key !== 'VISTA_SMOKE_EXECUTABLE') delete env[key];
-  Object.assign(env, { HOME: home, VISTA_EDUCATION_API: 'http://127.0.0.1:9/api/v1', VISTA_SUPABASE_URL: 'http://127.0.0.1:9', VISTA_SUPABASE_ANON_KEY: 'none' });
+  for (const key of Object.keys(env)) if (key.startsWith('XDG_CONFIG')) delete env[key];   // XDG_CONFIG_HOME would point the app at this computer's real station profile
+  Object.assign(env, { HOME: home, NODE_ENV: 'test', VISTA_DESKTOP_TEST_USER_DATA: path.join(home, 'user-data'), VISTA_EDUCATION_API: 'http://127.0.0.1:9/api/v1', VISTA_SUPABASE_URL: 'http://127.0.0.1:9', VISTA_SUPABASE_ANON_KEY: 'none' });
   let stderr = '', browser;
   const child = spawn(exe, [`--remote-debugging-port=${port}`], { env, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr.on('data', (c) => { stderr = (stderr + c).slice(-4000); });
