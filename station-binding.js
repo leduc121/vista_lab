@@ -179,8 +179,8 @@ class StationBinding {
       check('station_auth', 'Station authentication', ...sessionState),
     ];
     const device = session.device;
-    checks.push(check('resource_match', 'Resource matching', !device ? 'BLOCKED' : now.robotId && device.organizationId === now.organizationId && (!device.robotId || device.robotId === now.robotId) ? 'PASS' : 'FAIL',
-      device ? `Edge Device thuộc ${device.robotId ? 'đúng một Resource' : 'trường (không ghim Resource)'}` : 'Cần xác thực Station'));
+    checks.push(check('resource_match', 'Resource matching', !device ? 'BLOCKED' : now.robotId && device.organizationId === now.organizationId && device.robotId === now.robotId ? 'PASS' : 'FAIL',
+      !device ? 'Cần xác thực Station' : !device.robotId ? 'Edge Device chưa gắn Resource nên không nhận được chương trình' : device.robotId === now.robotId ? 'Edge Device thuộc đúng Resource' : 'Edge Device gắn Resource khác'));
     let school = ['BLOCKED', 'Đăng nhập Setup bằng tài khoản của trường này để kiểm tra'];
     if (this.api.status().organizations.some((o) => o.organizationId === now.organizationId)) {
       try {
@@ -230,7 +230,8 @@ class StationBinding {
     const session = await this.api.deviceSession(identity, { fresh: true });
     if (session.state !== 'active') return { state: session.state === 'unreachable' ? 'BLOCKED' : 'FAIL', detail: session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected' };
     if (session.device.organizationId !== organizationId) return { state: 'FAIL', detail: 'edge_identity_wrong_school' };
-    if (session.device.robotId && session.device.robotId !== robotId) return { state: 'FAIL', detail: 'edge_identity_wrong_resource' };
+    if (!session.device.robotId) return { state: 'FAIL', detail: 'edge_identity_not_bound_to_resource' };
+    if (session.device.robotId !== robotId) return { state: 'FAIL', detail: 'edge_identity_wrong_resource' };
     return { state: 'PASS', detail: `active · ${session.device.name}` };
   }
 
@@ -341,7 +342,13 @@ class StationBinding {
     add('calibration', 'Calibration còn nguyên', calibration.ok, calibration.ok ? 'SHA-256 khớp' : calibration.reason);
     add('joint_limits', 'Giới hạn khớp hợp lệ', calibration.ok && calibration.jointsOk, calibration.jointsError || 'Không thay đổi');
     add('runtime', 'Edge runtime hiện có', this.current().runtime.available, now.execution?.agentDir || 'không thấy');
-    add('target_differs', 'Đích khác binding hiện tại', Boolean(want.robotId) && want.robotId !== now.robotId && want.deviceId !== now.deviceId, 'Resource và Edge Device đều phải mới');
+    // An Edge Device bound to no Resource is shown nothing and can claim nothing (SEC-1), so leaving it active is harmless. It may be the identity the
+    // Simulation Edge of this computer also uses, which must keep running.
+    const old = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'inactive' };
+    const oldUnbound = old.state === 'active' && Boolean(old.device) && !old.device.robotId;
+    const repair = oldUnbound && want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
+    add('target_differs', 'Đích khác binding hiện tại', repair || (Boolean(want.robotId) && want.robotId !== now.robotId && want.deviceId !== now.deviceId),
+      repair ? 'Cùng Resource: chỉ thay Edge identity chưa gắn Resource' : 'Resource và Edge Device đều phải mới');
 
     let robot = null, authorized = ['FAIL', 'school_not_authorized'];
     try { this.api.requireSchool(want.organizationId); authorized = ['PASS', 'Tài khoản Setup có quyền robot.control']; } catch (error) { authorized = ['FAIL', error.message]; }
@@ -359,19 +366,20 @@ class StationBinding {
     } catch (error) { add('new_identity', 'Edge identity mới hợp lệ', false, error.message); }
 
     const labSession = await this._labSession(now);
-    const old = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'inactive' };
     let pending = 'unknown';
     const cached = this.sessionCheck;
     if (cached && cached.deviceId === now.deviceId && this.now() - cached.at <= SESSION_CHECK_VALID_MS) pending = cached.pending;
     if (old.state === 'active') { try { pending = (await old.pending()).some((e) => !e.robotId || e.robotId === now.robotId) ? 'some' : 'none'; } catch { /* keep */ } }
     const unverified = pending === 'unknown' || labSession === 'unknown';
     const acknowledged = want.acknowledgeSessionsUnverified === true;
-    if (pending === 'some' || labSession === 'open') add('current_sessions', 'Session/job của Resource cũ đã dừng', false, pending === 'some' ? 'Còn lệnh đã duyệt đang chờ' : 'Lab Session hoặc lệnh còn mở trên Resource cũ');
+    if (repair) add('current_sessions', 'Session/job của Resource cũ đã dừng', true, 'Không chuyển Resource: lệnh đã duyệt và Lab Session giữ nguyên');
+    else if (pending === 'some' || labSession === 'open') add('current_sessions', 'Session/job của Resource cũ đã dừng', false, pending === 'some' ? 'Còn lệnh đã duyệt đang chờ' : 'Lab Session hoặc lệnh còn mở trên Resource cũ');
     else add('current_sessions', 'Session/job của Resource cũ đã dừng', !unverified || acknowledged, unverified ? (acknowledged ? 'Người vận hành xác nhận đã dừng (không tự kiểm được)' : 'Không tự kiểm được: cần xác nhận thủ công') : 'Không còn lệnh chờ hay Lab Session');
-    add('old_device', 'Edge Device cũ đã tạm ngưng', old.state === 'inactive', { active: 'Còn active: tạm ngưng (Suspend) trước, không Revoke', inactive: 'Máy chủ không còn chấp nhận', unreachable: 'Không kiểm được vì mất mạng' }[old.state], old.state === 'unreachable' ? 'BLOCKED' : undefined);
+    if (oldUnbound) add('old_device', 'Edge Device cũ đã tạm ngưng', true, 'Không gắn Resource nên không nhận được lệnh: giữ nguyên, không cần tạm ngưng');
+    else add('old_device', 'Edge Device cũ đã tạm ngưng', old.state === 'inactive', { active: 'Còn active: tạm ngưng (Suspend) trước, không Revoke', inactive: 'Máy chủ không còn chấp nhận', unreachable: 'Không kiểm được vì mất mạng' }[old.state], old.state === 'unreachable' ? 'BLOCKED' : undefined);
 
     if (forApply) add('confirmation', 'Xác nhận của chủ sở hữu/người vận hành', want.confirmSerial === now.followerSerial && Boolean(String(want.approvedBy || '').trim()), 'Nhập đúng serial Follower và tên người phê duyệt');
-    return { ok: checks.every((c) => c.state === 'PASS'), checks, robot, needsAcknowledgement: unverified && pending !== 'some' && labSession !== 'open' };
+    return { ok: checks.every((c) => c.state === 'PASS'), checks, robot, needsAcknowledgement: !repair && unverified && pending !== 'some' && labSession !== 'open' };
   }
 
   _saveProfile(name, files, meta, extra = {}) {

@@ -5,7 +5,7 @@ It is inference only. Nothing is sent to a robot, a simulator, the Edge Agent or
 
 ## Setup (once per computer)
     bash vla/setup-vla.sh                                  # new environment, downloads torch + CUDA (several GB)
-    bash vla/setup-vla.sh --from /path/to/lerobot/python   # reuse an existing LeRobot 0.6.2 environment
+    bash vla/setup-vla.sh --from /path/to/lerobot/python   # reuse an existing LeRobot environment (0.6.1 or newer)
 From an installed package the script is at `/opt/VISTA Lab Station/resources/app.asar.unpacked/vla/setup-vla.sh`.
 The environment is `~/.local/share/vista-vla/venv` (override: `VISTA_VLA_HOME`, or `VISTA_VLA_PYTHON` for the interpreter). Then use **Import model** once (needs network); inference itself runs offline.
 

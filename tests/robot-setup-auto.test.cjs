@@ -225,3 +225,17 @@ test('the orchestration has no motor, serial-port, shell or file-delete access',
   const source = fs.readFileSync(path.join(__dirname, '..', 'robot-setup-auto.js'), 'utf8');
   assert.doesNotMatch(source, /child_process|serialport|\bspawn\b|\bexec\(|rmSync|unlinkSync|revoke|moveTo|torque/);
 });
+
+test('one click repairs a station whose identity is bound to no Resource: same Resource, nothing suspended, no confirmation asked', async (t) => {
+  const r = rig(t);
+  r.backend.devices.get(f.DEVICE_OLD).robotId = null;                  // e.g. the identity the Simulation Edge uses
+  await login(r, 'admin-both@example.test');
+  r.auto.start({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  const status = await finish(r.auto);
+  assert.equal(status.outcome.state, 'success', JSON.stringify(status.outcome));
+  assert.notEqual(status.outcome.summary.deviceId, f.DEVICE_OLD);
+  assert.equal(status.outcome.summary.robotId, f.ROBOT_OLD);
+  assert.equal(status.outcome.summary.physicalEnabled, false);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
+  assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: true, organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+});

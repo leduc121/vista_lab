@@ -81,6 +81,7 @@ export function listProblem(error) {
   if (text === 'program_list_rate_limited' || station === 'edge_identity_rate_limited') return { kind: 'Máy chủ đang giới hạn tần suất', text: 'Đợi một phút rồi bấm Thử lại.', code: station || text };
   if (/^program_list_http_\d{3}$/.test(text)) return { kind: 'Máy chủ trả lỗi', text: `Education API trả HTTP ${text.slice(-3)}. Bấm Thử lại; nếu vẫn lỗi, báo quản trị.`, code: text };
   if (text === 'program_list_pagination') return { kind: 'Lỗi khi đọc nhiều trang', text: 'Không đọc được đầy đủ hàng đợi nên không hiển thị danh sách thiếu.', code: text };
+  if (station === 'edge_identity_not_bound_to_resource') return { kind: 'Thiết bị Edge chưa gắn robot', text: 'Máy chủ không giao chương trình cho thiết bị chưa gắn robot. Nhờ School Admin tạo mã cho đúng robot trên Web (School → Edge devices), rồi mở Thiết lập robot trên máy này. Simulation Edge không bị ảnh hưởng.', code: station };
   if (station) return { kind: 'Cấu hình trạm chưa khớp', text: 'Operator, trạm, danh tính Edge và robot phải cùng một trường và cùng Resource. Kiểm tra trong Robot Setup.', code: station };
   return { kind: 'Không tải được danh sách', text: 'Trạm không chạy được phần đọc hàng đợi. Xem log trạm, rồi bấm Thử lại.', code: text || 'unknown' };
 }
