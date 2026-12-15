@@ -240,3 +240,110 @@ test('one click repairs a station whose identity is bound to no Resource: same R
   assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
   assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: true, organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
 });
+
+// ---- Station reconfiguration: show the binding, unbind (suspend), resume, enrollment code, recovery ----------------------------------------------------
+const bytesOf = (r) => ['execution.json', 'so101-pair.json'].map((n) => fs.readFileSync(path.join(r.station.configDir, n)).toString('base64'));
+
+test('station(): shows the school, the robot and whether the server still accepts the binding; offline is "unverified", never "valid"', async (t) => {
+  const r = rig(t);
+  const valid = await r.auto.station();
+  assert.equal(valid.state, 'valid');
+  assert.equal(valid.robotId, f.ROBOT_OLD);
+  assert.equal(valid.organizationId, f.ORG_OLD);
+  assert.equal(valid.follower.present, true);
+  assert.equal(JSON.stringify(valid).includes('privateKey'), false, 'no key material');
+  r.backend.offline = true;
+  assert.equal((await r.auto.station()).state, 'unverified');
+  r.backend.offline = false;
+  r.backend.devices.get(f.DEVICE_OLD).status = 'revoked';
+  const invalid = await r.auto.station();
+  assert.deepEqual([invalid.state, invalid.reason], ['invalid', 'edge_identity_rejected']);
+});
+
+test('unbind: needs a confirmation and a School Admin, suspends only this station\'s Edge Device and leaves configuration, calibration and every other device untouched; resume undoes it', async (t) => {
+  const r = rig(t);
+  const other = r.station.backend.addDevice({ organizationId: f.ORG_OLD, robotId: null, status: 'active', name: 'simulation-edge' });   // the Simulation Edge stand-in: bound to no robot
+  const files = bytesOf(r), count = devices(r);
+  await assert.rejects(r.auto.unbind({ confirm: true }), /setup_sign_in_required/);
+  await login(r, 'admin-both@example.test');
+  await assert.rejects(r.auto.unbind({}), /confirmation_required/);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
+  const after = await r.auto.unbind({ confirm: true });
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'suspended', 'suspended, never revoked');
+  assert.equal(after.state, 'invalid');
+  assert.deepEqual(bytesOf(r), files, 'execution.json and so101-pair.json (calibration pin, limits) are byte identical');
+  assert.equal(devices(r), count);
+  assert.equal(r.backend.devices.get(other.id).status, 'active', 'another Edge identity is not touched');
+  const back = await r.auto.resume({ confirm: true });
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
+  assert.equal(back.state, 'valid');
+});
+
+test('unbind is refused, with nothing changed, for an account that cannot manage devices and while a program waits for the robot', async (t) => {
+  const r = rig(t);
+  await login(r, 'teacher-new@example.test');
+  await assert.rejects(r.auto.unbind({ confirm: true }), /device_permission_required|school_not_authorized/);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active');
+  await r.api.logout(); await login(r, 'admin-both@example.test');
+  r.backend.executions.push({ id: f.uuid(60), robotId: f.ROBOT_OLD, organizationId: f.ORG_OLD, state: 'APPROVED' });
+  await assert.rejects(r.auto.unbind({ confirm: true }), /current_sessions_open/);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active', 'work in flight is never cancelled or cut off');
+});
+
+test('Change robot made on the Web (old Edge Device withdrawn): a School Admin configures the station for the new robot in one run, with no code typed', async (t) => {
+  const r = rig(t);
+  r.backend.devices.get(f.DEVICE_OLD).status = 'revoked';
+  await login(r, 'admin-new@example.test');
+  assert.equal((await r.auto.station()).state, 'invalid');
+  const files = bytesOf(r);
+  const done = await run(r, quiet);
+  assert.equal(done.outcome.state, 'success', JSON.stringify(done.outcome));
+  assert.equal(r.binding.current().binding.robotId, f.ROBOT_NEW);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'revoked', 'the withdrawn device is never touched or resumed');
+  assert.notDeepEqual(bytesOf(r), files, 'binding replaced');
+  assert.equal(r.binding.current().calibration.ok, true, 'calibration pin intact');
+  assert.equal((await r.auto.station()).state, 'valid');
+});
+
+test('enrollment code from the Web: an account that cannot register devices finishes the setup with the code; a bad or foreign code changes nothing', async (t) => {
+  const r = rig(t); suspendedOld(r);
+  await login(r, 'admin-new@example.test');
+  const made = await r.api.registerDevice(f.ORG_NEW, { name: 'Change robot', robotId: f.ROBOT_NEW });
+  await r.api.logout(); await login(r, 'teacher-new@example.test');
+  const noCode = await run(r, quiet);
+  assert.deepEqual([noCode.outcome.step, noCode.outcome.code], ['identity', 'enrollment_code_required']);
+  assert.throws(() => r.auto.start({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: 'short' }), /enrollment_code_invalid/);
+  const before = bytesOf(r);
+  await r.api.logout(); await login(r, 'admin-new@example.test');
+  const foreign = await r.api.registerDevice(f.ORG_NEW, { name: 'Other robot', robotId: ROBOT_B });
+  await r.api.logout(); await login(r, 'teacher-new@example.test');
+  {
+    const wrong = await run(r, { ...quiet, enrollmentCode: foreign.enrollmentCode });
+    assert.deepEqual([wrong.outcome.step, wrong.outcome.code], ['identity', 'edge_identity_wrong_resource']);
+    assert.deepEqual(bytesOf(r), before, 'a code of another robot changes nothing');
+    assert.deepEqual(r.binding.identities(), [], 'and leaves no key behind');
+  }
+  const ok = await run(r, { ...quiet, enrollmentCode: made.enrollmentCode });
+  assert.equal(ok.outcome.state, 'success', JSON.stringify(ok.outcome));
+  assert.equal(r.binding.current().binding.robotId, f.ROBOT_NEW);
+  const used = await run(r, { ...quiet, robotId: f.ROBOT_NEW, enrollmentCode: made.enrollmentCode });
+  assert.equal(used.outcome.state, 'success', 'running again with the already-used code reuses the identity and does not enrol twice');
+});
+
+test('a failed apply after a withdrawn device is retried safely: the station is rolled back, then the retry succeeds', async (t) => {
+  let fail = true;
+  const r = rig(t, { writeFile: (file, data) => { if (fail && path.basename(file) === 'so101-pair.json' && !file.includes('profiles')) { fail = false; throw new Error('disk_full'); } return atomicWrite(file, data); } });
+  r.backend.devices.get(f.DEVICE_OLD).status = 'revoked';
+  await login(r, 'admin-new@example.test');
+  const files = bytesOf(r);
+  const first = await run(r, quiet);
+  assert.equal(first.outcome.state, 'failed');
+  assert.deepEqual(bytesOf(r), files, 'rolled back byte for byte');
+  assert.equal((await run(r, quiet)).outcome.state, 'success');
+});
+
+test('the new station operations have no motor, serial-port, shell or file-delete access', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'robot-setup-auto.js'), 'utf8');
+  assert.match(source, /async unbind/);
+  assert.doesNotMatch(source, /child_process|serialport|\bspawn\b|\bexec\(|rmSync|unlinkSync|revoke|moveTo|torque/);
+});

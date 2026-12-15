@@ -21,6 +21,7 @@ const STEPS = Object.freeze([
   ['verify', 'Xác minh kết nối'],
 ]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODE_RE = /^[A-Za-z0-9_-]{24,80}$/;      // the one-time code a School Admin makes on the Web (Edge devices → Change robot / Add device)
 /** Preflight checks that a person may resolve explicitly. Every other failed check ends the setup. */
 const CONFIRMABLE = new Set(['old_device', 'current_sessions', 'confirmation']);
 
@@ -74,6 +75,54 @@ class AutoSetup {
       physicalExecution: view.binding.physicalEnabled ? 'enabled' : 'disabled', checks: by };
   }
 
+  /**
+   * Read only: what this station is bound to right now and whether the server still accepts that binding. It asks the same acceptance check as Diagnostics (the Edge identity
+   * proves its own key to the server), opens no port and never returns a key. `state`: valid | invalid (the server refuses the Edge Device: suspended, withdrawn, wrong key, or it
+   * serves another robot than the station is configured for) | unverified (server not reachable) | not_bound | not_configured.
+   */
+  async station() {
+    const view = this.binding.current(), b = view.binding;
+    const info = { configured: view.configured, schoolName: b.schoolName, organizationId: b.organizationId, robotName: b.robotName, robotSerial: b.serialNo, robotId: b.robotId,
+      follower: { model: view.follower.model, serial: view.follower.expected, present: view.follower.present }, physicalEnabled: b.physicalEnabled, deviceShort: b.deviceId ? String(b.deviceId).slice(0, 8) : null };
+    if (!view.configured) return { ...info, state: 'not_configured', reason: 'station_not_configured' };
+    if (!b.deviceId || !b.robotId) return { ...info, state: 'not_bound', reason: 'station_not_bound' };
+    let report = null;
+    try { report = await this.binding.acceptance(); } catch { /* shown as unverified */ }
+    const by = Object.fromEntries((report?.checks || []).map((c) => [c.id, c]));
+    if (!by.station_auth) return { ...info, state: 'unverified', reason: 'server_unreachable' };
+    if (by.station_auth.state === 'BLOCKED') return { ...info, state: 'unverified', reason: 'server_unreachable' };
+    if (by.station_auth.state === 'FAIL') return { ...info, state: 'invalid', reason: 'edge_identity_rejected' };
+    if (by.resource_match?.state === 'FAIL') return { ...info, state: 'invalid', reason: 'edge_identity_wrong_resource' };
+    return { ...info, state: 'valid', reason: null, edgeDevice: String(by.edge_device?.detail || '').replace(/^active · /, '') || null };
+  }
+
+  /**
+   * "Unbind": stop this station from receiving programs for its robot by SUSPENDING its Edge Device (reversible with resume). It never withdraws the device, never edits ownership, the
+   * robot profile, calibration or joint limits, and never touches another Edge identity (so the Simulation Edge keeps running). Refused while work is waiting for the robot.
+   */
+  async unbind({ confirm } = {}) {
+    if (confirm !== true) throw new Error('confirmation_required');
+    if (this.run?.running) throw new Error('setup_operation_running');
+    if (!this.api.status().signedIn) throw new Error('setup_sign_in_required');
+    const view = this.binding.current();
+    if (!view.configured || !view.binding.deviceId) throw new Error('station_not_bound');
+    const sessions = await this.binding.checkSessions();
+    if (sessions.pending === 'some' || sessions.labSession === 'open') throw new Error('current_sessions_open');
+    await this.suspendOld();
+    this.log({ event: 'setup_unbound', sessionsVerified: sessions.pending !== 'unknown' && sessions.labSession !== 'unknown' });
+    return this.station();
+  }
+
+  /** The reverse of `unbind`: resume the Edge Device of this station. It cannot undo a withdrawn device (that is done on the Web by creating a new device). */
+  async resume({ confirm } = {}) {
+    if (confirm !== true) throw new Error('confirmation_required');
+    if (this.run?.running) throw new Error('setup_operation_running');
+    if (!this.api.status().signedIn) throw new Error('setup_sign_in_required');
+    await this.binding.resumeCurrentDevice({ confirm: true });
+    this.log({ event: 'setup_resumed' });
+    return this.station();
+  }
+
   status() {
     const run = this.run;
     if (!run) return { running: false, steps: STEPS.map(([id, label]) => ({ id, label, state: 'pending', detail: '' })), outcome: null, cancellable: false };
@@ -89,12 +138,14 @@ class AutoSetup {
     return { cancelled: true };
   }
 
-  start({ organizationId, robotId, confirm = {} } = {}) {
+  start({ organizationId, robotId, confirm = {}, enrollmentCode = '' } = {}) {
     if (this.run?.running) throw new Error('setup_operation_running');
     if (!UUID_RE.test(String(organizationId || '')) || !UUID_RE.test(String(robotId || ''))) throw new Error('setup_target_invalid');
+    const code = String(enrollmentCode || '').trim();
+    if (code && !CODE_RE.test(code)) throw new Error('enrollment_code_invalid');
     this.run = { running: true, committing: false, cancelRequested: false, outcome: null, steps: STEPS.map(([id, label]) => ({ id, label, state: 'pending', detail: '' })) };
     const run = this.run;
-    this._execute(run, { organizationId, robotId, confirm: { suspendOld: confirm?.suspendOld === true, acknowledgeSessions: confirm?.acknowledgeSessions === true } })
+    this._execute(run, { organizationId, robotId, enrollmentCode: code, confirm: { suspendOld: confirm?.suspendOld === true, acknowledgeSessions: confirm?.acknowledgeSessions === true } })
       .catch((error) => { run.outcome = { state: 'failed', step: run.steps.find((s) => s.state === 'running')?.id || 'unknown', code: codeOf(error) }; })
       .finally(() => {
         for (const s of run.steps) if (s.state === 'running') s.state = 'fail';
@@ -118,7 +169,7 @@ class AutoSetup {
     }
   }
 
-  async _execute(run, { organizationId, robotId, confirm }) {
+  async _execute(run, { organizationId, robotId, confirm, enrollmentCode = '' }) {
     const fail = (step, error, extra = {}) => { run.outcome = { state: 'failed', step, code: codeOf(error), ...extra }; };
     let stage = 'hardware';
     try {
@@ -168,9 +219,9 @@ class AutoSetup {
       await this._stage(run, 'identity', async () => {
         const found = await this.binding.findReusableIdentity({ organizationId, robotId });
         if (found) { deviceId = found.deviceId; reused = true; return { detail: found.current ? 'identity hiện tại đã đúng' : 'dùng lại identity đã đăng ký', skipped: found.current }; }
-        const created = await this.binding.enrollIdentity({ organizationId, robotId });
+        const created = await this.binding.enrollIdentity({ organizationId, robotId, ...(enrollmentCode ? { enrollmentCode } : {}) });
         deviceId = created.deviceId;
-        return { detail: 'đã đăng ký identity mới' };
+        return { detail: enrollmentCode ? 'đã đăng ký bằng mã của School Admin' : 'đã đăng ký identity mới' };
       });
       if (run.cancelRequested) throw new Stop('cancelled');
       // 6. binding: idempotent; a station that already serves this Resource with this identity is left exactly as it is
