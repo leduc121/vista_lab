@@ -377,6 +377,10 @@ test('hand-over from machine A to machine B: A is unbound, the Web withdraws the
   const active = [...a.backend.devices.values()].filter((d) => d.robotId === f.ROBOT_OLD && d.status === 'active');
   assert.equal(active.length, 1);
   assert.equal((await a.auto.station()).state, 'invalid');
+  // A cannot take the robot back: a withdrawn device cannot be resumed, and its own station check keeps reporting it as no longer valid
+  await assert.rejects(() => a.auto.resume({ confirm: true }));
+  assert.equal(a.backend.devices.get(f.DEVICE_OLD).status, 'revoked');
+  assert.equal([...a.backend.devices.values()].filter((d) => d.robotId === f.ROBOT_OLD && ['active', 'suspended'].includes(d.status)).length, 1);
 });
 
 

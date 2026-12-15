@@ -105,6 +105,9 @@ function fakeBackend() {
       if (!id) return json(200, [...state.devices.values()].filter((d) => d.organizationId === org).map(deviceView));
       const device = state.devices.get(id);
       if (!device || device.organizationId !== org) return json(404, {});
+      // the real contract (device-provisioning.service.ts): only an active device can be suspended and only a suspended one resumed; a withdrawn device is final
+      if (action === 'suspend' && device.status !== 'active' && device.status !== 'suspended') return json(409, {});
+      if (action === 'resume' && device.status !== 'suspended') return json(409, {});
       if (action) device.status = action === 'suspend' ? 'suspended' : 'active';
       return json(200, deviceView(device));
     }
