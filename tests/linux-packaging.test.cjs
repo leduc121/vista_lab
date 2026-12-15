@@ -18,6 +18,9 @@ test('the build wires the scripts, ships every module main.js needs, and has an 
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.build.deb.afterInstall, 'packaging/linux/after-install.tpl');
   assert.equal(pkg.build.deb.afterRemove, 'packaging/linux/after-remove.tpl');
-  for (const match of read('main.js').matchAll(/require\('\.\/([\w-]+)'\)/g)) assert.ok(pkg.build.files.includes(`${match[1]}.js`), `${match[1]}.js is not packaged`);
+  // every root module reachable from the entry points, not only the ones main.js names itself (a missing one stops the packaged app at start-up)
+  const seen = new Set(['main.js', 'preload.js']);
+  for (const file of seen) for (const match of read(file).matchAll(/require\('\.\/([\w-]+)'\)/g)) seen.add(`${match[1]}.js`);
+  for (const file of seen) assert.ok(pkg.build.files.includes(file), `${file} is not packaged`);
   assert.ok(fs.existsSync(path.join(root, pkg.build.linux.icon)));
 });

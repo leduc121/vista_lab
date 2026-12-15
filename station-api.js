@@ -13,6 +13,25 @@ const STAFF_ROLES = Object.freeze(['instructor', 'school_admin']);
 const MANAGE = 'education.devices.manage';
 const USABLE_OWNERSHIP = ['assigned', 'unconfirmed'];
 
+/**
+ * The Operator's approved-programs queue: EVERY page of GET /devices/me/robot-executions (keyset cursor), not just the first. A class with more approvals
+ * than one page used to show only the first ones. Rows repeated across pages are kept once; the page count is bounded so a misbehaving server cannot loop forever.
+ */
+const QUEUE_PAGE_SIZE = 50;
+const QUEUE_MAX_PAGES = 40;
+async function readApprovedQueue(request, url) {
+  const seen = new Map();
+  let cursor = null;
+  for (let page = 0; page < QUEUE_MAX_PAGES; page += 1) {
+    const query = `limit=${QUEUE_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const data = await request(`${url}?${query}`);
+    for (const execution of data.executions || []) if (execution && execution.id && !seen.has(execution.id)) seen.set(execution.id, execution);
+    cursor = data.nextCursor || null;
+    if (!cursor) break;
+  }
+  return [...seen.values()];
+}
+
 class StationApi {
   constructor({ getConfig, fetchImpl = (...a) => fetch(...a), now = () => Date.now() }) {
     this.getConfig = getConfig; this.fetchImpl = fetchImpl; this.now = now; this.session = null;
@@ -152,7 +171,7 @@ class StationApi {
         cache.set(cacheKey, { token: accessToken, expiresAt: this.now() + Math.max(0, (Number(issued.expiresIn) || 0) - 60) * 1000 });
         device = await this._request(`${base}/devices/me`, { token: accessToken });
       }
-      return { state: 'active', device, pending: async () => (await this._request(`${base}/devices/me/robot-executions`, { token: accessToken })).executions };
+      return { state: 'active', device, pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
     } catch (error) {
       this.deviceTokens?.delete(cacheKey);
       if (error.status === 401) return { state: 'inactive' };
@@ -162,4 +181,4 @@ class StationApi {
   }
 }
 
-module.exports = { StationApi, STAFF_ROLES };
+module.exports = { StationApi, STAFF_ROLES, readApprovedQueue };

@@ -130,7 +130,11 @@ test('an instructor can use an enrollment code from the Web; a code of another s
   const wrong = r.server.addDevice({ organizationId: f.ORG_OLD });
   await refused(r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: r.server.issueCode(wrong.id) }), /edge_identity_wrong_school/);
   assert.deepEqual(fs.readdirSync(path.join(r.station.configDir, 'edge-identities')), []);
-  const right = r.server.addDevice({ organizationId: f.ORG_NEW });
+  // the Web registers a device with no Resource: the server would never give it a program, so it must not become the station's identity
+  const unbound = r.server.addDevice({ organizationId: f.ORG_NEW });
+  await refused(r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: r.server.issueCode(unbound.id) }), /edge_identity_not_bound_to_resource/);
+  assert.deepEqual(fs.readdirSync(path.join(r.station.configDir, 'edge-identities')), []);
+  const right = r.server.addDevice({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW });
   assert.equal((await r.binding.enrollIdentity({ organizationId: f.ORG_NEW, robotId: f.ROBOT_NEW, enrollmentCode: r.server.issueCode(right.id) })).deviceId, right.id);
 });
 
@@ -471,4 +475,35 @@ test('P2-4: a rate-limit refusal is reported as such (fail closed, no retry); an
   assert.equal((await r.make({ api: limited.api }).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_rate_limited');
   const down = countingApi(r, { fetch: async () => { throw new Error('ECONNREFUSED'); } });
   assert.equal((await r.make({ api: down.api }).reconcile({ operatorOrganizationId: f.ORG_OLD })).reason, 'edge_identity_unverifiable');
+});
+
+// The station found on 2026-12-14: its identity is the one the Simulation Edge also uses, bound to no Resource, so Robot Programs answered
+// edge_identity_not_bound_to_resource and Robot Setup refused every way out (same Resource, old device still active).
+test('a station whose identity is bound to no Resource is repaired on the same Resource, and that identity keeps running', async (t) => {
+  const r = rig(t);
+  await login(r);
+  r.backend.devices.get(f.DEVICE_OLD).robotId = null;
+  assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: false, reason: 'edge_identity_not_bound_to_resource' });
+  assert.equal(states(await r.binding.acceptance()).resource_match, 'FAIL', 'never READY with an identity that cannot list programs');
+  r.backend.executions.push({ id: f.uuid(51), robotId: f.ROBOT_OLD, organizationId: f.ORG_OLD, state: 'APPROVED' });   // waiting on the same Resource
+  r.backend.robots[f.ORG_OLD][0].usage = 'executing';   // what the server answers while an approved program waits
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  const want = { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, deviceId, confirmSerial: f.FOLLOWER, approvedBy: 'Owner Test' };
+  const report = await r.binding.preflight(want, { forApply: true });
+  assert.deepEqual(report.checks.filter((c) => c.state !== 'PASS'), []);
+  assert.equal(report.needsAcknowledgement, false);
+  await r.binding.apply(want);
+  const now = r.binding.current().binding;
+  assert.deepEqual([now.robotId, now.organizationId, now.deviceId, now.physicalEnabled], [f.ROBOT_OLD, f.ORG_OLD, deviceId, false]);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'active', 'the shared identity is not suspended');
+  assert.equal(r.backend.calls.some((c) => /suspend|revoke|^DELETE/.test(c)), false);
+  assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: true, organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+});
+
+test('a bound identity is never replaced on the same Resource without suspending it', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  await refused(r.binding.apply({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, deviceId, confirmSerial: f.FOLLOWER, approvedBy: 'Owner Test' }),
+    /preflight_failed:.*target_differs.*old_device|preflight_failed:.*old_device/);
 });

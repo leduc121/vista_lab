@@ -10,6 +10,14 @@ const RESULT_TEXT = {
   ROBOT_NOT_CONNECTED: 'Không thấy đúng follower đã đăng ký.',
   NOT_APPROVED: 'Không còn phê duyệt hợp lệ cho đúng chương trình này.',
   RUN_TIMEOUT: 'Quá thời gian chạy cho phép.',
+  // the server refused to hand the program over: nothing moved
+  SUBMISSION_CHANGED: 'Bài nộp không còn đúng bản đã được duyệt nên phê duyệt bị hủy. Robot không chạy. Nhờ Instructor xem lại và duyệt lại.',
+  SUBMISSION_SUPERSEDED: 'Học sinh đã nộp bản mới hơn nên phê duyệt cũ bị hủy. Robot không chạy. Nhờ Instructor duyệt bản mới.',
+  STUDENT_NOT_ACTIVE: 'Học sinh không còn hoạt động trong lớp nên phê duyệt bị hủy. Robot không chạy.',
+  ROBOT_BUSY: 'Robot đang chạy một chương trình khác. Đợi chương trình đó kết thúc rồi bấm chạy lại.',
+  NOT_CLAIMABLE: 'Lệnh này không còn chờ chạy (đã thu hồi, đã chạy hoặc thiết bị khác đã nhận). Bấm Tải lại danh sách.',
+  LAB_SESSION_REQUIRED: 'Lab Session của lệnh này đã kết thúc. Nhờ Instructor mở phiên mới và duyệt lại.',
+  CLAIM_REFUSED: 'Máy chủ từ chối giao chương trình này. Robot không chạy. Bấm Tải lại danh sách để xem trạng thái mới nhất.',
 };
 
 export const resultText = (code) => (code ? RESULT_TEXT[code] || code : '');
@@ -60,4 +68,20 @@ export function preflightText(report) {
   if (report.code) return `Không đọc được tư thế: ${report.code}: ${resultText(report.code)}`;
   if (report.ok) return `Tư thế home ĐẠT (sai lệch ≤ ${report.tolerance}). Giữ nguyên tay và bấm Start.`;
   return `CHƯA ở home: ${Object.entries(report.away || {}).map(([joint, value]) => `${joint} ${value}`).join(', ')}. Đỡ tay và đưa về home bằng tay (torque đang tắt); robot không tự di chuyển.`;
+}
+
+/** Why the approved list could not be loaded, for the Operator. `kind` is shown as a short heading; the list is never presented as empty in these cases. */
+export function listProblem(error) {
+  const text = String(error?.message || error || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+  const station = /^station_inconsistent:(.+)$/.exec(text)?.[1];
+  if (/^operator_/.test(text)) return { kind: 'Phiên Operator đã hết hạn', text: 'Đăng nhập lại để tải danh sách.', code: text };
+  if (text === 'program_list_auth' || station === 'edge_identity_rejected') return { kind: 'Danh tính Edge của trạm bị từ chối', text: 'Máy chủ không chấp nhận thiết bị này (đã bị thu hồi hoặc hết hiệu lực). Kiểm tra trong Robot Setup.', code: station || text };
+  if (text === 'program_list_offline' || station === 'edge_identity_unverifiable') return { kind: 'Không kết nối được máy chủ', text: 'Kiểm tra mạng rồi bấm Thử lại.', code: station || text };
+  if (text === 'program_list_timeout') return { kind: 'Quá thời gian chờ', text: 'Trạm không nhận được danh sách trong 90 giây. Kiểm tra mạng rồi bấm Thử lại.', code: text };
+  if (text === 'program_list_rate_limited' || station === 'edge_identity_rate_limited') return { kind: 'Máy chủ đang giới hạn tần suất', text: 'Đợi một phút rồi bấm Thử lại.', code: station || text };
+  if (/^program_list_http_\d{3}$/.test(text)) return { kind: 'Máy chủ trả lỗi', text: `Education API trả HTTP ${text.slice(-3)}. Bấm Thử lại; nếu vẫn lỗi, báo quản trị.`, code: text };
+  if (text === 'program_list_pagination') return { kind: 'Lỗi khi đọc nhiều trang', text: 'Không đọc được đầy đủ hàng đợi nên không hiển thị danh sách thiếu.', code: text };
+  if (station === 'edge_identity_not_bound_to_resource') return { kind: 'Thiết bị Edge chưa gắn robot', text: 'Máy chủ không giao chương trình cho thiết bị chưa gắn robot. Nhờ School Admin tạo mã cho đúng robot trên Web (School → Edge devices), rồi mở Thiết lập robot trên máy này. Simulation Edge không bị ảnh hưởng.', code: station };
+  if (station) return { kind: 'Cấu hình trạm chưa khớp', text: 'Operator, trạm, danh tính Edge và robot phải cùng một trường và cùng Resource. Kiểm tra trong Robot Setup.', code: station };
+  return { kind: 'Không tải được danh sách', text: 'Trạm không chạy được phần đọc hàng đợi. Xem log trạm, rồi bấm Thử lại.', code: text || 'unknown' };
 }

@@ -1,3 +1,31 @@
+# Thiết lập robot một chạm (Desktop 0.3.11)
+
+Màn **Thiết lập robot** nay là một wizard: người dùng chỉ nhập **email Instructor/School Admin**, **mật khẩu** và (khi có nhiều hơn một) chọn **Robot Resource**, rồi bấm **Connect & Configure Robot**. Không nhập org ID, Edge Device ID, serial, đường dẫn runtime hay API URL.
+
+| Bước (thật, không giả lập %) | Việc làm | Dừng khi |
+| --- | --- | --- |
+| Phát hiện phần cứng | SO-101 Follower đúng serial của station đang cắm USB, calibration còn đúng mã đã ghim | `follower_not_detected`, `follower_serial_mismatch`, `calibration_*` |
+| Kiểm tra runtime | Edge runtime có, không có lần chuyển dở, không biến môi trường ghi đè, station rảnh | `runtime_missing`, `interrupted`, `env_override`, `station_busy` |
+| Xác thực trường | Tài khoản có quyền `robot.control` ở trường đích (đăng nhập server xác minh) | `school_not_authorized` |
+| Tìm Robot Resource | Resource được cấp, `available`, không đang chạy. Đúng một Resource dùng được thì tự chọn; nhiều thì hiện danh sách, không đoán | `resource_not_authorized`, `resource_not_available`, `resource_busy` |
+| Chuẩn bị Edge identity | Dùng lại identity ĐANG dùng hoặc đã đăng ký từ màn này **nếu server chấp nhận và nó đã thuộc đúng trường + đúng Resource**; không thì đăng ký identity mới. Identity của robot khác, identity Simulation: không đọc, không ghi | `enrollment_code_required`, `edge_identity_*` |
+| Thiết lập binding | Cùng preflight, sao lưu `profiles/backup-…`, chuyển có nhật ký và tự khôi phục như bản thủ công. Đã đúng sẵn thì không đổi file nào | `preflight_failed:…`, `switch_failed_rolled_back` |
+| Xác minh kết nối | Cùng `acceptance` như trước. Chỉ khi PASS mới hiện **ROBOT CONNECTED** | `verification_failed`, `verification_blocked` |
+
+Hai việc vẫn cần người xác nhận rõ ràng (hiện màn "Cần bạn xác nhận", không tự làm): **Tạm ngưng (Suspend, không Revoke)** Edge Device đang dùng cho Resource cũ, và xác nhận không còn session cũ khi hệ thống không tự kiểm được.
+
+Không có API mới: wizard gọi lại `setup:login`, `StationBinding.resources/enrollIdentity/preflight/apply/acceptance`. Kênh IPC thêm: `setup:auto-prepare|start|status|cancel|diagnostics`.
+
+An toàn: mật khẩu xóa khỏi bộ nhớ renderer ngay khi gửi và không được ghi log; không mở cổng serial, không gửi lệnh motor, không đổi calibration/giới hạn khớp/REST pose/servo ID; chạy robot thật vẫn TẮT sau khi cấu hình; không Revoke/Delete. Hủy được an toàn tới khi bắt đầu ghi binding; từ đó bước chuyển tự hoàn tất hoặc tự khôi phục.
+
+**Advanced Diagnostics** (thu gọn, chỉ đọc): USB serial, Edge Device ID, Organization ID, Robot Resource ID, station binding, runtime path, API endpoint, calibration, xác minh STOP, trạng thái chạy thật.
+
+**Cấu hình thủ công (nâng cao)** là màn nhiều bước cũ (khôi phục, bật chạy thật, Resume), giữ nguyên bên dưới wizard.
+
+Kiểm thử: `tests/robot-setup-auto.test.cjs` (17 ca: một/nhiều/không Resource, phần cứng thiếu hoặc sai, offline rồi thử lại, dùng lại identity, identity robot khác không bị dùng/đụng, chạy trùng, sai trường, ghi lỗi giữa chừng được khôi phục, xác minh không đạt không báo thành công, hủy, không lộ khóa/mật khẩu) và `scripts/robot-setup-oneclick-acceptance.cjs` (cửa sổ Electron thật, Follower giả, ảnh trong `docs/desktop/robot-setup-oneclick/`). **Chưa kiểm với SO-101 thật.**
+
+---
+
 # Thiết lập robot (Robot Setup), Desktop 0.3.2
 
 Đổi Robot Resource mà SO-101 Follower của máy này phục vụ, ngay trong VISTA Lab Station. Không cần terminal hay F12.

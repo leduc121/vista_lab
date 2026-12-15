@@ -10,6 +10,7 @@ const path = require('node:path');
 const { OWNERS } = require('./lelab-policy');
 
 const PREFLIGHT_VALID_MS = 60000;
+const LIST_TIMEOUT_MS = 90000;    // generous for a paged queue on a slow network; a hung agent must not leave the screen "loading" forever
 const TELEMETRY_SCHEMA = 'vista.so101.telemetry.v1';
 const MAX_RECORDED = 6000;     // 10 min at the agent's 10 Hz: far above the 120 s plan limit plus transit
 const JOINTS = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
@@ -22,8 +23,20 @@ function telemetrySample(m, receivedAt) {
     step: Number.isInteger(m.step) ? m.step : null, measured: joints(m.measured), commanded: joints(m.commanded), receivedAt };
 }
 
+/** Why the Edge agent could not list the queue: from its `list_error` line (server status) or from the error it died with. */
+function listFailure(refused, stderr) {
+  const status = Number(refused?.status) || Number(/ApiError: HTTP (\d{3})/.exec(stderr)?.[1]) || null;
+  if (status === 401 || status === 403) return 'program_list_auth';
+  if (status === 429) return 'program_list_rate_limited';
+  if (status) return `program_list_http_${status}`;
+  if (/URLError|ConnectionError|ConnectionRefused|ConnectionReset|RemoteDisconnected|TimeoutError|timed out|gaierror/.test(stderr)) return 'program_list_offline';
+  if (/more pages than this station reads|KeyError: '(executions|id|plan)'/.test(stderr)) return 'program_list_pagination';
+  return 'program_list_failed';
+}
+
 class ProgramExecution {
-  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true }) {
+  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true, listTimeoutMs = LIST_TIMEOUT_MS }) {
+    this.listTimeoutMs = listTimeoutMs;
     this.now = now; this.checked = null;
     this.allows = allows;             // Robot Setup: the station serves exactly one Robot Resource
     this.python = python; this.agentDir = agentDir; this.identity = identity; this.commissioning = commissioning; this.modelDir = modelDir; this.arbiter = arbiter; this.spawn = spawn; this.log = log;
@@ -47,15 +60,29 @@ class ProgramExecution {
     return child;
   }
 
+  /** Every approved program waiting for this station. A failure is always an error with its cause (never an empty list), and every attempt is logged. */
   list() {
     return new Promise((resolve, reject) => {
-      let found = null;
-      const child = this._spawn(['--list'], (m) => { if (m.type === 'list') found = m.executions; });
-      child.once('error', reject);
+      const startedAt = this.now();
+      let found = null, refused = null, stderr = '', settled = false, timer = null;
+      const fail = (code, exitCode = null) => {
+        if (settled) return; settled = true; clearTimeout(timer);
+        // the last line of a traceback names the error; the agent never prints a token or a response body
+        this.log({ event: 'program_list_failed', code, exitCode, durationMs: this.now() - startedAt, detail: stderr.trim().split('\n').pop()?.slice(0, 300) || null });
+        reject(new Error(code));
+      };
+      const child = this._spawn(['--list'], (m) => { if (m.type === 'list') found = m.executions; else if (m.type === 'list_error') refused = m; });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000); });
+      child.once('error', () => fail('program_list_failed'));
+      timer = setTimeout(() => { fail('program_list_timeout'); child.kill?.('SIGKILL'); }, this.listTimeoutMs);
+      timer.unref?.();
       child.once('exit', (code) => {
-        if (code !== 0 || !found) return reject(new Error('program_list_failed'));
+        if (settled) return undefined;
+        if (code !== 0 || !found) return fail(listFailure(refused, stderr), code);
+        settled = true; clearTimeout(timer);
         const shown = found.map((e) => (this.allows(e.robotId) ? e : { ...e, valid: false, otherResource: true }));
         this.listed = new Map(shown.map((e) => [e.id, e]));
+        this.log({ event: 'program_list', count: shown.length, durationMs: this.now() - startedAt });
         return resolve(shown);
       });
     });
@@ -99,6 +126,8 @@ class ProgramExecution {
     let result = null;
     const finish = (code) => {
       if (this.running !== id) return;
+      // an older installed agent does not report a refused claim: it ends with a traceback. Say that the server refused, never show the traceback
+      if (!result && /ApiError: HTTP 409/.test(this.errors.join('\n'))) result = { state: 'NOT_STARTED', code: 'CLAIM_REFUSED' };
       this.last = { ...(result || { state: 'FAILED', code: `PROCESS_EXIT_${code}` }), program, detail: result ? '' : this.errors.join('\n') };
       this.child = null; this.running = null; this.listed.delete(id);
       this.arbiter.release(OWNERS.APPROVED_PROGRAM);

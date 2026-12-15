@@ -1,6 +1,6 @@
 {
   "name": "vista-lab-station",
-  "version": "0.3.9",
+  "version": "0.3.13",
   "description": "VISTA Lab Station - desktop app to run teacher-assigned physical robot labs",
   "author": "VISTA Education",
   "homepage": "https://github.com/SKYNET-Thesis/se",
@@ -9,7 +9,7 @@
     "build:renderer": "node scripts/build-renderer.cjs",
     "build:lelab-ui": "node scripts/ensure-lelab-ui.cjs",
     "typecheck": "node scripts/check-source.cjs",
-    "test": "node tests/api.contract.test.cjs && node --test --test-concurrency=1 tests/assignment-deep-link.test.cjs tests/python-assignment-model.test.cjs tests/robot-runtime.test.cjs tests/edge-supervisor.test.cjs tests/device-provisioning.test.cjs tests/teleoperation.test.cjs tests/container-port-forwarder.test.cjs tests/recording-manager.test.cjs tests/recording-playback.test.cjs tests/policy-action-recorder.test.cjs tests/iot-policy.test.cjs tests/lelab-station.test.cjs tests/operator-auth.test.cjs tests/hardware-gate.test.cjs tests/so101-onboarding.test.cjs tests/station-state.test.cjs tests/program-execution.test.cjs tests/program-panel.test.cjs tests/execution-view.test.cjs tests/python-highlight.test.cjs tests/environment-config.test.cjs tests/station-binding.test.cjs tests/physical-identity.test.cjs tests/robot-setup.test.cjs tests/linux-packaging.test.cjs tests/build-info.test.cjs tests/ipc-authorization.test.cjs",
+    "test": "node tests/api.contract.test.cjs && node --test --test-concurrency=1 tests/assignment-deep-link.test.cjs tests/python-assignment-model.test.cjs tests/robot-runtime.test.cjs tests/edge-supervisor.test.cjs tests/device-provisioning.test.cjs tests/teleoperation.test.cjs tests/container-port-forwarder.test.cjs tests/recording-manager.test.cjs tests/recording-playback.test.cjs tests/policy-action-recorder.test.cjs tests/iot-policy.test.cjs tests/lelab-station.test.cjs tests/operator-auth.test.cjs tests/hardware-gate.test.cjs tests/so101-onboarding.test.cjs tests/station-state.test.cjs tests/program-execution.test.cjs tests/program-panel.test.cjs tests/execution-view.test.cjs tests/python-highlight.test.cjs tests/environment-config.test.cjs tests/station-binding.test.cjs tests/physical-identity.test.cjs tests/robot-setup.test.cjs tests/robot-setup-auto.test.cjs tests/linux-packaging.test.cjs tests/build-info.test.cjs tests/ipc-authorization.test.cjs tests/approved-queue.test.cjs tests/vla-demo.test.cjs",
     "test:integration": "node scripts/integration-acceptance.cjs",
     "smoke": "npm run build:renderer && node scripts/desktop-smoke.cjs",
     "smoke:electron": "npm run build:renderer && node scripts/electron-smoke.cjs",
@@ -19,6 +19,7 @@
     "dist:win": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --win nsis",
     "dist:mac": "npm run build:edge-runtime && npm run build:renderer && npm run build:lelab-ui && electron-builder --mac dmg",
     "release:checksums": "node scripts/finalize-release.cjs",
+    "test:package": "bash scripts/verify-installed-package.sh",
     "test:installer": "bash -n install.sh && node tests/assemble-download-release.test.cjs && node scripts/validate-download-release.cjs --artifact-dir dist/phase6-candidate && bash tests/linux-installer.test.sh"
   },
   "devDependencies": {
@@ -87,7 +88,8 @@
       "deleteAppDataOnUninstall": false
     },
     "asarUnpack": [
-      "lelab-guard/**/*"
+      "lelab-guard/**/*",
+      "vla/**/*"
     ],
     "files": [
       "main.js",
@@ -105,11 +107,18 @@
       "lelab-gateway.js",
       "lelab-station.js",
       "build-info.js",
+      "vla-demo.js",
+      "vla/vla_demo.py",
+      "vla/setup-vla.sh",
+      "vla/requirements.txt",
+      "vla/README.md",
+      "vla/samples/*",
       "program-execution.js",
       "operator-auth.js",
       "station-api.js",
       "station-binding.js",
       "robot-setup.js",
+      "robot-setup-auto.js",
       "sim-worker.js",
       "robot-runtime.js",
       "edge-supervisor.js",

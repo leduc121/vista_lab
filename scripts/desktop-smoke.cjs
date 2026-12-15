@@ -41,17 +41,18 @@ async function main() {
   await page.screenshot({ path: path.join(out, 'operator-programs.png'), fullPage: true });
   for (const [label, heading] of [['AI Models / VLA', 'AI Models / VLA'], ['Devices & Station', 'Devices & Station'], ['Execution History', 'Execution History'], ['Robot Programs', 'Robot Programs']]) {
     await page.evaluate((text) => [...document.querySelectorAll('.sidebar-nav button')].find((button) => button.textContent.trim() === text)?.click(), label);
-    await page.waitForFunction((text) => document.querySelector('h1')?.textContent.trim() === text, {}, heading);
+    await page.waitForFunction((text) => document.querySelector('h1')?.textContent.trim() === text, {}, heading).catch(async (e) => { throw new Error(`${label}: ${e.message} | errors: ${errors.join(' ; ')} | page: ${(await page.$eval('#root', (el) => el.textContent)).slice(0, 300)}`); });
     if (label === 'AI Models / VLA') {
       const vla = await page.$eval('.op-page', (el) => el.textContent);
-      if (!vla.includes('MODEL INTEGRATION REQUIRED') || !vla.includes('No models are visible')) throw new Error('VLA unavailable state or honest empty catalogue missing.');
+      if (!vla.includes('VLA Model Demo') || !vla.includes('Chưa có môi trường chạy VLA') || !vla.includes('No models are visible')) throw new Error('VLA demo panel, missing-runtime state or honest empty catalogue missing.');
+      if (!await page.$eval('[data-testid="vla-run"]', (el) => el.disabled)) throw new Error('Run Inference must be disabled without a runtime.');
       await page.screenshot({ path: path.join(out, 'operator-ai-models.png'), fullPage: true });
     }
     if (label === 'Devices & Station') await page.screenshot({ path: path.join(out, 'operator-devices-station.png'), fullPage: true });
     if (label === 'Execution History') await page.screenshot({ path: path.join(out, 'operator-execution-history.png'), fullPage: true });
   }
   if (errors.length) throw new Error(errors.join('\n'));
-  console.log('Operator UI smoke passed: staff login entry, four sections, model integration-required state, devices diagnostics and execution history.');
+  console.log('Operator UI smoke passed: staff login entry, four sections, VLA missing-runtime state, devices diagnostics and execution history.');
   console.log(`Screenshots: ${out}`);
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; }).finally(async () => { if (browser) await browser.close(); if (server) server.kill(); });

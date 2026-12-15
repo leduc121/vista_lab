@@ -10,6 +10,7 @@ const { createClient } = require('./api');
 const { secureStorageAvailable: storageAvailable } = require('./session-security');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
+const { VlaDemo } = require('./vla-demo');
 const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
@@ -489,6 +490,14 @@ app.whenReady().then(() => {
   const guardDirRun = path.join(__dirname, 'lelab-guard').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
   const loadStationPair = () => onboarding.loadPairOrDevices(pairConfigPath, devicesConfigPath);
   const stationLog = (entry) => { try { fs.mkdirSync(path.join(app.getPath('userData'), 'logs'), { recursive: true, mode: 0o700 }); fs.appendFileSync(path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }); } catch { /* logging must never block safety */ } };
+  // VLA model demo: prompt -> real inference on a recorded sample observation. Display only: nothing here can reach the robot.
+  const vla = new VlaDemo({ log: stationLog });
+  const vlaProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vla:progress', progress); };
+  registerHandle('vla:status', async () => { await requireOperator(); return vla.status(); });
+  registerHandle('vla:import', async (repo, revision) => { await requireOperator(); return vla.importModel(repo, revision, vlaProgress); });
+  registerHandle('vla:run', async (request) => { await requireOperator(); return vla.run(request, vlaProgress); });
+  registerHandle('vla:cancel', async () => { await requireOperator(); return vla.cancel(); });
+  app.on('before-quit', () => vla.cancel());
   // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
   const operatorAuth = new OperatorAuth({
     getConfig: () => config,

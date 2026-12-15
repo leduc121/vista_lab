@@ -1,8 +1,10 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
+import { mountLoginRobot } from './login-robot.js';
+import { mountVlaDemo } from './vla-panel.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
-import { robotSetupView } from './robot-setup.js';
+import { robotSetupView } from './robot-setup-wizard.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -441,8 +443,20 @@ function accountCodeView(mode, initialSchool = '', initialStudent = '') {
    Operator mode: independent of the Student login. Only the Robot Control Station is reachable; authorization (`robot.control`) is decided
    by the Education API and re-checked by the main process on every guarded call. No password is stored.
    ========================================================================== */
+// Login art: the Web LMS Homepage hero SO-101 (renderer/login-robot.js: same URDF model, same STL meshes, materials, lights, camera and ready pose).
+// It shows no live data. If WebGL or the meshes are unavailable the previous static drawing is used so the login never depends on 3D.
+let loginTwin = null;
+function disposeLoginTwin() { try { loginTwin?.dispose(); } catch { /* the view is going away */ } loginTwin = null; }
+function loginRobotArt() {
+  const holder = h('div', { class: 'login-robot-art login-robot-3d', 'data-testid': 'login-robot-3d', 'aria-label': 'SO-101 3D model' });
+  holder.classList.add('is-loading'); holder.textContent = 'Đang nạp mô hình SO-101…';
+  mountLoginRobot(holder).then((viewer) => { if (!holder.isConnected) viewer.dispose(); else { disposeLoginTwin(); loginTwin = viewer; } })
+    .catch(() => { holder.classList.remove('login-robot-3d', 'is-loading'); holder.replaceChildren(robotSvg()); });
+  return holder;
+}
+
 function operatorLoginView(message) {
-  clearTimers();
+  clearTimers(); disposeLoginTwin();
   user = null;
   const fEmail = h('input', { type: 'email', placeholder: 'Email người vận hành', autocomplete: 'username' });
   const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
@@ -474,7 +488,7 @@ function operatorLoginView(message) {
   root.replaceChildren(h('div', { class: 'login-view' },
     h('div', { class: 'login-brand-panel' },
       h('div', { class: 'login-brand-head' }, h('h1', {}, 'VISTA Lab Station'), h('span', { class: 'pill-tag neutral' }, 'Operator mode')),
-      h('div', { class: 'login-robot-art' }, robotSvg()),
+      loginRobotArt(),
       h('div', { class: 'login-brand-foot' }, h('h2', {}, 'Robot Control Station'), h('p', {}, 'Chỉ dành cho người vận hành được ủy quyền (robot.control). Quyền được kiểm tra với máy chủ, không lưu mật khẩu trên thiết bị.'))),
     h('div', { class: 'login-form-panel' }, h('div', { class: 'login-sheet' },
       h('h2', {}, 'Đăng nhập người vận hành'),
@@ -482,7 +496,7 @@ function operatorLoginView(message) {
       h('label', { class: 'f-label' }, 'Email'), fEmail,
       h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
       err, btn,
-      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', onclick: () => openRobotSetup(() => operatorLoginView()) }, 'Thiết lập robot (đổi trường hoặc Resource)')),
+      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', 'data-id': 'open-robot-setup', onclick: () => openRobotSetup(() => operatorLoginView()) }, 'Thiết lập robot (đổi trường hoặc Resource)')),
       ))));
   fEmail.focus();
 }
@@ -501,12 +515,10 @@ function operatorModelsView() {
     } catch (error) { list.replaceChildren(); notice.textContent = error.message.includes('not_available') ? 'The model registry is not available on this server yet.' : error.message.includes('not_authorized') ? 'This account cannot view the model registry of the configured school. Check the school bound to this station.' : `Model catalogue unavailable: ${error.message}`; }
     finally { loading = false; }
   };
-  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Registered metadata only. No checkpoint downloads, model selection persistence, inference, or robot execution.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
-  const preparation = h('section', { class: 'op-tile' }, h('h2', {}, 'Station preparation'), h('p', {}, 'Registered, selected, runtime available, and ready for inference are separate states. No station model selection contract exists, so nothing is presented as selected or ready.'), h('div', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'), h('p', {}, 'Model registration is performed in Web LMS by authorized School Admins. This view does not import checkpoints or produce model outputs.'), h('button', { class: 'ghost', disabled: true }, 'Selection unavailable'));
-  const workspace = h('section', { class: 'op-tile vla-workspace' }, h('h2', {}, 'Future VLA workspace'),
-    h('div', { class: 'vla-fields' }, h('label', {}, 'Selected model', h('input', { disabled: true, placeholder: 'No model selected' })), h('label', {}, 'Robot target', h('input', { disabled: true, placeholder: 'SO-101 target not configured for VLA' })), h('label', {}, 'Prompt', h('textarea', { disabled: true, placeholder: 'Model integration required' }))),
-    h('div', { class: 'vla-state-grid' }, h('div', {}, h('strong', {}, 'Camera preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Action preview'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Simulation results'), h('span', {}, 'Unavailable')), h('div', {}, h('strong', {}, 'Inference status'), h('span', { class: 'op-badge warn' }, 'MODEL INTEGRATION REQUIRED'))));
-  page.append(heading, notice, list, preparation, workspace);
+  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Chạy thử mô hình VLA trên observation mẫu (chỉ hiển thị, không điều khiển robot), và xem danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
+  const demo = h('section', { class: 'op-tile vla-workspace' });
+  mountVlaDemo({ h, bridge, host: demo, onDispose: (fn) => timers.push(fn) });
+  page.append(heading, demo, h('h2', {}, 'Danh mục model của trường'), notice, list);
   void refresh();
 }
 
@@ -547,6 +559,7 @@ function openRobotSetup(back) {
 }
 
 function operatorShell() {
+  disposeLoginTwin();
   clearTimers();
   view = 'operator';
   sheetEl = h('div', { class: 'work-sheet' });

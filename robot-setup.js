@@ -4,6 +4,8 @@
  * Every channel takes plain values only; no path, command or URL ever comes from the renderer.
  */
 
+const { AutoSetup } = require('./robot-setup-auto');
+
 const text = (value, max = 256) => (typeof value === 'string' ? value.slice(0, max) : '');
 const targetOf = (req) => ({ organizationId: text(req?.organizationId, 64), robotId: text(req?.robotId, 64), deviceId: text(req?.deviceId, 64), confirmSerial: text(req?.confirmSerial, 64),
   approvedBy: text(req?.approvedBy, 120), acknowledgeSessionsUnverified: req?.acknowledgeSessionsUnverified === true });
@@ -54,6 +56,15 @@ function registerRobotSetup({ register, binding, api, worker, beforeSwitch, afte
     return worker.start();
   });
   register('setup:worker-stop', () => worker.stop());
+  // One-click configuration: the same contracts as above, run in order. Plain values in; the confirmations stay explicit booleans.
+  const auto = new AutoSetup({ binding, api, applyBinding: (want) => switching(() => binding.apply(want)),
+    suspendOld: () => { worker.stop(); return binding.suspendCurrentDevice({ confirm: true }); }, log: (entry) => binding.log(entry) });
+  register('setup:auto-prepare', () => auto.prepare());
+  register('setup:auto-start', (req) => auto.start({ organizationId: text(req?.organizationId, 64), robotId: text(req?.robotId, 64),
+    confirm: { suspendOld: req?.suspendOld === true, acknowledgeSessions: req?.acknowledgeSessions === true } }));
+  register('setup:auto-status', () => auto.status());
+  register('setup:auto-cancel', () => auto.cancel());
+  register('setup:auto-diagnostics', () => auto.diagnostics());
 }
 
 module.exports = { registerRobotSetup, stationBusyReason };

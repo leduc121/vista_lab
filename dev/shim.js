@@ -229,6 +229,9 @@
     programStatus: async () => ({ enabled: false, running: null, last: null, commissioned: false }),
     programList: async () => [],
     programHistory: async () => [],
+    // the browser preview has no Python runtime: the VLA panel must say so, not pretend
+    vlaStatus: async () => ({ runtime: { ready: false, missing: 'python' }, models: [], samples: null, defaultModel: 'Elbarbary/so101_smolvla', busy: false }),
+    onVlaProgress: () => () => {},
     lelabStatus: async () => ({ service: { state: 'STOPPED' }, hardware: { owner: 'NONE' } }),
     setup: { status: async () => ({ binding: { deviceId: null, robotId: null, organizationId: null, follower: { present: false } } }), acceptance: async () => ({ overall: 'BLOCKED', checks: [] }) }
   });

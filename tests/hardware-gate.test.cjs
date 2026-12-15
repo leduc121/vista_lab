@@ -118,5 +118,8 @@ test('the iot runtime connect handler and the program/LeLab channels keep their 
   // DSK-1 added the control-CONFIGURATION channels (they choose the runtime executable/profile, the IoT credential files and the Leader/Follower serials and calibration the Station uses).
   const CONFIGURATION = ['runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
   for (const name of CONFIGURATION) assert.match(handler(name), /await requireOperator\(\)/, name);
-  assert.equal((main.match(/requireOperator\(\)/g) || []).length, PRIVILEGED.length + 1 + CONFIGURATION.length, '10 channels + iot connect + 7 configuration channels (exact count: no gate may disappear or appear unnoticed)');
+  // VLA model demo: display only, but it downloads models and runs a local program, so it is Operator-only too
+  const VLA = ['vla:status', 'vla:import', 'vla:run', 'vla:cancel'];
+  for (const name of VLA) assert.match(handler(name), /await requireOperator\(\)/, name);
+  assert.equal((main.match(/requireOperator\(\)/g) || []).length, PRIVILEGED.length + 1 + CONFIGURATION.length + VLA.length, '10 channels + iot connect + 7 configuration + 4 VLA channels (exact count: no gate may disappear or appear unnoticed)');
 });

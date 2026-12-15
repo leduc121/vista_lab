@@ -10,7 +10,8 @@ const REASONS = {
   server_unreachable: 'Không liên lạc được máy chủ. Kiểm tra mạng rồi thử lại.',
   school_not_authorized: 'Tài khoản không được phép cấu hình trường này.',
   resource_not_authorized: 'Resource không được cấp cho trường này.',
-  enrollment_code_required: 'Tài khoản không được đăng ký thiết bị. Nhờ School Admin tạo mã ở Web (School → Devices → Generate enrollment code) rồi dán vào đây.',
+  enrollment_code_required: 'Tài khoản không được đăng ký thiết bị. Nhờ School Admin vào Web (School → Edge devices), chọn đúng robot, tạo mã rồi dán vào Cấu hình thủ công ở đây.',
+  edge_identity_not_bound_to_resource: 'Thiết bị Edge này chưa gắn robot. Nhờ School Admin tạo mã mới trên Web (School → Edge devices) và nhớ chọn robot.',
   enrollment_code_invalid: 'Mã đăng ký sai, đã dùng hoặc hết hạn.',
   edge_identity_wrong_school: 'Mã này thuộc trường khác. Nhờ School Admin của trường đó Suspend thiết bị vừa được kích hoạt.',
   edge_identity_wrong_resource: 'Edge Device này được ghim cho Resource khác.',
@@ -50,7 +51,7 @@ const BADGE = { PASS: 'ok', FAIL: 'bad', BLOCKED: 'warn' };
 const STATE_TEXT = { UNVERIFIED: 'CHƯA XÁC MINH' };
 const short = (id) => (id ? String(id).slice(0, 8) : '—');
 
-export function robotSetupView({ h, bridge, root, onClose }) {
+export function robotSetupManualView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
   const s = { status: null, acceptance: null, resources: [], school: '', robotId: '', deviceId: '', preflight: null, sessions: null, ack: false, confirmSerial: '', approvedBy: '',
     confirmed: false, suspendOk: false, applied: null, restore: { profile: '', serial: '', ok: false, unverified: false }, physical: { serial: '', ok: false }, code: '', error: '', note: '', busy: '', open: true };
