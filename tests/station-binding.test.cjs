@@ -486,7 +486,7 @@ test('a station whose identity is bound to no Resource is repaired on the same R
   assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: false, reason: 'edge_identity_not_bound_to_resource' });
   assert.equal(states(await r.binding.acceptance()).resource_match, 'FAIL', 'never READY with an identity that cannot list programs');
   r.backend.executions.push({ id: f.uuid(51), robotId: f.ROBOT_OLD, organizationId: f.ORG_OLD, state: 'APPROVED' });   // waiting on the same Resource
-  r.backend.robots[f.ORG_OLD][0].usage = 'in_lab_session';
+  r.backend.robots[f.ORG_OLD][0].usage = 'executing';   // what the server answers while an approved program waits
   const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
   const want = { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, deviceId, confirmSerial: f.FOLLOWER, approvedBy: 'Owner Test' };
   const report = await r.binding.preflight(want, { forApply: true });

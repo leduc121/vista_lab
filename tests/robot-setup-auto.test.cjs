@@ -229,6 +229,7 @@ test('the orchestration has no motor, serial-port, shell or file-delete access',
 test('one click repairs a station whose identity is bound to no Resource: same Resource, nothing suspended, no confirmation asked', async (t) => {
   const r = rig(t);
   r.backend.devices.get(f.DEVICE_OLD).robotId = null;                  // e.g. the identity the Simulation Edge uses
+  r.backend.robots[f.ORG_OLD][0].usage = 'executing';                  // an approved program is waiting for this Resource
   await login(r, 'admin-both@example.test');
   r.auto.start({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
   const status = await finish(r.auto);

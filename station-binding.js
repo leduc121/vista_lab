@@ -355,7 +355,9 @@ class StationBinding {
     checks.push(check('school_authorization', 'Quyền ở trường đích', ...authorized));
     if (authorized[0] === 'PASS') {
       try { robot = await this._target(want.organizationId, want.robotId);
-        const usable = robot.adminState === 'available' && robot.usage !== 'executing';
+        // The server calls a Resource "executing" as soon as one approved program WAITS for it. On the station's own Resource that is the very work
+        // this station has to receive; only a move to another Resource is refused.
+        const usable = robot.adminState === 'available' && (robot.robotId === now.robotId || robot.usage !== 'executing');
         add('target_resource', 'Resource đích được cấp và không bận', usable, `${robot.name} · ${robot.adminState} · ${robot.usage}`);
       } catch (error) { add('target_resource', 'Resource đích được cấp và không bận', false, error.message, error.message === 'server_unreachable' ? 'BLOCKED' : 'FAIL'); }
     } else add('target_resource', 'Resource đích được cấp và không bận', false, 'cần quyền ở trường đích', 'BLOCKED');

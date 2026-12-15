@@ -47,10 +47,11 @@ class AutoSetup {
     const account = this.api.status();
     if (!account.signedIn) throw new Error('setup_sign_in_required');
     const resources = []; const errors = [];
+    const own = this.binding.current().binding.robotId;   // approved programs waiting for it read as "executing" and must not block its own station
     for (const organization of account.organizations) {
       try {
         for (const r of await this.binding.resources(organization.organizationId)) {
-          const reason = !r.entitled ? 'resource_not_authorized' : r.adminState !== 'available' ? 'resource_not_available' : r.usage === 'executing' ? 'resource_busy' : null;
+          const reason = !r.entitled ? 'resource_not_authorized' : r.adminState !== 'available' ? 'resource_not_available' : r.usage === 'executing' && r.robotId !== own ? 'resource_busy' : null;
           resources.push({ organizationId: organization.organizationId, robotId: r.robotId, name: r.name, serialNo: r.serialNo, schoolName: r.schoolName, usable: reason === null, reason });
         }
       } catch (error) { errors.push({ organizationId: organization.organizationId, code: codeOf(error) }); }
@@ -158,7 +159,7 @@ class AutoSetup {
         resource = (await this.binding.resources(organizationId)).find((r) => r.robotId === robotId);
         if (!resource || !resource.entitled) throw new Stop('resource_not_authorized');
         if (resource.adminState !== 'available') throw new Stop('resource_not_available');
-        if (resource.usage === 'executing') throw new Stop('resource_busy');
+        if (resource.usage === 'executing' && robotId !== this.binding.current().binding.robotId) throw new Stop('resource_busy');
         return { detail: `${resource.name} · ${resource.serialNo}` };
       });
       // 5. a dedicated Edge identity of this school and this Resource: reuse a valid one, otherwise enrol one. Another robot's identity is never reused.
