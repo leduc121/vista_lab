@@ -1976,3 +1976,13 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .vla-table th, .vla-table td { padding: 4px 8px; text-align: right; border-bottom: 1px solid var(--border); }
 .vla-table th { position: sticky; top: 0; background: var(--raised); color: var(--faint); font-weight: 500; }
 .vla-actions [hidden] { display: none; }
+
+/* Robot Setup: current station card (school, robot, Edge Device, server verdict) and the optional enrollment code. */
+.rw-badge { display: inline-block; padding: 3px 12px; border-radius: 999px; font-size: 13px; font-weight: 700; }
+.rw-badge-ok { background: var(--pill-positive-bg); color: var(--pill-positive-ink); }
+.rw-badge-bad { background: var(--pill-negative-bg); color: var(--pill-negative-ink); }
+.rw-badge-warn { background: var(--pill-warning-bg); color: var(--pill-warning-ink); }
+[data-id="station-card"] { margin-bottom: 16px; }
+[data-id="station-card"] h3 { margin: 0 0 10px; font-size: 16px; }
+.rw-code summary { cursor: pointer; color: var(--muted, #9fb0ad); }
+.rw-code input { width: 100%; box-sizing: border-box; margin-top: 8px; }

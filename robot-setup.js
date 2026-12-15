@@ -61,7 +61,10 @@ function registerRobotSetup({ register, binding, api, worker, beforeSwitch, afte
     suspendOld: () => { worker.stop(); return binding.suspendCurrentDevice({ confirm: true }); }, log: (entry) => binding.log(entry) });
   register('setup:auto-prepare', () => auto.prepare());
   register('setup:auto-start', (req) => auto.start({ organizationId: text(req?.organizationId, 64), robotId: text(req?.robotId, 64),
-    confirm: { suspendOld: req?.suspendOld === true, acknowledgeSessions: req?.acknowledgeSessions === true } }));
+    enrollmentCode: text(req?.enrollmentCode, 100), confirm: { suspendOld: req?.suspendOld === true, acknowledgeSessions: req?.acknowledgeSessions === true } }));
+  register('setup:auto-station', () => auto.station());
+  register('setup:auto-unbind', (req) => auto.unbind({ confirm: req?.confirmed === true }));
+  register('setup:auto-resume', (req) => auto.resume({ confirm: req?.confirmed === true }));
   register('setup:auto-status', () => auto.status());
   register('setup:auto-cancel', () => auto.cancel());
   register('setup:auto-diagnostics', () => auto.diagnostics());
