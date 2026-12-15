@@ -10,8 +10,8 @@ const { StationBinding, atomicWrite } = require('../station-binding');
 const { AutoSetup } = require('../robot-setup-auto');
 
 const ROBOT_B = f.uuid(14);
-function rig(t, { adapters = [f.FOLLOWER, f.LEADER], writeFile } = {}) {
-  const station = f.fakeStation();
+function rig(t, { adapters = [f.FOLLOWER, f.LEADER], writeFile, shared } = {}) {
+  const station = f.fakeStation(shared);
   t.after(station.cleanup);
   const logs = [];
   const world = { adapters };
@@ -346,4 +346,53 @@ test('the new station operations have no motor, serial-port, shell or file-delet
   const source = fs.readFileSync(path.join(__dirname, '..', 'robot-setup-auto.js'), 'utf8');
   assert.match(source, /async unbind/);
   assert.doesNotMatch(source, /child_process|serialport|\bspawn\b|\bexec\(|rmSync|unlinkSync|revoke|moveTo|torque/);
+});
+
+test('hand-over from machine A to machine B: A is unbound, the Web withdraws the old device, B (a fresh machine) takes the robot in one run; A can no longer use it', async (t) => {
+  // A: configured for the old robot, suspended by the unbind
+  const a = rig(t);
+  await login(a, 'admin-both@example.test');
+  const afterUnbind = await a.auto.unbind({ confirm: true });
+  assert.equal(a.backend.devices.get(f.DEVICE_OLD).status, 'suspended');
+  assert.equal(afterUnbind.state, 'invalid');                           // A no longer holds a usable binding
+  const aBytes = a.station.bytes();
+  // Web: the School Admin withdraws the device (what Change robot does) - the robot is now free
+  a.backend.devices.get(f.DEVICE_OLD).status = 'revoked';
+  // B: a different computer with its own Follower and calibration, sharing the same school backend, with no device of its own yet
+  const aDevice = { ...a.backend.devices.get(f.DEVICE_OLD) };
+  const b = rig(t, { shared: a.station.backend });
+  a.backend.devices.set(f.DEVICE_OLD, aDevice);                         // building B's fixture re-added the old id; A's record is the withdrawn one
+  const exec = JSON.parse(fs.readFileSync(path.join(b.station.configDir, 'execution.json'), 'utf8'));
+  delete exec.identity; fs.writeFileSync(path.join(b.station.configDir, 'execution.json'), JSON.stringify(exec));
+  const com = JSON.parse(fs.readFileSync(b.station.commissioning, 'utf8')); com.robotId = f.uuid(77); fs.writeFileSync(b.station.commissioning, JSON.stringify(com));   // B served some other robot before
+  await login(b, 'admin-both@example.test');
+  const status = await run(b, { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, ...quiet });
+  assert.equal(status.outcome?.state, 'success', JSON.stringify(status.outcome));
+  const now = await b.auto.station();
+  assert.equal(now.state, 'valid'); assert.equal(now.robotId, f.ROBOT_OLD); assert.equal(now.organizationId, f.ORG_OLD);
+  assert.equal(now.schoolName, 'Trường Cũ'); assert.equal(now.robotName, 'SO101 Old');   // names come from the school, not guessed
+  // A is untouched on disk and its (withdrawn) device stays withdrawn; the school sees exactly one active device for the robot
+  assert.deepEqual(a.station.bytes(), aBytes);
+  assert.equal(a.backend.devices.get(f.DEVICE_OLD).status, 'revoked');
+  const active = [...a.backend.devices.values()].filter((d) => d.robotId === f.ROBOT_OLD && d.status === 'active');
+  assert.equal(active.length, 1);
+  assert.equal((await a.auto.station()).state, 'invalid');
+});
+
+
+test('B takes the robot while A is only suspended: allowed by the backend, so both devices exist - A must be withdrawn on the Web (Change robot / revoke) to be final', async (t) => {
+  const a = rig(t);
+  await login(a, 'admin-both@example.test');
+  await a.auto.unbind({ confirm: true });
+  const aDevice = { ...a.backend.devices.get(f.DEVICE_OLD) };
+  const b = rig(t, { shared: a.station.backend });
+  a.backend.devices.set(f.DEVICE_OLD, aDevice);
+  const exec = JSON.parse(fs.readFileSync(path.join(b.station.configDir, 'execution.json'), 'utf8'));
+  delete exec.identity; fs.writeFileSync(path.join(b.station.configDir, 'execution.json'), JSON.stringify(exec));
+  const com = JSON.parse(fs.readFileSync(b.station.commissioning, 'utf8')); com.robotId = f.uuid(77); fs.writeFileSync(b.station.commissioning, JSON.stringify(com));   // B served some other robot before
+  await login(b, 'admin-both@example.test');
+  const status = await run(b, { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, ...quiet });
+  assert.equal(status.outcome?.state, 'success', JSON.stringify(status.outcome));
+  const states = [...a.backend.devices.values()].filter((d) => d.robotId === f.ROBOT_OLD).map((d) => d.status).sort();
+  assert.deepEqual(states, ['active', 'suspended']);                    // A is resumable until the Web withdraws it
 });

@@ -1922,7 +1922,7 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 @media (max-width: 900px) { .vla-state-grid { grid-template-columns: repeat(2, minmax(150px, 1fr)); } }
 @media (max-width: 620px) { .vla-fields, .vla-state-grid { grid-template-columns: 1fr; } .vla-fields label:last-child { grid-column: auto; } }
 
-/* One-click Robot Setup (robot-setup-wizard.js): offline SVG/CSS arm, no external assets */
+/* One-click Robot Setup (robot-setup-wizard.js): plain form, no illustration, no external assets */
 .rw-page { align-items: stretch; }
 .rw-card { border: 1px solid var(--border); border-radius: 14px; background: var(--surface); padding: 22px; display: flex; flex-direction: column; gap: 16px; }
 .rw-hero { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; }
@@ -1932,22 +1932,8 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .rw-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .rw-fields input, .rw-card select { width: 100%; box-sizing: border-box; }
 .rw-account { margin: 0; color: var(--muted); }
-.rw-stage { width: 168px; height: 140px; flex: none; border-radius: 12px; background: radial-gradient(circle at 50% 30%, var(--raised), var(--ground)); border: 1px solid var(--rule); display: grid; place-items: center; }
-.rw-arm { width: 150px; height: 125px; }
-.rw-j1, .rw-j2, .rw-j3, .rw-grip { transform-box: view-box; }
-.rw-busy .rw-j1 { animation: rw-base 4.2s ease-in-out infinite; transform-origin: 120px 150px; }
-.rw-busy .rw-j2 { animation: rw-shoulder 2.6s ease-in-out infinite; }
-.rw-busy .rw-j3 { animation: rw-elbow 2.6s ease-in-out infinite reverse; }
-.rw-busy .rw-grip { animation: rw-grip 1.3s ease-in-out infinite; }
-.rw-idle .rw-j3 { transform: rotate(8deg); }
-.rw-done .rw-arm { filter: drop-shadow(0 0 8px var(--positive)); }
-.rw-fail .rw-arm { filter: drop-shadow(0 0 8px var(--negative)); opacity: .8; }
-.rw-wait .rw-arm { filter: drop-shadow(0 0 8px var(--warning)); }
-@keyframes rw-base { 0%, 100% { transform: translateX(-4px); } 50% { transform: translateX(4px); } }
-@keyframes rw-shoulder { 0%, 100% { transform: rotate(-9deg); } 50% { transform: rotate(9deg); } }
-@keyframes rw-elbow { 0%, 100% { transform: rotate(-12deg); } 50% { transform: rotate(14deg); } }
-@keyframes rw-grip { 0%, 100% { transform: scale(1); } 50% { transform: scale(.82); } }
-@media (prefers-reduced-motion: reduce) { .rw-busy .rw-j1, .rw-busy .rw-j2, .rw-busy .rw-j3, .rw-busy .rw-grip { animation: none; } }
+.rw-spinner { width: 26px; height: 26px; flex: none; border-radius: 50%; border: 3px solid var(--rule); border-top-color: var(--accent); animation: rw-spin 0.9s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .rw-spinner { animation-duration: 3s; } }
 .rw-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .rw-step { display: grid; grid-template-columns: 26px 1fr; gap: 2px 10px; padding: 8px 12px; border: 1px solid var(--rule); border-radius: 8px; background: var(--ground); color: var(--faint); }
 .rw-step .rw-detail { grid-column: 2; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
@@ -1986,3 +1972,18 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 [data-id="station-card"] h3 { margin: 0 0 10px; font-size: 16px; }
 .rw-code summary { cursor: pointer; color: var(--muted, #9fb0ad); }
 .rw-code input { width: 100%; box-sizing: border-box; margin-top: 8px; }
+
+/* Robot Setup: one compact, even form */
+.rw-page { max-width: 760px; margin-inline: auto; width: 100%; gap: 16px; }
+.rw-card { padding: 20px; gap: 14px; }
+.rw-hero { gap: 14px; flex-wrap: nowrap; }
+.rw-hero h2 { margin: 0 0 4px; font-size: 1.2rem; }
+.rw-hero p { margin: 0; }
+.rw-card input, .rw-card select, .rw-card button { min-height: 40px; box-sizing: border-box; font-size: .95rem; }
+.rw-card .setup-row { gap: 10px; }
+.rw-card .setup-row button.primary { min-width: 180px; }
+.rw-fields { grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 640px) { .rw-fields { grid-template-columns: 1fr; } }
+.rw-code summary { cursor: pointer; color: var(--muted); }
+.rw-tech { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.rw-tech-body { width: 100%; display: flex; flex-direction: column; gap: 10px; }

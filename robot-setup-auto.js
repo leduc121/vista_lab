@@ -84,6 +84,11 @@ class AutoSetup {
     const view = this.binding.current(), b = view.binding;
     const info = { configured: view.configured, schoolName: b.schoolName, organizationId: b.organizationId, robotName: b.robotName, robotSerial: b.serialNo, robotId: b.robotId,
       follower: { model: view.follower.model, serial: view.follower.expected, present: view.follower.present }, physicalEnabled: b.physicalEnabled, deviceShort: b.deviceId ? String(b.deviceId).slice(0, 8) : null };
+    // Names are only stored when the station was configured through this screen; otherwise read them from the school (read only, needs the signed-in account)
+    if ((!info.schoolName || !info.robotName) && b.organizationId && b.robotId && this.api.status().signedIn) {
+      try { const r = (await this.binding.resources(b.organizationId)).find((x) => x.robotId === b.robotId);
+        if (r) { info.schoolName = info.schoolName || r.schoolName || null; info.robotName = info.robotName || r.name || null; info.robotSerial = info.robotSerial || r.serialNo || null; } } catch { /* the names stay unknown */ }
+    }
     if (!view.configured) return { ...info, state: 'not_configured', reason: 'station_not_configured' };
     if (!b.deviceId || !b.robotId) return { ...info, state: 'not_bound', reason: 'station_not_bound' };
     let report = null;

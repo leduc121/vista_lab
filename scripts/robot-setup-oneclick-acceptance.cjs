@@ -151,7 +151,7 @@ async function main() {
     slow.ms = 200;
     await click(id('confirm')); await screen('running');
     await until(async () => (await stepStates()).identity === 'running' || (await stepStates()).binding === 'running', 'mid-run');
-    await shot('05-running'); assert.ok(await page.$('.rw-busy .rw-arm'), 'animated arm is shown');
+    await shot('05-running'); assert.ok(await page.$('.rw-spinner'), 'spinner is shown');
     await page.waitForSelector('[data-screen="success"]', { timeout: 60000 }); slow.ms = 0;
     assert.equal(await text(id('result-title')), 'ROBOT CONNECTED');
     assert.equal(await text(id('model')), 'SO-101 Follower');
@@ -160,7 +160,7 @@ async function main() {
     assert.equal(station.calibrationBytes(), calibration);
     assert.equal(backend.state.devices.get(f.DEVICE_OLD).status, 'suspended');
     await shot('06-robot-connected'); pass('one click: confirmation, real stages, ROBOT CONNECTED, binding verified, calibration untouched, physical off');
-    await click(id('view-diagnostics')); await page.waitForSelector(id('d-usb'));
+    await click(id('tech-toggle')); await page.waitForSelector(id('d-usb'));
     assert.match(await text(id('d-usb')), new RegExp(f.FOLLOWER)); assert.equal(await text(id('d-robot')), f.ROBOT_NEW); assert.equal(await text(id('d-physical')), 'TẮT');
     await shot('07-diagnostics', id('diagnostics')); pass('Advanced Diagnostics are read only and show the configuration');
     const profile = fs.readdirSync(path.join(station.configDir, 'profiles')).length; assert.ok(profile >= 2, 'backup exists');
