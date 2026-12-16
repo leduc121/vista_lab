@@ -3,7 +3,7 @@
 ## Changes since 0.3.16
 - Calibration: pressing Start Calibration may replace the working calibration. The old files are backed up and the station profile follows the new one.
 - Robot Setup: email, password and enrollment code are visible; nothing runs until "Thiết lập". The same robot can be re-enrolled after its Edge Device was withdrawn.
-- One sign-in: the Setup session becomes the Operator session (school, role and robot.control are checked again). Tokens stay in the main process.
+- One sign-in, on the Operator screen. A valid binding opens the dashboard; an unbound or refused station opens Robot Setup, which has no sign-in of its own (school, role and robot.control are checked again). Changing school or robot is under Devices & Station. Tokens stay in the main process.
 - Digital Twin: no invented pose. Before live data it shows the last encoder pose of the same robot and calibration, labelled as not live, or no robot at all.
 - "Về HOME" is named as the middle pose; a completed run returns to the pose it started from.
 - Loading indicator no longer restarts; dark theme for search, filters and scrollbars; physical execution ON/OFF and the enable button on the success screen.

@@ -63,7 +63,7 @@ const RESOURCE_REASON = { resource_not_authorized: 'chưa được cấp cho tr�
 
 export function robotSetupView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
-  const s = { screen: 'form', email: '', password: '', account: null, resources: [], organizationId: '', robotId: '', run: null, outcome: null, confirm: { suspendOld: false, acknowledgeSessions: false },
+  const s = { screen: 'form', account: null, prepared: false, resources: [], organizationId: '', robotId: '', run: null, outcome: null, confirm: { suspendOld: false, acknowledgeSessions: false },
     error: '', busy: false, open: true, diagnostics: null, diagOpen: false, manual: false, tech: false,
     station: null, stationLoading: false, code: '', codeMissing: false, enabling: false, physicalError: '', connecting: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
   const page = h('div', { class: 'setup-page rw-page' });
@@ -75,7 +75,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   const close = async () => {
     if (!s.open) return;
     s.open = false; stopPolling();
-    try { if (s.screen === 'success') await api.openDashboard?.(); else await api.logout(); } catch { /* the dashboard asks for a sign-in if there is no session */ }
+    try { await api.openDashboard?.(); } catch { /* without a valid session the sign-in screen follows */ }
     onClose();
   };
   const usable = () => s.resources.filter((r) => r.usable);
@@ -91,26 +91,31 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     s.stationLoading = false; render();
   }
   const cleanError = (error) => reasonText(String(error?.message || error).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''));
+  /** Robot Setup has no sign-in of its own: it works in the session of the dashboard sign-in. When that is gone, back to the sign-in screen. */
   async function ensureLogin() {
-    if (s.account) return;
-    const email = s.email.trim(), password = s.password;
-    s.password = '';                                                // the password is never kept after it has been sent
-    s.account = (await api.login({ email, password })).email;
-    loadStation();
+    const status = await api.status();
+    if (!status.account.signedIn) { await close(); throw new Error('setup_session_expired'); }
+    s.account = status.account.email || 'phiên đang đăng nhập';
+  }
+  /** School and robot of this account, read once when the screen opens. Nothing is started. */
+  async function prepare() {
+    const prepared = await api.autoPrepare();
+    s.resources = prepared.resources; s.canManage = Boolean(prepared.account?.canManageDevices); s.prepared = true;
+    if (!selected() || !selected().usable) { s.organizationId = prepared.selected?.organizationId || ''; s.robotId = prepared.selected?.robotId || ''; }
   }
   /** Unbind = suspend this station's Edge Device (reversible). Never a revoke; the owner of the robot, its profile, calibration and limits are not touched. */
   async function doUnbind() {
     if (s.busy) return;
     s.busy = true; s.unbinding = true; s.error = ''; s.notice = ''; render();
     try { await ensureLogin(); s.station = await api.autoUnbind({ confirmed: true }); s.unbind = false; s.notice = 'Done. Đã gỡ liên kết: Edge Device của trạm này đã tạm ngưng nên không nhận chương trình nữa. Chọn robot bên dưới để cấu hình lại, hoặc bấm "Tiếp tục dùng trạm này" để hoàn tác.'; }
-    catch (error) { s.error = cleanError(error); s.account = (await api.status().then((x) => (x.account.signedIn ? x.account.email : null)).catch(() => null)); }
+    catch (error) { s.error = cleanError(error); }
     s.busy = false; s.unbinding = false; render();
   }
   async function doResume() {
     if (s.busy) return;
     s.busy = true; s.resuming = true; s.error = ''; s.notice = ''; render();
     try { await ensureLogin(); s.station = await api.autoResume({ confirmed: true }); s.notice = 'Done. Trạm này đã dùng lại Edge Device cũ.'; }
-    catch (error) { s.error = cleanError(error); s.account = (await api.status().then((x) => (x.account.signedIn ? x.account.email : null)).catch(() => null)); }
+    catch (error) { s.error = cleanError(error); }
     s.busy = false; s.resuming = false; render();
   }
 
@@ -124,14 +129,8 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     s.busy = true; s.connecting = true; s.error = ''; render();
     try {
       await ensureLogin();
-      const prepared = await api.autoPrepare();
-      s.resources = prepared.resources; s.canManage = Boolean(prepared.account?.canManageDevices);
-      const ok = usable();
-      if (!ok.length) throw new Error('resource_not_usable');
-      if (!selected() || !selected().usable) {
-        const only = prepared.selected;
-        if (only) { s.organizationId = only.organizationId; s.robotId = only.robotId; } else { s.organizationId = ''; s.robotId = ''; }
-      }
+      await prepare();
+      if (!usable().length) throw new Error('resource_not_usable');
       if (!selected()) { s.busy = false; s.connecting = false; render(); return; }          // several Resources: the person chooses, nothing is guessed
       if (!s.station || s.stationLoading) await loadStation();
       if (needsCode()) {                                               // signed in, but nothing is started without the code
@@ -139,7 +138,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
         page.querySelector('[data-id="code"]')?.focus(); return;
       }
       await begin();
-    } catch (error) { s.error = reasonText(String(error?.message || error).replace(/^Error invoking remote method '[^']*': (Error: )?/, '')); s.account = (await api.status().then((x) => x.account.signedIn ? x.account.email : null).catch(() => null)); }
+    } catch (error) { s.error = reasonText(String(error?.message || error).replace(/^Error invoking remote method '[^']*': (Error: )?/, '')); }
     s.busy = false; s.connecting = false; render();
   }
 
@@ -204,7 +203,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
         h('li', {}, 'Trạm không nhận chương trình cho robot này nữa. Lệnh đang chờ hoặc Lab Session đang mở sẽ chặn thao tác này; không có gì bị hủy.'),
         h('li', {}, 'Không đổi quyền sở hữu robot, calibration, giới hạn khớp, hồ sơ robot hay Edge Simulation của máy này.'),
         h('li', {}, 'Cần tài khoản School Admin của trường đang gắn với trạm.')),
-      h('div', { class: 'setup-row' }, button(s.unbinding ? 'Đang gỡ liên kết…' : 'Xác nhận gỡ liên kết', doUnbind, { danger: true, id: 'unbind-confirm-go', disabled: s.busy || (!s.account && (!s.email.trim() || !s.password)) }),
+      h('div', { class: 'setup-row' }, button(s.unbinding ? 'Đang gỡ liên kết…' : 'Xác nhận gỡ liên kết', doUnbind, { danger: true, id: 'unbind-confirm-go', disabled: s.busy || !s.account }),
         button('Hủy', () => { s.unbind = false; render(); }, { id: 'unbind-cancel' }))) : '';
     return h('section', { class: 'rw-card', 'data-id': 'station-card' },
       h('h3', {}, 'Trạm hiện tại'),
@@ -220,25 +219,19 @@ export function robotSetupView({ h, bridge, root, onClose }) {
       h('div', { class: 'setup-row' },
         button(s.stationLoading ? 'Đang kiểm tra…' : 'Kiểm tra lại', loadStation, { id: 'station-refresh', disabled: s.stationLoading }),
         suspendable && !s.unbind ? button('Gỡ liên kết trạm này', () => { s.unbind = true; s.error = ''; s.notice = ''; render(); }, { danger: true, id: 'unbind' }) : '',
-        resumable ? button(s.resuming ? 'Đang khôi phục…' : 'Tiếp tục dùng trạm này', doResume, { id: 'resume', disabled: s.busy || (!s.account && (!s.email.trim() || !s.password)) }) : ''),
+        resumable ? button(s.resuming ? 'Đang khôi phục…' : 'Tiếp tục dùng trạm này', doResume, { id: 'resume', disabled: s.busy || !s.account }) : ''),
       h('p', { class: 'setup-hint' }, 'Đổi robot hoặc trường chỉ đổi CẤU HÌNH của máy này. Quyền sở hữu robot thuộc trường và không thay đổi ở đây (backend không cho chuyển sở hữu).'));
   }
 
   const field = (label, input, hint) => h('label', { class: 'rw-field' }, h('span', { class: 'rw-field-label' }, label), input, hint ? h('span', { class: 'setup-hint' }, hint) : '');
 
   function formScreen() {
-    const email = h('input', { type: 'email', autocomplete: 'username', 'data-id': 'email', value: s.email });
-    const password = h('input', { type: 'password', autocomplete: 'current-password', 'data-id': 'password' });
-    password.value = s.password;
+    const needed = Boolean(selected()) && !s.canManage && !selected().registered
+      && !(stationValid() && s.station.robotId === s.robotId && s.station.organizationId === s.organizationId);
     const code = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'data-id': 'code', class: s.codeMissing ? 'rw-invalid' : '', value: s.code });
-    const ready = () => !s.busy && (s.account || (s.email.trim() && s.password));
-    const sync = () => { for (const name of ['connect', 'unbind-confirm-go', 'resume']) { const b = page.querySelector(`[data-id="${name}"]`); if (b) b.disabled = !ready(); } };
-    email.addEventListener('input', () => { s.email = email.value; sync(); });
-    password.addEventListener('input', () => { s.password = password.value; sync(); });
     code.addEventListener('input', () => { s.code = code.value; });
-    for (const input of [email, password, code]) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && ready()) connect(); });
-    const several = s.account && usable().length > 1;
-    const picker = several ? (() => {
+    code.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !s.busy) connect(); });
+    const picker = usable().length > 1 ? (() => {
       const select = h('select', { 'data-id': 'resource' },
         h('option', { value: '' }, 'Chọn robot…'),
         s.resources.map((r) => h('option', { value: key(r), disabled: !r.usable, selected: `${s.organizationId}:${s.robotId}` === key(r) },
@@ -246,18 +239,17 @@ export function robotSetupView({ h, bridge, root, onClose }) {
       select.addEventListener('change', () => { const r = s.resources.find((x) => key(x) === select.value); s.organizationId = r?.organizationId || ''; s.robotId = r?.robotId || ''; render(); });
       return field('Robot', select);
     })() : '';
+    const fact = (label, value, id) => h('div', { class: 'rw-row' }, h('dt', {}, label), h('dd', { 'data-id': id }, value));
+    const facts = selected() ? h('dl', { class: 'rw-rows' }, fact('Trường', selected().schoolName || '—', 'target-school'), fact('Robot', `${selected().name} · ${selected().serialNo || '—'}`, 'target-robot')) : '';
     const status = stationValid() ? h('p', { class: 'rw-status', 'data-id': 'station-valid' }, checkMark(18), `Trạm đã có Binding hợp lệ${s.station.robotName ? ` · ${s.station.robotName}` : ''}`) : '';
     return h('section', { class: 'rw-card' },
-      h('div', { class: 'rw-head' }, h('h2', {}, 'Cấu hình trạm'), h('p', { class: 'setup-hint' }, 'Đăng nhập, nhập mã đăng ký rồi bấm Thiết lập.')),
-      status,
-      s.account ? h('p', { class: 'rw-account', 'data-id': 'account' }, `Đã đăng nhập: ${s.account} `,
-          h('button', { type: 'button', class: 'link-btn', 'data-id': 'switch-account', disabled: s.busy, onclick: async () => { await api.logout().catch(() => {}); Object.assign(s, { account: null, resources: [], organizationId: '', robotId: '', error: '' }); render(); } }, 'Đổi tài khoản'))
-        : h('div', { class: 'rw-fields' }, field('Email Instructor', email), field('Mật khẩu', password)),
-      field('Mã đăng ký từ School Admin', code, stationValid() ? 'Không cần mã: trạm đã có Binding hợp lệ.' : 'Bắt buộc với Instructor khi thiết lập mới. Web: School → Edge devices → Change robot.'),
-      picker,
+      h('div', { class: 'rw-head' }, h('h2', {}, 'Cấu hình trạm'), h('p', { class: 'setup-hint', 'data-id': 'account' }, s.account ? `Đã đăng nhập: ${s.account}` : '')),
+      status, picker, facts,
+      needed || s.needCode || s.code ? field('Mã đăng ký từ School Admin', code, 'Bắt buộc với Instructor khi thiết lập mới. Web: School → Edge devices → Change robot.') : '',
+      !s.prepared && !s.error ? h('div', { class: 'vista-loading', role: 'status' }, swirl(40), h('p', {}, 'Đang đọc trường và robot…')) : '',
       s.error ? h('div', { class: 'setup-alert', role: 'alert', 'data-id': 'error' }, s.error) : '',
-      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'connect', onclick: connect, disabled: !ready() || (several && !selected()) }, s.busy ? swirl(18) : '', 'Thiết lập'),
-      h('p', { class: 'setup-hint rw-center' }, 'Mật khẩu không được lưu. Thiết lập không làm robot chuyển động.'));
+      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'connect', onclick: connect, disabled: s.busy || !s.account || (usable().length > 1 && !selected()) }, s.busy ? swirl(18) : '', 'Thiết lập'),
+      h('p', { class: 'setup-hint rw-center' }, 'Thiết lập không làm robot chuyển động.'));
   }
 
   /** Built once per run; every progress update only patches text and states, so the spinner keeps turning. */
@@ -367,5 +359,15 @@ export function robotSetupView({ h, bridge, root, onClose }) {
 
   render();
   api.autoStatus().then((run) => { if (run.running) { s.run = run; s.screen = 'running'; render(); poll(); } }).catch(() => {});
-  Promise.resolve(api.resumeSession?.()).catch(() => {}).then(() => api.status()).then((x) => { if (x.account.signedIn) { s.account = x.account.email; } if (!x.configured) { s.error = reasonText('station_not_configured'); } render(); loadStation(); }).catch(() => {});
+  (async () => {
+    await api.resumeSession?.();
+    const x = await api.status();
+    if (!x.account.signedIn) return close();                       // no session: the sign-in screen, not a second form
+    s.account = x.account.email || 'phiên đang đăng nhập';
+    if (!x.configured) s.error = reasonText('station_not_configured');
+    render();
+    await loadStation();
+    try { await prepare(); } catch (error) { s.error = cleanError(error); s.prepared = true; }
+    return render();
+  })().catch((error) => { s.error = cleanError(error); render(); });
 }

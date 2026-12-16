@@ -109,20 +109,9 @@ export function robotSetupManualView({ h, bridge, root, onClose }) {
   function accountPanel() {
     const account = s.status.account;
     if (account.signedIn) {
-      return h('div', { class: 'setup-account' }, h('span', { 'data-id': 'account' }, `Đã đăng nhập Setup: ${account.email}`),
-        button('Đăng xuất', () => run('logout', async () => { await api.logout(); s.school = ''; s.resources = []; s.currentRobot = null; reset(); await refreshAcceptance(); })));
+      return h('div', { class: 'setup-account' }, h('span', { 'data-id': 'account' }, `Đã đăng nhập Setup: ${account.email || ''}`));
     }
-    const email = h('input', { type: 'email', placeholder: 'Email instructor hoặc School Admin', autocomplete: 'username', 'data-id': 'email' });
-    const password = h('input', { type: 'password', placeholder: 'Mật khẩu', autocomplete: 'current-password', 'data-id': 'password' });
-    const submit = () => run('login', async () => {
-      const credentials = { email: email.value.trim(), password: password.value };
-      password.value = '';
-      s.status.account = await api.login(credentials);
-      s.status = await api.status(); await nameCurrent(); await refreshAcceptance();
-    });
-    password.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
-    return h('div', { class: 'setup-account' }, email, password, button('Đăng nhập Setup', submit, { primary: true, id: 'login' }),
-      h('span', { class: 'setup-hint' }, 'Chỉ để cấu hình. Không cấp quyền điều khiển motor; mật khẩu không được lưu.'));
+    return h('div', { class: 'setup-account' }, h('span', { 'data-id': 'account' }, 'Phiên đăng nhập đã hết. Bấm Đóng để đăng nhập lại.'));
   }
 
   function currentSection() {
@@ -276,7 +265,7 @@ export function robotSetupManualView({ h, bridge, root, onClose }) {
     if (!s.open) return;
     const scroll = page.scrollTop;
     const head = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Thiết lập robot'), h('p', { class: 'view-subline' }, 'Robot Setup · gắn SO-101 của máy này với một Robot Resource. Màn hình này không mở cổng motor và không chạy robot.')),
-      button('Đóng', () => { s.open = false; api.logout().catch(() => {}); onClose(); }, { id: 'close' }));
+      button('Đóng', async () => { s.open = false; try { await api.openDashboard?.(); } catch { /* the sign-in screen follows */ } onClose(); }, { id: 'close' }));
     if (!s.status) { page.replaceChildren(head, h('p', {}, s.error || 'Đang đọc cấu hình…')); return; }
     const alerts = [
       s.status.interrupted ? 'Có lần chuyển chưa hoàn tất. Đóng và mở lại app để tự khôi phục.' : '',

@@ -583,7 +583,19 @@ app.whenReady().then(() => {
   registerHandle('operator:login', async (credentials) => {
     // an Operator never inherits (or leaves behind) a Student session
     try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
-    const result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+    setupApi?.logout();
+    let result;
+    try {
+      result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+      // the same verified session also serves Robot Setup, so nobody types a password twice
+      try { await setupApi.adopt(operatorAuth.handover()); } catch { /* Robot Setup asks the server again when it is opened */ }
+    } catch (error) {
+      // A station that is not bound, or is bound to another school, is not a reason to refuse the sign-in: staff with robot.control continue to
+      // Robot Setup (students and other roles were already refused above). Operator functions stay locked until the station matches the account.
+      if (!/operator_access_denied:(organization_not_configured|wrong_organization_or_inactive)/.test(error.message)) throw error;
+      await setupApi.login({ email: credentials?.email, password: credentials?.password });
+      return { ...operatorAuth.status(), setupRequired: true };
+    }
     // Import torch/LeLab while the Operator is still walking to the Station page. Starting the service opens no serial port and grants no motor permission.
     if (operatorAuth.isAuthorized()) robotStation.start().catch(() => { /* the Station page shows the state and Start retries */ });
     return result;
@@ -644,12 +656,12 @@ app.whenReady().then(() => {
     try { return await setupApi.adopt(session); } catch { return setupApi.status(); }
   });
   registerHandle('setup:open-dashboard', async () => {
-    const session = setupApi.handover();
+    const session = operatorAuth.isAuthorized() ? null : setupApi.handover();   // an Operator session that is still valid is left running
     if (session) {
       try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;   // same rule as an Operator sign-in
       try { await operatorAuth.adopt(session); } catch (error) { stationLog({ event: 'operator_handover_refused', reason: error.message }); }
-      setupApi.logout();
     }
+    if (!operatorAuth.isAuthorized()) setupApi.logout();   // no access to this station: nothing stays signed in behind the sign-in screen
     return operatorAuth.status();
   });
   registerRobotSetup({ register: registerHandle, binding, api: setupApi, worker: simWorker,
