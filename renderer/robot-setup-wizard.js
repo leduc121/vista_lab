@@ -44,13 +44,30 @@ const RECOVERY_BY_CODE = {
   edge_identity_wrong_resource: 'Chọn đúng robot của mã này, hoặc nhờ School Admin tạo mã cho robot bạn chọn. Không có gì đã bị đổi.',
 };
 const reasonText = (code) => CODES[code] || setupError(new Error(code));
+// What the person sees: six steps. The school sign-in and the Resource lookup are one "Xác thực" step on screen.
+const SHOWN_STEPS = [['Phát hiện phần cứng', ['hardware']], ['Kiểm tra runtime', ['runtime']], ['Xác thực', ['auth', 'resource']],
+  ['Chuẩn bị Edge identity', ['identity']], ['Binding', ['binding']], ['Xác minh', ['verify']]];
+const shownSteps = (steps) => SHOWN_STEPS.map(([label, ids]) => {
+  const parts = ids.map((id) => steps.find((x) => x.id === id) || { id, state: 'pending', detail: '' });
+  const bad = parts.find((x) => ['fail', 'blocked', 'warn'].includes(x.state));
+  const state = bad ? bad.state : parts.every((x) => ['ok', 'skipped'].includes(x.state)) ? 'ok' : parts.some((x) => x.state !== 'pending') ? 'running' : 'pending';
+  return { id: ids[0], label, state, detail: bad?.detail || '' };
+});
+
+const svg = (tag, attrs, ...kids) => { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v); el.append(...kids); return el; };
+/** "Swirling" loader (after loading-ui.com), drawn here: the renderer has no React. */
+const swirl = (size) => svg('svg', { viewBox: '0 0 800 800', width: size, height: size, class: 'rw-swirl', 'aria-hidden': 'true' },
+  svg('circle', { cx: 400, cy: 400, r: 200, fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-width': size < 40 ? 90 : 50 }));
+const checkMark = (size, cls = 'rw-check') => svg('svg', { viewBox: '0 0 24 24', width: size, height: size, class: cls, 'aria-hidden': 'true' },
+  svg('circle', { cx: 12, cy: 12, r: 11, class: 'rw-check-bg' }), svg('path', { d: 'M7 12.5l3.2 3.2L17 9', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+
 const RESOURCE_REASON = { resource_not_authorized: 'chưa được cấp cho trường', resource_not_available: 'không ở trạng thái sẵn sàng', resource_busy: 'đang bận' };
 
 export function robotSetupView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
   const s = { screen: 'form', email: '', password: '', account: null, resources: [], organizationId: '', robotId: '', run: null, outcome: null, confirm: { suspendOld: false, acknowledgeSessions: false },
     error: '', busy: false, open: true, diagnostics: null, diagOpen: false, manual: false, tech: false,
-    station: null, stationLoading: false, code: '', unbind: false, unbinding: false, resuming: false, notice: '' };
+    station: null, stationLoading: false, code: '', codeMissing: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
   const page = h('div', { class: 'setup-page rw-page' });
   root.replaceChildren(page);
   let timer = null;
@@ -93,6 +110,10 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     s.busy = false; s.resuming = false; render();
   }
 
+  /** A School Admin may register this station without a code; an Instructor needs one unless the station already has a valid binding for this robot. */
+  const stationValid = () => s.station?.state === 'valid';
+  const needsCode = () => !s.canManage && !s.code.trim() && !(stationValid() && s.station.robotId === s.robotId && s.station.organizationId === s.organizationId);
+
   /** The single button: sign in when needed, pick the Resource when it is unambiguous, then run. */
   async function connect() {
     if (s.busy) return;
@@ -100,7 +121,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     try {
       await ensureLogin();
       const prepared = await api.autoPrepare();
-      s.resources = prepared.resources;
+      s.resources = prepared.resources; s.canManage = Boolean(prepared.account?.canManageDevices);
       const ok = usable();
       if (!ok.length) throw new Error('resource_not_usable');
       if (!selected() || !selected().usable) {
@@ -108,13 +129,18 @@ export function robotSetupView({ h, bridge, root, onClose }) {
         if (only) { s.organizationId = only.organizationId; s.robotId = only.robotId; } else { s.organizationId = ''; s.robotId = ''; }
       }
       if (!selected()) { s.busy = false; render(); return; }          // several Resources: the person chooses, nothing is guessed
+      if (!s.station || s.stationLoading) await loadStation();
+      if (needsCode()) {                                               // signed in, but nothing is started without the code
+        s.codeMissing = true; s.error = reasonText('enrollment_code_required'); s.busy = false; render();
+        page.querySelector('[data-id="code"]')?.focus(); return;
+      }
       await begin();
     } catch (error) { s.error = reasonText(String(error?.message || error).replace(/^Error invoking remote method '[^']*': (Error: )?/, '')); s.account = (await api.status().then((x) => x.account.signedIn ? x.account.email : null).catch(() => null)); }
     s.busy = false; render();
   }
 
   async function begin() {
-    s.outcome = null; s.notice = ''; s.confirm = s.confirm || { suspendOld: false, acknowledgeSessions: false };
+    s.outcome = null; s.notice = ''; s.codeMissing = false; s.confirm = s.confirm || { suspendOld: false, acknowledgeSessions: false };
     const enrollmentCode = s.code.trim();
     s.run = await api.autoStart({ organizationId: s.organizationId, robotId: s.robotId, ...s.confirm, ...(enrollmentCode ? { enrollmentCode } : {}) });
     s.screen = 'running'; render(); poll();
@@ -142,13 +168,11 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   const button = (label, onclick, { primary = false, danger = false, disabled = false, id } = {}) =>
     h('button', { type: 'button', class: primary ? 'primary' : danger ? 'danger-action' : 'ghost', onclick, disabled: disabled || s.busy, 'data-id': id }, label);
 
-  function arm(state) { return state === 'busy' ? h('span', { class: 'rw-spinner', role: 'status', 'aria-label': 'Đang xử lý' }) : ''; }
-
   function stepList(steps) {
-    const ICON = { pending: '○', running: '◐', ok: '✓', skipped: '✓', warn: '!', fail: '✕', blocked: '!' };
-    return h('ol', { class: 'rw-steps', 'data-id': 'steps' }, steps.map((x) => h('li', { class: `rw-step rw-${x.state}`, 'data-step': x.id, 'data-state': x.state },
-      h('span', { class: 'rw-mark', 'aria-hidden': 'true' }, ICON[x.state] || '○'), h('span', { class: 'rw-label' }, x.label),
-      x.detail && x.state !== 'pending' ? h('span', { class: 'rw-detail' }, ['fail', 'blocked', 'warn'].includes(x.state) ? reasonText(x.detail.replace(/^preflight_failed:.*/, 'preflight_failed')) : x.detail) : '')));
+    const MARK = { ok: () => checkMark(20), running: () => swirl(22), fail: () => '✕', blocked: () => '!', warn: () => '!', pending: () => '' };
+    return h('ol', { class: 'rw-steps', 'data-id': 'steps' }, shownSteps(steps).map((x) => h('li', { class: `rw-step rw-${x.state}`, 'data-step': x.id, 'data-state': x.state },
+      h('span', { class: 'rw-mark', 'aria-hidden': 'true' }, MARK[x.state]()), h('span', { class: 'rw-label' }, x.label),
+      x.detail ? h('span', { class: 'rw-detail' }, reasonText(x.detail.replace(/^preflight_failed:.*/, 'preflight_failed'))) : '')));
   }
 
   const STATE_BADGE = { valid: ['ok', 'Hợp lệ'], invalid: ['bad', 'Không còn hợp lệ'], unverified: ['warn', 'Chưa xác minh (không liên lạc được máy chủ)'], not_bound: ['warn', 'Chưa gắn robot'], not_configured: ['warn', 'Chưa cấu hình'], error: ['warn', 'Không đọc được'] };
@@ -185,71 +209,80 @@ export function robotSetupView({ h, bridge, root, onClose }) {
       h('p', { class: 'setup-hint' }, 'Đổi robot hoặc trường chỉ đổi CẤU HÌNH của máy này. Quyền sở hữu robot thuộc trường và không thay đổi ở đây (backend không cho chuyển sở hữu).'));
   }
 
+  const field = (label, input, hint) => h('label', { class: 'rw-field' }, h('span', { class: 'rw-field-label' }, label), input, hint ? h('span', { class: 'setup-hint' }, hint) : '');
+
   function formScreen() {
-    const email = h('input', { type: 'email', placeholder: 'Email Instructor hoặc School Admin', autocomplete: 'username', 'data-id': 'email', value: s.email, disabled: Boolean(s.account) });
-    const password = h('input', { type: 'password', placeholder: 'Mật khẩu', autocomplete: 'current-password', 'data-id': 'password', disabled: Boolean(s.account) });
-    const sync = () => { for (const name of ['connect', 'unbind-confirm-go', 'resume']) { const b = page.querySelector(`[data-id="${name}"]`); if (b) b.disabled = s.busy || (!s.account && (!s.email.trim() || !s.password)); } };
+    const email = h('input', { type: 'email', autocomplete: 'username', 'data-id': 'email', value: s.email });
+    const password = h('input', { type: 'password', autocomplete: 'current-password', 'data-id': 'password' });
+    password.value = s.password;
+    const code = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'data-id': 'code', class: s.codeMissing ? 'rw-invalid' : '', value: s.code });
+    const ready = () => !s.busy && (s.account || (s.email.trim() && s.password));
+    const sync = () => { for (const name of ['connect', 'unbind-confirm-go', 'resume']) { const b = page.querySelector(`[data-id="${name}"]`); if (b) b.disabled = !ready(); } };
     email.addEventListener('input', () => { s.email = email.value; sync(); });
     password.addEventListener('input', () => { s.password = password.value; sync(); });
-    password.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
-    const code = h('input', { type: 'text', placeholder: 'Dán mã đăng ký (vd. vd_…)', autocomplete: 'off', spellcheck: 'false', 'data-id': 'code', 'aria-label': 'Mã đăng ký', value: s.code });
     code.addEventListener('input', () => { s.code = code.value; });
-    const codeBox = h('details', { class: 'rw-code', open: Boolean(s.code) || Boolean(s.needCode) }, h('summary', {}, s.needCode ? 'Cần mã đăng ký từ School Admin' : 'Có mã đăng ký từ School Admin?'),
-      h('p', { class: 'setup-hint' }, 'School Admin tạo mã trên Web: School → Edge devices → Change robot. Dùng khi tài khoản của bạn không được tự tạo thiết bị. Mã chỉ dùng một lần và không được lưu.'), code);
+    for (const input of [email, password, code]) input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && ready()) connect(); });
     const several = s.account && usable().length > 1;
     const picker = several ? (() => {
-      const select = h('select', { 'data-id': 'resource', 'aria-label': 'Robot Resource' },
-        h('option', { value: '' }, 'Chọn Robot Resource…'),
+      const select = h('select', { 'data-id': 'resource' },
+        h('option', { value: '' }, 'Chọn robot…'),
         s.resources.map((r) => h('option', { value: key(r), disabled: !r.usable, selected: `${s.organizationId}:${s.robotId}` === key(r) },
           `${r.name} · ${r.serialNo || '—'}${r.schoolName ? ` · ${r.schoolName}` : ''}${r.usable ? '' : ` (${RESOURCE_REASON[r.reason] || r.reason})`}`)));
       select.addEventListener('change', () => { const r = s.resources.find((x) => key(x) === select.value); s.organizationId = r?.organizationId || ''; s.robotId = r?.robotId || ''; render(); });
-      return h('label', { class: 'setup-field' }, h('span', {}, 'Robot Resource'), select);
+      return field('Robot', select);
     })() : '';
+    const status = stationValid() ? h('p', { class: 'rw-status', 'data-id': 'station-valid' }, checkMark(18), `Trạm đã có Binding hợp lệ${s.station.robotName ? ` · ${s.station.robotName}` : ''}`) : '';
     return h('section', { class: 'rw-card' },
-      h('div', { class: 'rw-hero' }, arm('idle'), h('div', {}, h('h2', {}, 'Cấu hình trạm'), h('p', { class: 'setup-hint' }, 'Đăng nhập, chọn robot nếu có nhiều, rồi bấm nút. Phần còn lại tự động.'))),
-      s.account ? h('p', { class: 'rw-account', 'data-id': 'account' }, `Đã đăng nhập: ${s.account}`) : h('div', { class: 'rw-fields' }, email, password), picker, codeBox,
+      h('div', { class: 'rw-head' }, h('h2', {}, 'Cấu hình trạm'), h('p', { class: 'setup-hint' }, 'Đăng nhập, nhập mã đăng ký rồi bấm Thiết lập.')),
+      status,
+      s.account ? h('p', { class: 'rw-account', 'data-id': 'account' }, `Đã đăng nhập: ${s.account} `,
+          h('button', { type: 'button', class: 'link-btn', 'data-id': 'switch-account', disabled: s.busy, onclick: async () => { await api.logout().catch(() => {}); Object.assign(s, { account: null, resources: [], organizationId: '', robotId: '', error: '' }); render(); } }, 'Đổi tài khoản'))
+        : h('div', { class: 'rw-fields' }, field('Email Instructor', email), field('Mật khẩu', password)),
+      field('Mã đăng ký từ School Admin', code, stationValid() ? 'Không cần mã: trạm đã có Binding hợp lệ.' : 'Bắt buộc với Instructor khi thiết lập mới. Web: School → Edge devices → Change robot.'),
+      picker,
       s.error ? h('div', { class: 'setup-alert', role: 'alert', 'data-id': 'error' }, s.error) : '',
-      h('div', { class: 'setup-row' }, button('Thiết lập', connect, { primary: true, id: 'connect', disabled: (!s.account && (!s.email.trim() || !s.password)) || (several && !selected()) }),
-        s.account ? button('Đổi tài khoản', async () => { await api.logout().catch(() => {}); Object.assign(s, { account: null, resources: [], organizationId: '', robotId: '', error: '' }); render(); }, { id: 'switch-account' }) : ''),
-      h('p', { class: 'setup-hint' }, 'Mật khẩu chỉ dùng để đăng nhập một lần, không được lưu. Màn hình này không mở cổng motor và không gửi lệnh chuyển động.'));
+      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'connect', onclick: connect, disabled: !ready() || (several && !selected()) }, s.busy ? swirl(18) : '', 'Thiết lập'),
+      h('p', { class: 'setup-hint rw-center' }, 'Mật khẩu không được lưu. Thiết lập không làm robot chuyển động.'));
   }
 
   function runningScreen() {
-    const done = s.run?.steps.filter((x) => ['ok', 'skipped'].includes(x.state)).length || 0, current = s.run?.steps.find((x) => x.state === 'running');
+    const steps = shownSteps(s.run?.steps || []), done = steps.filter((x) => x.state === 'ok').length, current = steps.find((x) => x.state === 'running');
     return h('section', { class: 'rw-card', 'data-screen': 'running' },
-      h('div', { class: 'rw-hero' }, arm('busy'), h('div', {}, h('h2', {}, current ? current.label : 'Đang cấu hình…'), h('p', { class: 'setup-hint', 'aria-live': 'polite' }, `Hoàn tất ${done}/${s.run?.steps.length || 7} bước`))),
+      h('div', { class: 'rw-head rw-center' }, h('div', { class: 'rw-loader', role: 'status', 'aria-label': 'Đang xử lý' }, swirl(72)),
+        h('h2', {}, current ? current.label : 'Đang cấu hình…'), h('p', { class: 'setup-hint', 'aria-live': 'polite' }, `Hoàn tất ${done}/${steps.length} bước`)),
       stepList(s.run.steps),
-      h('div', { class: 'setup-row' }, button('Hủy', async () => { const r = await api.autoCancel(); if (!r.cancelled) s.error = r.reason === 'applying' ? 'Đang ghi cấu hình: bước này tự hoàn tất hoặc tự khôi phục, không hủy giữa chừng.' : ''; render(); }, { id: 'cancel', disabled: !s.run.cancellable })),
+      h('div', { class: 'setup-row rw-actions-row' }, button('Hủy', async () => { const r = await api.autoCancel(); if (!r.cancelled) s.error = r.reason === 'applying' ? 'Đang ghi cấu hình: bước này tự hoàn tất hoặc tự khôi phục, không hủy giữa chừng.' : ''; render(); }, { id: 'cancel', disabled: !s.run.cancellable })),
       s.error ? h('div', { class: 'setup-note' }, s.error) : '');
   }
 
   function successScreen() {
-    const m = s.outcome.summary, fact = (label, value, id) => h('div', { class: 'setup-fact' }, h('dt', {}, label), h('dd', { 'data-id': id }, value));
+    const m = s.outcome.summary, fact = (label, value, id, good) => h('div', { class: 'rw-row' }, h('dt', {}, label), h('dd', { 'data-id': id, class: good ? 'rw-good' : '' }, good ? checkMark(16) : '', value));
     return h('section', { class: 'rw-card rw-success', 'data-screen': 'success' },
-      h('div', { class: 'rw-hero' }, arm('done'), h('div', {}, h('h2', { 'data-id': 'result-title' }, 'ROBOT CONNECTED'), h('p', { class: 'setup-hint' }, s.outcome.reused ? 'Done. Dùng lại Edge identity đã đăng ký cho Resource này.' : 'Done. Đã cấu hình và xác minh.'))),
-      h('dl', { class: 'setup-facts' }, fact('Robot', m.model, 'model'), fact('Organization', m.schoolName || m.organizationId, 'organization'), fact('Robot Resource', `${m.robotName} · ${m.robotSerial || '—'}`, 'resource'),
-        fact('Station', m.stationStatus, 'station'), fact('Edge', m.edgeStatus, 'edge'), fact('Configuration', m.configuration, 'configuration')),
-      h('p', { class: 'setup-hint' }, 'Chạy robot thật vẫn TẮT cho tới khi chủ sở hữu bật riêng và STOP được kiểm tra.'),
-      h('div', { class: 'setup-row' }, button('Mở Operator Dashboard', close, { primary: true, id: 'open-dashboard' })));
+      h('div', { class: 'rw-head rw-center' }, checkMark(76, 'rw-check rw-check-hero'), h('h2', { 'data-id': 'result-title' }, 'Robot Connected'),
+        h('p', { class: 'setup-hint' }, s.outcome.reused ? 'Dùng lại Edge identity đã đăng ký cho robot này.' : 'Đã cấu hình và xác minh.')),
+      h('dl', { class: 'rw-rows' }, fact('Trường', m.schoolName || m.organizationId, 'organization'), fact('Robot', `${m.robotName} · ${m.robotSerial || '—'}`, 'resource'),
+        fact('Edge', m.edgeStatus, 'edge', true), fact('Binding', 'Verified', 'configuration', true)),
+      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'open-dashboard', onclick: close }, 'Mở Operator Dashboard'),
+      h('p', { class: 'setup-hint rw-center' }, m.physicalEnabled ? 'Chạy robot thật đang bật.' : 'Chạy robot thật vẫn TẮT cho tới khi được bật riêng.'));
   }
 
   function failedScreen() {
     const o = s.outcome, step = s.run?.steps.find((x) => x.id === o.step);
     return h('section', { class: 'rw-card rw-failed', 'data-screen': 'failed' },
-      h('div', { class: 'rw-hero' }, arm('fail'), h('div', {}, h('h2', { 'data-id': 'result-title' }, 'Chưa kết nối được'), h('p', { class: 'setup-alert', role: 'alert', 'data-id': 'failure' }, reasonText(o.code.startsWith('preflight_failed') ? 'preflight_failed' : o.code)))),
+      h('div', { class: 'rw-head' }, h('div', {}, h('h2', { 'data-id': 'result-title' }, 'Chưa kết nối được'), h('p', { class: 'setup-alert', role: 'alert', 'data-id': 'failure' }, reasonText(o.code.startsWith('preflight_failed') ? 'preflight_failed' : o.code)))),
       stepList(s.run.steps),
       h('dl', { class: 'setup-facts' }, h('div', { class: 'setup-fact' }, h('dt', {}, 'Bước lỗi'), h('dd', { 'data-id': 'failed-step' }, step?.label || o.step)),
         h('div', { class: 'setup-fact' }, h('dt', {}, 'Cách khắc phục'), h('dd', { 'data-id': 'recovery' }, RECOVERY_BY_CODE[o.code] || STEP_HELP[o.step] || 'Thử lại.'))),
       o.code.startsWith('preflight_failed:') ? h('p', { class: 'setup-hint' }, setupError(new Error(o.code))) : '',
       h('p', { class: 'setup-hint' }, 'Cấu hình trước đó được giữ nguyên hoặc đã được khôi phục tự động.'),
-      h('div', { class: 'setup-row' }, button('Retry', () => { s.error = ''; s.confirm = { suspendOld: false, acknowledgeSessions: false }; begin().catch((e) => { s.error = setupError(e); s.screen = 'form'; render(); }); }, { primary: true, id: 'retry' }),
+      h('div', { class: 'setup-row' }, button('Retry', () => { s.error = ''; s.confirm = { suspendOld: false, acknowledgeSessions: false }; s.busy = true; render(); begin().catch((e) => { s.error = cleanError(e); s.screen = 'form'; }).finally(() => { s.busy = false; render(); }); }, { primary: true, id: 'retry' }),
         button('Quay lại', () => { s.screen = 'form'; s.error = ''; render(); }, { id: 'back' })));
   }
 
   function confirmScreen() {
     const actions = s.outcome.actions || [];
     return h('section', { class: 'rw-card', 'data-screen': 'confirm' },
-      h('div', { class: 'rw-hero' }, arm('wait'), h('div', {}, h('h2', {}, 'Cần bạn xác nhận'), h('p', { class: 'setup-hint' }, 'Để chuyển station sang Robot Resource mới, các việc sau phải được xác nhận rõ ràng. Không có gì được làm thay bạn.'))),
+      h('div', { class: 'rw-head' }, h('div', {}, h('h2', {}, 'Cần bạn xác nhận'), h('p', { class: 'setup-hint' }, 'Để chuyển station sang Robot Resource mới, các việc sau phải được xác nhận rõ ràng. Không có gì được làm thay bạn.'))),
       h('ul', { class: 'rw-actions' },
         actions.includes('suspend_old_device') ? h('li', {}, 'Tạm ngưng (Suspend, không Revoke, có thể Resume) Edge Device mà station đang dùng cho Resource cũ.') : '',
         actions.includes('acknowledge_sessions') ? h('li', {}, 'Xác nhận rằng không còn session hoặc lệnh nào của Resource cũ (hệ thống không tự kiểm được).') : ''),
@@ -278,13 +311,14 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     const top = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Thiết lập robot'), h('p', { class: 'view-subline' }, 'Gắn SO-101 của máy này với robot của trường.')),
       button('Đóng', close, { id: 'close', disabled: s.screen === 'running' }));
     const body = { form: formScreen, running: runningScreen, success: successScreen, failed: failedScreen, confirm: confirmScreen }[s.screen]();
-    const station = s.screen === 'form' ? stationCard() : '';
+    // The station card (status, unbind, resume) is technician material; it comes to the front only when the station needs attention.
+    const attention = s.screen === 'form' && (s.station?.state === 'invalid' || s.unbind || s.unbinding || s.resuming || Boolean(s.notice));
     const tech = ['form', 'success'].includes(s.screen) ? h('div', { class: 'rw-tech' },
       h('button', { type: 'button', class: 'link-btn', 'data-id': 'tech-toggle', onclick: () => { s.tech = !s.tech; if (s.tech) { s.diagOpen = true; loadDiagnostics(); } else render(); } }, s.tech ? 'Ẩn mục kỹ thuật viên' : 'Dành cho kỹ thuật viên'),
-      s.tech ? h('div', { class: 'rw-tech-body' }, diagnostics(),
+      s.tech ? h('div', { class: 'rw-tech-body' }, s.screen === 'form' && !attention ? stationCard() : '', diagnostics(),
         h('p', { class: 'setup-hint' }, 'Cần khôi phục cấu hình cũ hoặc bật chạy thật? ',
           h('button', { type: 'button', class: 'link-btn', 'data-id': 'manual', onclick: () => { s.manual = true; stopPolling(); robotSetupManualView({ h, bridge, root, onClose }); } }, 'Cấu hình thủ công'))) : '') : '';
-    page.replaceChildren(top, station, body, tech);
+    page.replaceChildren(top, body, attention ? stationCard() : '', tech);
   }
 
   render();
