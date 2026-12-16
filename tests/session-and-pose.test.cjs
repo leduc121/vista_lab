@@ -54,3 +54,29 @@ test('a stored encoder pose is used only for the same robot, Follower and calibr
   assert.deepEqual(store.load(), { measured: pose, at: 5, source: 'preflight' });
   for (const changed of [{ calibrationSha256: 'b' }, { robotId: 'r2' }, { followerSerial: 'S2' }]) { write(changed); assert.equal(store.load(), null); }
 });
+
+test('the Lab Session view sends the Operator token next to the device token, and names why the server cannot answer', async () => {
+  const { StationBinding } = require('../station-binding');
+  const { StationApi } = require('../station-api');
+  const sent = [];
+  let status = 200;
+  const fetchImpl = async (url, options = {}) => {
+    const reply = (code, body) => ({ ok: code < 300, status: code, json: async () => body });
+    if (url.endsWith('/devices/auth/challenge')) return reply(200, { nonce: 'n' });
+    if (url.endsWith('/devices/auth/token')) return reply(200, { accessToken: 'vd1.access', expiresIn: 900 });
+    if (url.endsWith('/devices/me')) return reply(200, { id: 'd', robotId: 'r' });
+    sent.push(options.headers);
+    return reply(status, { sessions: [{ id: 's' }], executions: [{ id: 'e' }] });
+  };
+  const api = new StationApi({ getConfig: () => ({ educationApi: 'https://api.example.test/api/v1' }), fetchImpl });
+  const { privateKey } = require('node:crypto').generateKeyPairSync('ed25519');
+  const identity = { apiBase: 'https://api.example.test/api/v1', deviceId: 'd', privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+  const binding = Object.create(StationBinding.prototype);
+  Object.assign(binding, { api, configDir: '/nowhere', _configuration: () => ({ identity }) });
+  assert.deepEqual(await binding.labSession('operator-jwt'), { available: true, sessions: [{ id: 's' }], executions: [{ id: 'e' }], truncated: false });
+  assert.equal(sent[0].Authorization, 'Bearer vd1.access');
+  assert.equal(sent[0]['X-Operator-Token'], 'operator-jwt');
+  status = 404;
+  assert.deepEqual(await binding.labSession('operator-jwt'), { available: false, reason: 'server_not_updated' });
+  assert.equal((await binding.labSession(undefined)).available, false);
+});

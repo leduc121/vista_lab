@@ -57,6 +57,7 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   programTelemetry: () => ipcRenderer.invoke('program:telemetry'),
   programRecording: () => ipcRenderer.invoke('program:recording'),
   programHistory: () => ipcRenderer.invoke('program:history'),
+  programSession: () => ipcRenderer.invoke('program:session'),
   programList: () => ipcRenderer.invoke('program:list'),
   programStart: (id, confirmed, supported) => ipcRenderer.invoke('program:start', id, confirmed, supported),
   programPreflight: () => ipcRenderer.invoke('program:preflight'),

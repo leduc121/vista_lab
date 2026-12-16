@@ -20,6 +20,16 @@ const RESULT_TEXT = {
   CLAIM_REFUSED: 'Máy chủ từ chối giao chương trình này. Robot không chạy. Bấm Tải lại danh sách để xem trạng thái mới nhất.',
 };
 
+/** One server execution of the Lab Session in the shape the "already run" card draws. */
+export const EXECUTION_STATES = { APPROVED: ['CHỜ CHẠY', 'warn'], CLAIMED: ['ĐÃ NHẬN', 'warn'], RUNNING: ['ĐANG CHẠY', 'warn'], COMPLETED: ['HOÀN THÀNH', 'ok'], STOPPED: ['ĐÃ DỪNG', 'warn'], FAILED: ['THẤT BẠI', 'bad'], TIMED_OUT: ['HẾT HẠN', 'bad'], CANCELLED: ['ĐÃ HỦY', 'bad'] };
+export function sessionRun(execution) {
+  const c = execution.context || {};
+  return { id: execution.id, state: execution.state, physical: execution.physical === true, stepsDone: execution.stepsDone ?? null, code: execution.resultCode || null,
+    at: execution.finishedAt || null, approvedAt: execution.createdAt || null, steps: execution.plan?.steps || null, source: execution.source || null,
+    studentName: c.studentName || null, studentCode: c.studentCode || null, className: c.classroomName || null, assignmentTitle: c.assignmentTitle || null,
+    robotName: c.robot?.name || null, grade: c.grade || null };
+}
+
 export const resultText = (code) => (code ? RESULT_TEXT[code] || code : '');
 
 export function simulationText(simulation) {

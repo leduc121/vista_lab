@@ -2,10 +2,11 @@
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { listProblem, preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
+import { EXECUTION_STATES, listProblem, preflightText, programFacts, resultText, sessionRun, simulationText, startBlocker } from './program-panel-model.mjs';
 import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
+const SESSION_POLL_MS = 15000;
 let dismissed = null;   // the finished run the Operator has closed
 
 const when = (value) => (value ? new Date(value).toLocaleString('vi-VN') : '—');
@@ -65,9 +66,27 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     await loadRuns();
     loading = false; renderList();
   };
-  /** Runs made by THIS computer, from its local log: they survive a restart. The server only tells a station what is still waiting. */
-  let runs = [], tab = 'all';
-  const loadRuns = async () => { try { runs = (await bridge.programHistory?.()) || []; } catch { /* the history screen reports its own errors */ } };
+  /** The open Lab Session as the server has it. The log of THIS computer is only the fallback when the server cannot be asked, and adds local error detail. */
+  let runs = [], session = null, sessionAt = 0, sessionBusy = false, paintedKey = '', tab = 'all';
+  const asked = new Set();   // differences the queue has already been re-read for
+  const loadRuns = async () => {
+    if (sessionBusy) return;
+    sessionBusy = true;
+    try {
+      const [local, server] = await Promise.all([bridge.programHistory?.().catch(() => null), bridge.programSession?.().catch(() => null)]);
+      if (local) runs = local;
+      // a failed refresh keeps the last server answer on screen (the note says it could not be updated)
+      if (server?.available) session = server; else if (server) session = session?.available ? { ...session, stale: server.reason } : server;
+      sessionAt = Date.now();
+    } finally { sessionBusy = false; }
+    // The queue decides what may be started. When the Lab Session disagrees with it (newly approved, or finished / ended elsewhere), read the queue again, once.
+    if (!session?.available || session.truncated || !loadedAt || loading || state.running) return;
+    const approved = new Set(session.executions.filter((e) => e.state === 'APPROVED').map((e) => e.id));
+    const listed = new Set(programs.map((p) => p.id));
+    const changed = [...[...approved].filter((id) => !listed.has(id)).map((id) => `new:${id}`), ...[...listed].filter((id) => !approved.has(id)).map((id) => `gone:${id}`)].filter((key) => !asked.has(key));
+    changed.forEach((key) => asked.add(key));
+    if (changed.length) load();
+  };
 
   const start = async (program) => {
     const c = program.context || {};
@@ -128,48 +147,73 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   };
   const ranCard = (run) => {
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
-    const tone = run.state === 'COMPLETED' ? 'ok' : run.state === 'STOPPED' ? 'warn' : 'bad';
+    const [label, tone] = EXECUTION_STATES[run.state] || [run.state, 'bad'];
     const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
     return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '' },
-      h('div', { class: 'program-card-head' }, h('h3', {}, run.assignmentTitle || 'Chương trình'), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, run.state)),
+      h('div', { class: 'program-card-head' }, h('h3', {}, run.assignmentTitle || 'Chương trình'), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', run.studentName ? `${run.studentName}${run.studentCode ? ` · ${run.studentCode}` : ''}` : '—'),
         ...fact('Lớp', run.className || '—'),
         ...fact('Điểm lúc chạy', score),
         ...fact('Robot', run.robotName || '—'),
-        ...fact('Chạy lúc', when(run.at)),
-        ...fact('Kết quả', `${run.state}${run.stepsDone !== null && run.stepsDone !== undefined && run.steps ? ` · ${run.stepsDone}/${run.steps.length} bước` : ''}${run.code ? ` · ${resultText(run.code)}` : ''}`)),
+        ...fact('Duyệt lúc', when(run.approvedAt)),
+        ...fact('Kết thúc lúc', when(run.at)),
+        ...fact('Kết quả', `${label}${run.stepsDone !== null && run.stepsDone !== undefined && run.steps ? ` · ${run.stepsDone}/${run.steps.length} bước` : ''}${run.code ? ` · ${resultText(run.code)}` : ''}`)),
       h('details', {}, h('summary', {}, run.steps ? `Xem code đã duyệt và kết quả (${run.steps.length} bước)` : 'Xem kết quả'),
         run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
+        run.source ? [h('h4', {}, 'Mã Python đã nộp'), h('pre', { class: 'program-source' }, run.source)] : '',
         run.detail ? h('pre', {}, run.detail) : ''),
-      h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.'));
+      run.state === 'APPROVED' || run.state === 'RUNNING' || run.state === 'CLAIMED' ? '' : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.'));
   };
+  const SERVER_PROBLEM = { server_not_updated: 'Máy chủ chưa có dữ liệu Lab Session (chưa cập nhật)', not_authorized: 'Máy chủ không cho phép đọc Lab Session', edge_identity_rejected: 'Máy chủ không chấp nhận Edge Device', edge_identity_missing: 'Trạm chưa có Edge Device', server_unreachable: 'Không liên lạc được máy chủ' };
+  /** Everything that is not waiting to be started here: from the server's Lab Session, or else from this computer's log. */
+  function otherRuns(waitingIds) {
+    const local = new Map(runs.filter((r) => r.id).map((r) => [r.id, r]));
+    if (session?.available) return session.executions.filter((e) => !waitingIds.has(e.id)).map((e) => ({ ...sessionRun(e), detail: local.get(e.id)?.detail || null }));
+    return [...local.values()].filter((r) => !waitingIds.has(r.id)).reverse();
+  }
+  function sessionText() {
+    if (!bridge.programSession || !session) return 'Đang đọc Lab Session…';
+    if (!session.available) return `${SERVER_PROBLEM[session.reason] || session.reason}. "Đã chạy" đang lấy từ nhật ký của máy này.`;
+    const open = session.sessions.map((s) => `${s.classroomName} (đến ${new Date(s.expiresAt).toLocaleTimeString('vi-VN')})`).join(', ');
+    const note = session.stale ? ` · chưa cập nhật được: ${SERVER_PROBLEM[session.stale] || session.stale}` : '';
+    return open ? `Lab Session đang mở: ${open}${session.truncated ? ' · chỉ hiện 200 lượt mới nhất' : ''}${note}` : `Không có Lab Session đang mở. Lịch sử xem ở Execution History.${note}`;
+  }
   function paintPrograms() {
     if (disposed || execution) return;
     const waitingIds = new Set(programs.map((p) => p.id));
-    const ran = runs.filter((r) => r.id && !waitingIds.has(r.id)).reverse();   // newest first
-    const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...ran.map((r) => r.className)].filter(Boolean))].sort();
+    const others = otherRuns(waitingIds);
+    const isRan = (r) => r.state !== 'APPROVED';
+    const ran = others.filter(isRan);
+    const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...others.map((r) => r.className)].filter(Boolean))].sort();
     if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
-    classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     const shown = programs.filter(matches);
-    const shownRan = ran.filter((r) => matches({ context: { ...r, classroomName: r.className } }));
+    const shownOthers = (tab === 'ran' ? ran : others).filter((r) => matches({ context: { ...r, classroomName: r.className } }));
+    // repaint only when something on screen changes, and keep what the Operator had opened
+    const key = JSON.stringify([tab, query, classroomFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), shownOthers, supported, preflight, posed()]);
+    if (key === paintedKey && programHost.childElementCount) return;
+    paintedKey = key;
+    classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     for (const b of tabs.children) {
-      b.textContent = `${b.dataset.label} (${b.dataset.tab === 'waiting' ? programs.length : b.dataset.tab === 'ran' ? ran.length : programs.length + ran.length})`;
+      b.textContent = `${b.dataset.label} (${b.dataset.tab === 'waiting' ? programs.length : b.dataset.tab === 'ran' ? ran.length : programs.length + others.length})`;
       b.setAttribute('aria-selected', String(b.dataset.tab === tab));
     }
-    countLine.textContent = programs.length && tab !== 'ran' ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
+    runNote.textContent = sessionText();
+    countLine.textContent = programs.length && tab !== 'ran' ? `${shown.length}/${programs.length} chương trình chờ chạy` : '';
     const waiting = tab === 'ran' ? null : listState(shown);
-    const done = tab === 'waiting' || !shownRan.length ? null : h('div', { class: 'program-list' }, ...shownRan.map(ranCard));
-    const nothingRan = tab === 'ran' && !shownRan.length ? h('div', { class: 'op-empty', 'data-testid': 'program-state-none-ran' }, ran.length ? 'Không có lượt chạy khớp bộ lọc.' : 'Máy này chưa chạy chương trình nào.') : null;
+    const done = tab === 'waiting' || !shownOthers.length ? null : h('div', { class: 'program-list' }, ...shownOthers.map(ranCard));
+    const nothingRan = tab === 'ran' && !shownOthers.length ? h('div', { class: 'op-empty', 'data-testid': 'program-state-none-ran' }, ran.length ? 'Không có lượt chạy khớp bộ lọc.' : 'Chưa có lượt chạy nào.') : null;
     // "no program is waiting" is not said above a list of runs on the All tab; loading and errors still are
     const quiet = tab === 'all' && done && waiting && !shown.length && waiting !== spinner && waiting.getAttribute('data-testid') !== 'program-state-error';
     const next = [quiet ? null : waiting, done, nothingRan].filter(Boolean);
-    if (!(next.length === 1 && next[0] === spinner && spinner.parentNode === programHost)) programHost.replaceChildren(...next);
-    runNote.hidden = tab === 'waiting';
+    if (next.length === 1 && next[0] === spinner && spinner.parentNode === programHost) return;
+    const open = new Set([...programHost.querySelectorAll('details[open]')].map((d) => d.closest('article')?.dataset.runId || d.closest('article')?.dataset.executionId));
+    programHost.replaceChildren(...next);
+    for (const card of programHost.querySelectorAll('article')) if (open.has(card.dataset.runId || card.dataset.executionId)) card.querySelector('details').open = true;
   }
   const tabs = h('div', { class: 'op-tabs', role: 'tablist' }, ...[['all', 'Tất cả'], ['waiting', 'Chờ chạy'], ['ran', 'Đã chạy']].map(([key, label]) =>
     h('button', { type: 'button', role: 'tab', 'data-tab': key, 'data-label': label, onclick: () => { tab = key; paintPrograms(); } }, label)));
-  const runNote = h('div', { class: 'faint' }, '"Đã chạy" gồm các lượt do máy này chạy, chưa lọc theo Lab Session.');
+  const runNote = h('div', { class: 'faint', 'data-testid': 'lab-session-note' });
   function listState(shown) {
     const empty = (key, ...kids) => h('div', { class: 'op-empty', 'data-testid': `program-state-${key}` }, ...kids);
     if (shown.length) return h('div', { class: 'program-list' }, ...shown.map(card));
@@ -324,6 +368,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const ended = state.running && !next.running;
     state = next; draw();
     if (ended) loadRuns().then(paintPrograms);
+    else if (!next.running && Date.now() - sessionAt > SESSION_POLL_MS) loadRuns().then(paintPrograms);
     if (first && !next.running) load();
   };
 

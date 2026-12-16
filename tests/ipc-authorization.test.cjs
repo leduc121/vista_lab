@@ -21,7 +21,7 @@ const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon',
 
 // ---- the classification: a NEW channel fails this test until somebody decides which class it belongs to ------------------------------------------------
 const OPERATOR = ['edge:connect', 'edge:calibration-start', 'edge:calibration-complete-step', 'edge:physical-arm', 'edge:safety-reset', 'edge:teleop-configure', 'edge:teleop-enable',
-  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start', 'program:history', 'operator:models', 'vla:status', 'vla:import', 'vla:run', 'vla:cancel',
+  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start', 'program:history', 'program:session', 'operator:models', 'vla:status', 'vla:import', 'vla:run', 'vla:cancel',
   'iot:runtime-connect', 'runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
 // SEC-1 (F-D): the five edge stop/disconnect channels need NO session at all (before, they asked for a Student/local session, so an Operator-only station could not call them).
 const OPERATOR_STOPS = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect'];

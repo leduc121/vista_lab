@@ -109,6 +109,20 @@ class StationBinding {
     return this._profileNames().find((profile) => ACTIVE.every((name, i) => readBytes(this._path('profiles', profile, name))?.equals(current[i]))) || null;
   }
 
+  /** Everything approved in the open Lab Session of the bound robot, from the server. Needs the device key and the Operator's token; read only. */
+  async labSession(operatorToken) {
+    const now = this._configuration(this.configDir);
+    if (!now.identity || !operatorToken) return { available: false, reason: 'edge_identity_missing' };
+    try {
+      const session = await this.api.deviceSession(now.identity);
+      if (session.state !== 'active') return { available: false, reason: session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected' };
+      const data = await session.labSession(operatorToken);
+      return { available: true, sessions: data.sessions || [], executions: data.executions || [], truncated: data.truncated === true };
+    } catch (error) {
+      return { available: false, reason: error.status === 404 ? 'server_not_updated' : [401, 403].includes(error.status) ? 'not_authorized' : 'server_unreachable' };
+    }
+  }
+
   // ---- read only ----------------------------------------------------------------------------------------------------------------------------
   current() {
     const now = this._configuration(this.configDir);

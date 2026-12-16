@@ -193,7 +193,9 @@ class StationApi {
         cache.set(cacheKey, { token: accessToken, expiresAt: this.now() + Math.max(0, (Number(issued.expiresIn) || 0) - 60) * 1000 });
         device = await this._request(`${base}/devices/me`, { token: accessToken });
       }
-      return { state: 'active', device, pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
+      return { state: 'active', device,
+        labSession: (operatorToken) => this._request(`${base}/devices/me/robot-executions/lab-session`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
+        pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
     } catch (error) {
       this.deviceTokens?.delete(cacheKey);
       if (error.status === 401) return { state: 'inactive' };
