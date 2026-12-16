@@ -66,7 +66,7 @@ export function startBlocker(program, { running, commissioned, posed, supported,
 export function preflightText(report) {
   if (!report) return 'Chưa kiểm tra tư thế.';
   if (report.code) return `Không đọc được tư thế: ${report.code}: ${resultText(report.code)}`;
-  if (report.ok) return `Tư thế home ĐẠT (sai lệch ≤ ${report.tolerance}). Giữ nguyên tay và bấm Start.`;
+  if (report.ok) return `Tư thế hiện tại ĐẠT (${report.tolerance}). Giữ nguyên tay và bấm Start.`;
   return `CHƯA ở home: ${Object.entries(report.away || {}).map(([joint, value]) => `${joint} ${value}`).join(', ')}. Đỡ tay và đưa về home bằng tay (torque đang tắt); robot không tự di chuyển.`;
 }
 

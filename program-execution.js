@@ -35,7 +35,8 @@ function listFailure(refused, stderr) {
 }
 
 class ProgramExecution {
-  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true, listTimeoutMs = LIST_TIMEOUT_MS }) {
+  constructor({ python, agentDir, identity, commissioning = '', modelDir = '', arbiter, spawn = childProcess.spawn, log = () => {}, now = Date.now, allows = () => true, listTimeoutMs = LIST_TIMEOUT_MS, poses = null }) {
+    this.poses = poses;             // last real encoder pose, for the Digital Twin before live telemetry exists
     this.listTimeoutMs = listTimeoutMs;
     this.now = now; this.checked = null;
     this.allows = allows;             // Robot Setup: the station serves exactly one Robot Resource
@@ -104,6 +105,7 @@ class ProgramExecution {
         if (this.child !== child) return;
         if (!report) return done(reject, new Error('preflight_failed'));
         this.checked = report.ok ? this.now() : null;
+        this.poses?.save(report.pose, 'preflight');          // read with torque off: where the arm really is
         return done(resolve, report);
       });
     });
@@ -129,6 +131,7 @@ class ProgramExecution {
       // an older installed agent does not report a refused claim: it ends with a traceback. Say that the server refused, never show the traceback
       if (!result && /ApiError: HTTP 409/.test(this.errors.join('\n'))) result = { state: 'NOT_STARTED', code: 'CLAIM_REFUSED' };
       this.last = { ...(result || { state: 'FAILED', code: `PROCESS_EXIT_${code}` }), program, detail: result ? '' : this.errors.join('\n') };
+      if (this.sample?.source === 'so101-follower') this.poses?.save(this.sample.measured, 'run');
       this.child = null; this.running = null; this.listed.delete(id);
       this.arbiter.release(OWNERS.APPROVED_PROGRAM);
       this.log({ event: 'program_finished', id, state: this.last.state, code: this.last.code || null, detail: this.last.detail || null, durationMs: Math.max(0, this.now() - this.startedAt), program: { id: program.id, robotId: program.robotId, physical: Boolean(program.physical), sourceSha256: program.sourceSha256 || null, planSha256: program.planSha256 || null, context: { studentName: program.context?.studentName || null, assignmentTitle: program.context?.assignmentTitle || null, className: program.context?.className || null, courseTitle: program.context?.courseTitle || null, robot: program.context?.robot ? { name: program.context.robot.name, serialNo: program.context.robot.serialNo } : null } } });
@@ -166,12 +169,12 @@ class ProgramExecution {
   /** Polled often by the execution view, apart from status() so a new sample does not redraw the page. Reads memory only: no process, no port. */
   telemetry() {
     const sample = this.sample;
-    return { running: this.running, startedAt: this.startedAt, sample, ageMs: sample ? Math.max(0, this.now() - sample.receivedAt) : null };
+    return { running: this.running, startedAt: this.startedAt, sample, ageMs: sample ? Math.max(0, this.now() - sample.receivedAt) : null, lastPose: this.poses?.load() || null };
   }
 }
 
 /** Environment variables (development) or `<userData>/execution.json` (installed app). Off unless python, agent directory and identity all exist. */
-function fromEnvironment(env, { arbiter, log, allows, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
+function fromEnvironment(env, { arbiter, log, allows, poses, exists = fs.existsSync, configFile = '', readFile = fs.readFileSync } = {}) {
   let saved = {};
   if (configFile) { try { saved = JSON.parse(readFile(configFile, 'utf8')) || {}; } catch { saved = {}; } }
   const agentDir = env.VISTA_EXECUTION_AGENT_DIR || saved.agentDir, python = env.VISTA_EXECUTION_PYTHON || saved.python, identity = env.VISTA_EXECUTION_IDENTITY || saved.identity;
@@ -181,7 +184,7 @@ function fromEnvironment(env, { arbiter, log, allows, exists = fs.existsSync, co
   const installedModel = path.join(agentDir, '..', 'model', 'so101');
   const configuredModel = env.VISTA_SO101_MODEL_DIR || (typeof saved.modelDir === 'string' ? saved.modelDir : '');
   const modelDir = configuredModel || (exists(installedModel) ? installedModel : '');
-  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log, allows });
+  return new ProgramExecution({ python, agentDir, identity, modelDir, commissioning: typeof commissioning === 'string' && commissioning && exists(commissioning) ? commissioning : '', arbiter, log, allows, poses: commissioning ? poses : null });
 }
 
 module.exports = { ProgramExecution, fromEnvironment, telemetrySample };

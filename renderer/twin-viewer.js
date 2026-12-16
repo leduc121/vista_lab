@@ -97,7 +97,8 @@ export async function readMesh(filename) {
   return response.arrayBuffer();
 }
 
-export async function mountTwinViewer(host, onDisposeReady = () => {}) {
+/** `hideUntilPose`: show no robot until a real pose arrives, instead of the model's zero pose (the middle of every joint, not where an arm rests). */
+export async function mountTwinViewer(host, onDisposeReady = () => {}, { hideUntilPose = false } = {}) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#111718');
   const camera = new THREE.PerspectiveCamera(42, 1, 0.005, 100);
@@ -212,6 +213,7 @@ export async function mountTwinViewer(host, onDisposeReady = () => {}) {
       }
       robot.setJointValue(specification.urdf, 0);
     }
+    robot.visible = !hideUntilPose;
     scene.add(robot);
     await meshLoading;
   } catch (error) {
@@ -224,10 +226,17 @@ export async function mountTwinViewer(host, onDisposeReady = () => {}) {
     // A read-only viewer must not animate home after its data source is lost.
     targets = frameJointTargets(frame);
   };
+  let posed = false;
   return {
     setFrame,
     /** Display a pose given in URDF radians by joint name. Joints not named keep their last pose. Never commands anything. */
-    setPose(radians) { targets = Object.fromEntries(JOINT_NAMES.filter((name) => Number.isFinite(radians?.[name])).map((name) => [name, radians[name]])); },
+    setPose(radians, { snap = false } = {}) {
+      targets = Object.fromEntries(JOINT_NAMES.filter((name) => Number.isFinite(radians?.[name])).map((name) => [name, radians[name]]));
+      if (!Object.keys(targets).length) return;
+      // the first pose, and the first live reading, are shown as they are: no animation from a pose the robot never had
+      if (snap || !posed) for (const [name, value] of Object.entries(targets)) robot.setJointValue(JOINTS[name].urdf, value);
+      posed = true; robot.visible = true;
+    },
     resetCamera() {
       if (disposed) return;
       camera.position.copy(initialCamera);

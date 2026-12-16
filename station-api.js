@@ -63,12 +63,33 @@ class StationApi {
     if (typeof data?.access_token !== 'string') throw new Error('setup_login_denied');
     const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
     const permissions = await this._request(`${this.base()}/me/permissions`, { token: data.access_token });
-    const organizations = (Array.isArray(permissions?.memberships) ? permissions.memberships : [])
+    const organizations = this._organizations(permissions);
+    if (!organizations.length) throw new Error('setup_access_denied');
+    this.session = { token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt, email, organizations };
+    return this.status();
+  }
+
+  /** Continue an Operator session that is already verified: same school and permission filter as a password sign-in, asked from the server again. Memory only. */
+  async adopt({ token, refreshToken = null, expiresAt, email = null } = {}) {
+    if (!token || !(expiresAt > this.now())) throw new Error('setup_sign_in_required');
+    const permissions = await this._request(`${this.base()}/me/permissions`, { token });
+    const organizations = this._organizations(permissions);
+    if (!organizations.length) throw new Error('setup_access_denied');
+    this.session = { token, refreshToken, expiresAt, email, organizations };
+    return this.status();
+  }
+
+  /** The signed-in session, for the main process only (never sent over IPC): it becomes the Operator session when the dashboard opens. */
+  handover() {
+    if (!this.status().signedIn) return null;
+    const { token, refreshToken, expiresAt, email } = this.session;
+    return { token, refreshToken, expiresAt, email };
+  }
+
+  _organizations(permissions) {
+    return (Array.isArray(permissions?.memberships) ? permissions.memberships : [])
       .filter((m) => m?.status === 'active' && STAFF_ROLES.includes(m.roleCode) && m.permissionCodes?.includes('robot.control'))
       .map((m) => ({ organizationId: m.organizationId, roleCode: m.roleCode, canManageDevices: m.permissionCodes.includes(MANAGE) }));
-    if (!organizations.length) throw new Error('setup_access_denied');
-    this.session = { token: data.access_token, expiresAt, email, organizations };
-    return this.status();
   }
 
   logout() { this.session = null; return this.status(); }

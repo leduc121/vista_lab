@@ -556,7 +556,10 @@ function operatorDevicesView() {
 function openRobotSetup(back) {
   clearTimers();
   user = null;
-  robotSetupView({ h, bridge, root, onClose: back });
+  robotSetupView({ h, bridge, root, onClose: async () => {
+    const operator = await bridge.operatorStatus().catch(() => null);
+    if (operator?.authorized) operatorShell(); else back();   // sign in again only when there is no valid Operator session
+  } });
 }
 
 function operatorShell() {

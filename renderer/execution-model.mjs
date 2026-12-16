@@ -3,7 +3,7 @@ export const TELEMETRY_STALE_MS = 1500;
 /** After this long without a first sample the agent is taken not to report motion (the installed Station runtime does not). */
 export const FIRST_SAMPLE_WAIT_MS = 8000;
 export const JOINT_LABELS = { shoulder_pan: 'Xoay vai', shoulder_lift: 'Nâng vai', elbow_flex: 'Khuỷu', wrist_flex: 'Gập cổ tay', wrist_roll: 'Xoay cổ tay', gripper: 'Kẹp' };
-export const PHASE_LABELS = { approach: 'Đi từ tư thế hiện tại tới điểm bắt đầu', program: 'Đang chạy chương trình', return: 'Quay về tư thế ban đầu' };
+export const PHASE_LABELS = { approach: 'Đi từ tư thế hiện tại tới điểm bắt đầu', program: 'Đang chạy chương trình', return: 'Quay về tư thế nghỉ (tư thế lúc bắt đầu)' };
 
 const TERMINAL = { COMPLETED: ['COMPLETED', 'ok', 'Hoàn thành'], STOPPED: ['STOPPED', 'warn', 'Đã dừng'], FAILED: ['FAILED', 'bad', 'Thất bại'], TIMED_OUT: ['FAILED', 'bad', 'Quá thời gian'], NOT_STARTED: ['FAILED', 'warn', 'Không chạy'] };
 
@@ -32,6 +32,12 @@ export function dataSource(state, telemetry = {}) {
   return { label: `ĐỨNG YÊN · tư thế đọc lần cuối · ${origin}`, live: false };
 }
 
+/** A stored encoder pose shown while no telemetry has arrived yet: always labelled as not live. */
+export function lastPoseLabel(known) {
+  const when = Number.isFinite(known?.at) ? new Date(known.at).toLocaleTimeString('vi-VN') : '';
+  return `TƯ THẾ ĐỌC LẦN CUỐI${when ? ` lúc ${when}` : ''} · CHƯA PHẢI TELEMETRY TRỰC TIẾP`;
+}
+
 /** Commanded target (the approved program's expected motion) beside the measured reading of the same control tick. No accuracy figure is derived. */
 export function jointRows(sample) {
   const text = (name, value) => (Number.isFinite(value) ? `${value.toFixed(1)}${name === 'gripper' ? ' %' : '°'}` : '—');
@@ -45,7 +51,7 @@ export function progressText(sample, steps) {
 }
 
 export function stepText(step) {
-  if (step.op === 'home') return 'Về home';
+  if (step.op === 'home') return 'Về HOME (giữa dải, không phải tư thế nghỉ)';
   if (step.op === 'wait') return `Chờ ${step.seconds} s`;
   if (step.op === 'gripper') return `Kẹp ${step.percent}% trong ${step.duration_s} s`;
   return `${JOINT_LABELS[step.joint] || step.joint} → ${step.degrees}° trong ${step.duration_s} s`;

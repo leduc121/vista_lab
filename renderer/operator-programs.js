@@ -3,7 +3,7 @@
 import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
 import { listProblem, preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
-import { dataSource, executionState, jointRows, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
+import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
 let dismissed = null;   // the finished run the Operator has closed
@@ -174,7 +174,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
           h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
           h('h3', {}, 'Chương trình đã duyệt'), steps)),
       h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, replayButton, back, stop))));
-    mountTwinViewer(holder).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
+    mountTwinViewer(holder, undefined, { hideUntilPose: true }).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
       .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
 
     view.update = () => {
@@ -185,17 +185,20 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       replayButton.hidden = state.running === id;
       if (view.replay && state.running === id) { clearInterval(view.replayTimer); view.replay = null; replayButton.textContent = 'Phát lại'; }   // a run starting ends any playback
       if (view.replay) return finishUpdate(current);      // a playback owns the pose, the table and the source line until it is stopped
-      source.textContent = data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
+      const known = !t.sample && program.physical ? view.telemetry.lastPose : null;
+      source.textContent = known ? lastPoseLabel(known) : data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
       holder.classList.toggle('frozen', Boolean(t.sample) && !data.live);
       joints.replaceChildren(...jointRows(t.sample).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
       const running = state.running === id;
       progress.textContent = running ? progressText(t.sample, program.steps) : '';
       const step = t.sample?.phase === 'program' ? t.sample.step : null;
       [...steps.children].forEach((li, i) => li.classList.toggle('current', running && i === step));
-      if (t.sample && view.viewer) {
+      const shown = t.sample || known;
+      if (shown && view.viewer) {
         // The last reading is drawn once more after the run ends; nothing moves the model after that.
-        const pose = poseFromReadings(t.sample.measured);
-        view.viewer.setPose(pose.radians);
+        const pose = poseFromReadings(shown.measured);
+        view.viewer.setPose(pose.radians, { snap: Boolean(t.sample) && !view.live });
+        view.live = Boolean(t.sample);
         outside.textContent = pose.outside.length ? `Ngoài dải của mô hình 3D (hình vẽ bị giữ ở giới hạn): ${pose.outside.map((n) => JOINT_LABELS[n]).join(', ')}` : '';
       }
       finishUpdate(current);
@@ -242,10 +245,11 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       const next = await bridge.programTelemetry().catch(() => null);   // a telemetry problem never affects Stop
       if (next?.running === id) view.telemetry = next;
       else if (next && view.telemetry.sample) view.telemetry = { ...view.telemetry, sample: next.sample || view.telemetry.sample };
+      else if (next) view.telemetry = { ...view.telemetry, lastPose: next.lastPose };
       view.update();
     };
     view.timer = setInterval(poll, TELEMETRY_POLL_MS);
-    if (state.running !== id && bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
+    if (bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample && state.running !== id || last?.lastPose && !view.telemetry.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
     execution = view;
     view.update();
   }

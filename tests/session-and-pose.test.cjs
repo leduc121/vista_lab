@@ -1,0 +1,56 @@
+// One sign-in across Robot Setup and the dashboard, and the Digital Twin's stored encoder pose. Fake backend; no port, no motor, no network.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const f = require('./support/fake-station.cjs');
+const { StationApi } = require('../station-api');
+const { OperatorAuth } = require('../operator-auth');
+const { poseStore } = require('../pose-store');
+
+function world(t, organizationId = f.ORG_NEW) {
+  const station = f.fakeStation(); t.after(station.cleanup);
+  const getConfig = () => ({ educationApi: f.API, supabaseUrl: f.SUPABASE, supabaseAnonKey: 'anon' });
+  const options = { getConfig, fetchImpl: station.backend.fetchImpl, now: () => Date.parse('2026-12-16T08:00:00Z') };
+  const setup = new StationApi(options), operator = new OperatorAuth({ ...options, getOrganizationId: () => organizationId });
+  t.after(() => operator.logout());
+  return { setup, operator };
+}
+
+test('the setup sign-in becomes the Operator session without a second password, and back again', async (t) => {
+  const { setup, operator } = world(t);
+  await setup.login({ email: 'teacher-new@example.test', password: f.PASSWORD });
+  await operator.adopt(setup.handover());
+  assert.equal(operator.status().authorized, true);
+  assert.doesNotMatch(JSON.stringify([operator.status(), setup.status()]), /token|password/i);
+  setup.logout();
+  assert.equal((await setup.adopt(operator.handover())).signedIn, true);
+  operator.logout();
+  assert.equal(operator.handover(), null, 'after a logout there is nothing to continue');
+});
+
+test('the handover passes the same school check: another school is refused, and a student never gets in', async (t) => {
+  const { setup, operator } = world(t, f.ORG_OLD);
+  await setup.login({ email: 'teacher-new@example.test', password: f.PASSWORD });
+  await assert.rejects(operator.adopt(setup.handover()), /operator_access_denied:wrong_organization_or_inactive/);
+  assert.equal(operator.status().authorized, false);
+  await assert.rejects(setup.login({ email: 'student@example.test', password: f.PASSWORD }), /setup_access_denied/);
+  assert.equal(setup.handover(), null);
+  await assert.rejects(operator.adopt({ token: 'x', expiresAt: 1 }), /operator_login_denied/, 'an expired session is not continued');
+});
+
+test('a stored encoder pose is used only for the same robot, Follower and calibration', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pose-'));
+  const record = path.join(dir, 'commissioning.json');
+  const write = (over = {}) => fs.writeFileSync(record, JSON.stringify({ robotId: 'r1', followerSerial: 'S1', calibrationSha256: 'a', ...over }));
+  write();
+  const store = poseStore({ file: path.join(dir, 'last-pose.json'), commissioningFile: () => record, now: () => 5 });
+  const pose = { shoulder_pan: -9.5, shoulder_lift: -101.2, elbow_flex: 96.2, wrist_flex: 80, wrist_roll: 85.5, gripper: 1.1 };
+  assert.equal(store.load(), null, 'nothing read yet: no pose is invented');
+  store.save({ shoulder_pan: 0 }, 'run');
+  assert.equal(store.load(), null, 'a partial reading is not stored');
+  store.save(pose, 'preflight');
+  assert.deepEqual(store.load(), { measured: pose, at: 5, source: 'preflight' });
+  for (const changed of [{ calibrationSha256: 'b' }, { robotId: 'r2' }, { followerSerial: 'S2' }]) { write(changed); assert.equal(store.load(), null); }
+});

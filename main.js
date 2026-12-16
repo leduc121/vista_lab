@@ -22,6 +22,7 @@ const { RobotControlStation } = require('./lelab-station');
 const { loadPairConfig, pinCalibration } = require('./lelab-policy');
 const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
+const { poseStore } = require('./pose-store');
 const { StationApi } = require('./station-api');
 const { StationBinding } = require('./station-binding');
 const { registerRobotSetup, stationBusyReason } = require('./robot-setup');
@@ -587,7 +588,7 @@ app.whenReady().then(() => {
     if (operatorAuth.isAuthorized()) robotStation.start().catch(() => { /* the Station page shows the state and Start retries */ });
     return result;
   });
-  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  registerHandle('operator:logout', async () => { setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('operator:models', async () => { await operatorAuth.assertAuthorized(); return operatorAuth.getModelCatalogue(); });
   registerHandle('lelab:start', async (confirmed) => {
@@ -627,13 +628,30 @@ app.whenReady().then(() => {
     busyReason: stationBusyReason({ programStatus: () => programs?.status(), arbiterOwner: () => robotStation.arbiter.owner, edgeBusy: () => robotStation.edgeBusy() }) });
   const recovery = binding.recover();
   if (recovery.error) stationLog({ event: 'setup_recovery_failed', reason: recovery.error });
-  const loadPrograms = () => programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
+  const poses = poseStore({ file: path.join(app.getPath('userData'), 'last-pose.json'),
+    commissioningFile: () => { try { const e = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); return e.commissioning || null; } catch { return null; } } });
+  const loadPrograms = () => programExecutionFromEnvironment(process.env, { poses, arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
     allows: (robotId) => binding.allows(robotId),
     log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
   programs = loadPrograms();
   const edgeHome = (process.env.NODE_ENV === 'test' && process.env.VISTA_SETUP_TEST_EDGE_HOME) || app.getPath('home');
   simWorker = new SimWorker({ ...installedPaths(edgeHome), log: stationLog,
     identity: () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')).identity; } catch { return null; } } });
+  // One sign-in for Robot Setup and the dashboard. Tokens stay in the main process; each side re-checks school, role and robot.control itself.
+  registerHandle('setup:resume-session', async () => {
+    const session = operatorAuth.handover();
+    if (!session) return setupApi.status();
+    try { return await setupApi.adopt(session); } catch { return setupApi.status(); }
+  });
+  registerHandle('setup:open-dashboard', async () => {
+    const session = setupApi.handover();
+    if (session) {
+      try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;   // same rule as an Operator sign-in
+      try { await operatorAuth.adopt(session); } catch (error) { stationLog({ event: 'operator_handover_refused', reason: error.message }); }
+      setupApi.logout();
+    }
+    return operatorAuth.status();
+  });
   registerRobotSetup({ register: registerHandle, binding, api: setupApi, worker: simWorker,
     beforeSwitch: async () => { simWorker.stop(); detachLeLabView(); robotStation.disarmHardware(); await robotStation.stop().catch(() => {}); },
     // the station reads the new files at once; an Operator authorised for the previous school does not carry over

@@ -2032,3 +2032,12 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .rw-actions-row { justify-content: center; }
 .vista-loading[hidden] { display: none; }
 .rw-off { color: var(--faint); }
+
+/* ---- one dark theme for native controls: search, class filter, scrollbars ---- */
+:root { color-scheme: dark; }
+.op-toolbar input.op-search, .op-toolbar select.op-filter { min-height: 36px; box-sizing: border-box; padding: 0 12px; border: 1px solid var(--control); border-radius: 8px; background: var(--ground); color: var(--text); font: inherit; }
+.op-toolbar input.op-search { flex: 1; min-width: 220px; }
+.op-toolbar input.op-search:focus-visible, .op-toolbar select.op-filter:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--control); border: 2px solid var(--ground); border-radius: 8px; }

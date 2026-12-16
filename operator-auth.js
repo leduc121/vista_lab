@@ -75,7 +75,18 @@ class OperatorAuth {
     } catch { throw new Error('operator_login_denied'); }
     this._revoke('relogin'); // drop any previous operator before adopting the new token
     const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
-    this.session = { token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt };
+    return this._accept({ token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt, email });
+  }
+
+  /** Continue a session signed in by Robot Setup (main process only). It passes exactly the same Operator check as a password sign-in. */
+  async adopt({ token, refreshToken = null, expiresAt, email = null } = {}) {
+    if (typeof token !== 'string' || !token || !(expiresAt > this.now())) throw new Error('operator_login_denied');
+    this._revoke('relogin');
+    return this._accept({ token, refreshToken, expiresAt, email });
+  }
+
+  async _accept(session) {
+    this.session = session;
     await this.verify(true);
     if (!this.verified?.ok) { const reason = this.verified?.reason || 'denied'; this._revoke(reason); throw new Error(`operator_access_denied:${reason}`); }
     this.timer = setInterval(() => { this.verify(true).catch(() => {}); }, this.recheckMs); this.timer.unref?.();
@@ -98,7 +109,7 @@ class OperatorAuth {
         if (this.session !== sess) return false; // logged out / re-logged in while refreshing: drop the result
         const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
         if (!(expiresAt > this.now())) throw new Error('refresh_invalid_expiry');
-        this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt };
+        this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt, email: sess.email };
         this.log({ event: 'operator_token_refreshed' });
         return true;
       } catch {
@@ -162,6 +173,9 @@ class OperatorAuth {
     if (!Array.isArray(data)) throw new Error('model_catalogue_response_invalid');
     return { organizationId, items: data.map(normalizeSchoolModel).filter(Boolean) };
   }
+
+  /** For the main process only: lets Robot Setup continue this verified session. */
+  handover() { return this.isAuthorized() ? { ...this.session } : null; }
 
   logout() { this._revoke('logout'); this.verified = null; return this.status(); }
   status() { return { signedIn: Boolean(this.session), authorized: this.isAuthorized(), reason: this.verified?.ok ? null : (this.verified?.reason || 'not_signed_in'), scope: this.verified?.scope || null, expiresAt: this.session?.expiresAt || null }; }

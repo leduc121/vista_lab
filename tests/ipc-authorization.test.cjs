@@ -33,7 +33,7 @@ const NO_MOTOR = ['cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge
   'edge:safety-status', 'edge:physical-status', 'edge:simulate', 'edge:cartesian-move', 'edge:cancel-simulation', 'edge:pause-simulation', 'edge:resume-simulation', 'simulation:select-model',
   'policy:list', 'policy:inspect', 'policy:import', 'policy:load', 'policy:unload', 'policy:stop', 'policy:run', 'operator:models', 'program:history', 'recording:list', 'recording:get', 'recording:start', 'recording:stop',
   'recording:cancel', 'recording:upload', 'onboarding:status', 'lelab:status', 'operator:status', 'program:status', 'program:recording', 'program:telemetry', 'provisioning:status',
-  'provisioning:create-key', 'provisioning:enroll', 'provisioning:refresh', 'iot:status', 'evidence:open', 'session:restore', 'api', 'draft:load', 'draft:save', 'asset:twin-urdf', 'asset:twin-mesh'];
+  'provisioning:create-key', 'provisioning:enroll', 'provisioning:refresh', 'iot:status', 'evidence:open', 'session:restore', 'api', 'draft:load', 'draft:save', 'asset:twin-urdf', 'asset:twin-mesh', 'setup:resume-session', 'setup:open-dashboard'];
 // Robot Setup (robot-setup.js) has its OWN server-verified account (StationApi: staff role + robot.control in an active membership); tested below.
 const SETUP_ACCOUNT = ['setup:status', 'setup:login', 'setup:logout', 'setup:resources', 'setup:enroll', 'setup:acceptance', 'setup:check-sessions', 'setup:suspend-current', 'setup:resume-current',
   'setup:preflight', 'setup:apply', 'setup:restore', 'setup:enable-physical', 'setup:worker-start', 'setup:worker-stop', 'setup:auto-prepare', 'setup:auto-start', 'setup:auto-status', 'setup:auto-cancel', 'setup:auto-diagnostics', 'setup:auto-station', 'setup:auto-unbind', 'setup:auto-resume'];

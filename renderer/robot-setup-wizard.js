@@ -71,7 +71,13 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   let timer = null;
   const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
 
-  const close = () => { s.open = false; stopPolling(); api.logout().catch(() => {}); onClose(); };
+  // Leaving the screen: after a successful setup the signed-in account becomes the Operator session, so nobody signs in twice.
+  const close = async () => {
+    if (!s.open) return;
+    s.open = false; stopPolling();
+    try { if (s.screen === 'success') await api.openDashboard?.(); else await api.logout(); } catch { /* the dashboard asks for a sign-in if there is no session */ }
+    onClose();
+  };
   const usable = () => s.resources.filter((r) => r.usable);
   const selected = () => s.resources.find((r) => r.robotId === s.robotId && r.organizationId === s.organizationId);
   const key = (r) => `${r.organizationId}:${r.robotId}`;
@@ -361,5 +367,5 @@ export function robotSetupView({ h, bridge, root, onClose }) {
 
   render();
   api.autoStatus().then((run) => { if (run.running) { s.run = run; s.screen = 'running'; render(); poll(); } }).catch(() => {});
-  api.status().then((x) => { if (x.account.signedIn) { s.account = x.account.email; } if (!x.configured) { s.error = reasonText('station_not_configured'); } render(); loadStation(); }).catch(() => {});
+  Promise.resolve(api.resumeSession?.()).catch(() => {}).then(() => api.status()).then((x) => { if (x.account.signedIn) { s.account = x.account.email; } if (!x.configured) { s.error = reasonText('station_not_configured'); } render(); loadStation(); }).catch(() => {});
 }
