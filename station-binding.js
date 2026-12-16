@@ -164,9 +164,13 @@ class StationBinding {
     return { ok: true, organizationId: now.organizationId, robotId: session.device.robotId };
   }
 
-  async acceptance() {
+  async acceptance({ robots = null } = {}) {
     const now = this._configuration(this.configDir), view = this.current(), calibration = calibrationState(now.pair, now.record);
     const serial = now.followerSerial, present = view.follower.present;
+    // proving the device key and reading the school's robots are independent: ask both at once
+    const signedInSchool = this.api.status().organizations.some((o) => o.organizationId === now.organizationId);
+    const listed = robots || (signedInSchool ? this.api.resources(now.organizationId) : null);
+    listed?.catch(() => {});   // reported below
     const session = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'missing' };
     const sessionState = { active: ['PASS', 'Máy chủ chấp nhận Edge Device'], inactive: ['FAIL', 'Máy chủ từ chối Edge Device (tạm ngưng, thu hồi hoặc sai khóa)'],
       unreachable: ['BLOCKED', 'Không liên lạc được máy chủ'], missing: ['FAIL', 'Chưa có danh tính Edge Device'] }[session.state];
@@ -184,7 +188,7 @@ class StationBinding {
     let school = ['BLOCKED', 'Đăng nhập Setup bằng tài khoản của trường này để kiểm tra'];
     if (this.api.status().organizations.some((o) => o.organizationId === now.organizationId)) {
       try {
-        const robot = (await this.api.resources(now.organizationId)).find((r) => r.robotId === now.robotId);
+        const robot = (await listed).find((r) => r.robotId === now.robotId);
         school = robot?.entitled ? ['PASS', `${robot.name} được cấp cho trường`] : ['FAIL', 'Resource không được cấp cho trường này'];
       } catch (error) { school = ['BLOCKED', error.message]; }
     }

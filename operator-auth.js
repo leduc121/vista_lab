@@ -139,7 +139,8 @@ class OperatorAuth {
       const r = await this.fetchImpl(`${base}/me/permissions`, { headers: { Authorization: `Bearer ${this.session.token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
       if (r.status === 401 || r.status === 403) { this._revoke('token_rejected'); return this.verified; }
       if (!r.ok) throw new Error('backend');
-      result = evaluatePermissions(await r.json(), this.getOrganizationId(), this.getAllowedRoles());
+      this.permissions = await r.json();   // the answer for this token, so the main process need not ask the same question twice in a row
+      result = evaluatePermissions(this.permissions, this.getOrganizationId(), this.getAllowedRoles());
     } catch { result = { ok: false, reason: 'verification_unavailable' }; }
     if (!result.ok) { this._revoke(result.reason); return this.verified; }
     this.verified = { at: this.now(), ...result };

@@ -464,12 +464,20 @@ async function enterStation(signedIn) {
 }
 
 async function operatorBoot() {
-  root.replaceChildren(h('p', { role: 'status', style: 'padding: 24px;' }, 'Đang khôi phục phiên đăng nhập…'));
+  const screen = (...kids) => root.replaceChildren(h('div', { class: 'restore-screen' }, h('div', { class: 'restore-mark' }, 'VISTA'), h('div', { class: 'restore-sub' }, 'Lab Station'), ...kids));
+  // one element for the whole wait; the indicator only appears if the wait is noticeable, so a start without a saved session does not flash
+  const waiting = h('div', { class: 'restore-wait', role: 'status' }, loadingView('Đang khôi phục phiên đăng nhập...', 40));
+  screen(waiting);
   const restored = await bridge.operatorRestore?.().catch(() => null);
   if (restored?.restored) return enterStation(restored);
-  operatorLoginView(restored?.error === 'session_restore_unavailable' || /verification_unavailable|server_unreachable/.test(restored?.error || '')
-    ? 'Chưa kết nối được máy chủ nên chưa khôi phục được phiên đã lưu. Kiểm tra mạng rồi mở lại app.'
-    : restored?.error ? 'Phiên đã lưu không còn quyền truy cập. Đăng nhập lại.' : undefined);
+  if (/session_restore_unavailable|verification_unavailable|server_unreachable/.test(restored?.error || '')) {
+    return screen(h('div', { class: 'restore-error', role: 'alert' },
+      h('strong', {}, 'Không kết nối được máy chủ'),
+      h('p', {}, 'Phiên đã lưu vẫn còn. Kiểm tra mạng rồi thử lại.'),
+      h('button', { 'data-id': 'restore-retry', onclick: () => operatorBoot() }, 'Thử lại'),
+      h('button', { class: 'ghost', 'data-id': 'restore-password', onclick: () => operatorLoginView() }, 'Đăng nhập bằng mật khẩu')));
+  }
+  operatorLoginView(restored?.error ? 'Phiên đã lưu không còn quyền truy cập. Đăng nhập lại.' : undefined);
 }
 
 function operatorLoginView(message) {

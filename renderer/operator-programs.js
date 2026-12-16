@@ -62,8 +62,12 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     loading = true; problem = null; note = ''; renderList();
     try { programs = await bridge.programList(); loadedAt = Date.now(); }
     catch (error) { programs = []; loadedAt = 0; problem = listProblem(error); }
+    await loadRuns();
     loading = false; renderList();
   };
+  /** Runs made by THIS computer, from its local log: they survive a restart. The server only tells a station what is still waiting. */
+  let runs = [], tab = 'all';
+  const loadRuns = async () => { try { runs = (await bridge.programHistory?.()) || []; } catch { /* the history screen reports its own errors */ } };
 
   const start = async (program) => {
     const c = program.context || {};
@@ -122,16 +126,50 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const q = query.trim().toLowerCase();
     return !q || [c.studentName, c.studentCode, c.assignmentTitle, c.courseTitle, c.classroomName].some((v) => String(v || '').toLowerCase().includes(q));
   };
+  const ranCard = (run) => {
+    const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+    const tone = run.state === 'COMPLETED' ? 'ok' : run.state === 'STOPPED' ? 'warn' : 'bad';
+    const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
+    return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '' },
+      h('div', { class: 'program-card-head' }, h('h3', {}, run.assignmentTitle || 'Chương trình'), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, run.state)),
+      h('dl', { class: 'program-summary' },
+        ...fact('Học sinh', run.studentName ? `${run.studentName}${run.studentCode ? ` · ${run.studentCode}` : ''}` : '—'),
+        ...fact('Lớp', run.className || '—'),
+        ...fact('Điểm lúc chạy', score),
+        ...fact('Robot', run.robotName || '—'),
+        ...fact('Chạy lúc', when(run.at)),
+        ...fact('Kết quả', `${run.state}${run.stepsDone !== null && run.stepsDone !== undefined && run.steps ? ` · ${run.stepsDone}/${run.steps.length} bước` : ''}${run.code ? ` · ${resultText(run.code)}` : ''}`)),
+      h('details', {}, h('summary', {}, run.steps ? `Xem code đã duyệt và kết quả (${run.steps.length} bước)` : 'Xem kết quả'),
+        run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
+        run.detail ? h('pre', {}, run.detail) : ''),
+      h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.'));
+  };
   function paintPrograms() {
     if (disposed || execution) return;
-    const classrooms = [...new Set(programs.map((p) => p.context?.classroomName).filter(Boolean))].sort();
+    const waitingIds = new Set(programs.map((p) => p.id));
+    const ran = runs.filter((r) => r.id && !waitingIds.has(r.id)).reverse();   // newest first
+    const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...ran.map((r) => r.className)].filter(Boolean))].sort();
     if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     const shown = programs.filter(matches);
-    countLine.textContent = programs.length ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
-    const next = listState(shown);
-    if (!(next === spinner && spinner.parentNode === programHost)) programHost.replaceChildren(next);
+    const shownRan = ran.filter((r) => matches({ context: { ...r, classroomName: r.className } }));
+    for (const b of tabs.children) {
+      b.textContent = `${b.dataset.label} (${b.dataset.tab === 'waiting' ? programs.length : b.dataset.tab === 'ran' ? ran.length : programs.length + ran.length})`;
+      b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+    }
+    countLine.textContent = programs.length && tab !== 'ran' ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
+    const waiting = tab === 'ran' ? null : listState(shown);
+    const done = tab === 'waiting' || !shownRan.length ? null : h('div', { class: 'program-list' }, ...shownRan.map(ranCard));
+    const nothingRan = tab === 'ran' && !shownRan.length ? h('div', { class: 'op-empty', 'data-testid': 'program-state-none-ran' }, ran.length ? 'Không có lượt chạy khớp bộ lọc.' : 'Máy này chưa chạy chương trình nào.') : null;
+    // "no program is waiting" is not said above a list of runs on the All tab; loading and errors still are
+    const quiet = tab === 'all' && done && waiting && !shown.length && waiting !== spinner && waiting.getAttribute('data-testid') !== 'program-state-error';
+    const next = [quiet ? null : waiting, done, nothingRan].filter(Boolean);
+    if (!(next.length === 1 && next[0] === spinner && spinner.parentNode === programHost)) programHost.replaceChildren(...next);
+    runNote.hidden = tab === 'waiting';
   }
+  const tabs = h('div', { class: 'op-tabs', role: 'tablist' }, ...[['all', 'Tất cả'], ['waiting', 'Chờ chạy'], ['ran', 'Đã chạy']].map(([key, label]) =>
+    h('button', { type: 'button', role: 'tab', 'data-tab': key, 'data-label': label, onclick: () => { tab = key; paintPrograms(); } }, label)));
+  const runNote = h('div', { class: 'faint' }, '"Đã chạy" gồm các lượt do máy này chạy, chưa lọc theo Lab Session.');
   function listState(shown) {
     const empty = (key, ...kids) => h('div', { class: 'op-empty', 'data-testid': `program-state-${key}` }, ...kids);
     if (shown.length) return h('div', { class: 'program-list' }, ...shown.map(card));
@@ -150,7 +188,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), countLine, programHost);
+      tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), runNote, countLine, programHost);
     paintPrograms();
   }
 
@@ -283,11 +321,14 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       programs = programs.filter((p) => p.id !== state.running);   // an execution is used once: never offer Start again
       if (execution) { const last = await bridge.programTelemetry?.().catch(() => null); if (execution && last?.sample) execution.telemetry = last; }
     }
+    const ended = state.running && !next.running;
     state = next; draw();
+    if (ended) loadRuns().then(paintPrograms);
     if (first && !next.running) load();
   };
 
   onDispose(() => { disposed = true; closeExecution(); });
   renderList();
+  loadRuns().then(paintPrograms);
   every(refresh, 500);
 }

@@ -70,9 +70,10 @@ class StationApi {
   }
 
   /** Continue an Operator session that is already verified: same school and permission filter as a password sign-in, asked from the server again. Memory only. */
-  async adopt({ token, refreshToken = null, expiresAt, email = null } = {}) {
+  async adopt({ token, refreshToken = null, expiresAt, email = null, permissions: justAsked = null } = {}) {
     if (!token || !(expiresAt > this.now())) throw new Error('setup_sign_in_required');
-    const permissions = await this._request(`${this.base()}/me/permissions`, { token });
+    // `justAsked`: the server's answer for this very token a moment ago (main process only, never from the renderer)
+    const permissions = justAsked || await this._request(`${this.base()}/me/permissions`, { token });
     const organizations = this._organizations(permissions);
     if (!organizations.length) throw new Error('setup_access_denied');
     this.session = { token, refreshToken, expiresAt, email, organizations };

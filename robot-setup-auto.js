@@ -86,15 +86,19 @@ class AutoSetup {
     const view = this.binding.current(), b = view.binding;
     const info = { configured: view.configured, schoolName: b.schoolName, organizationId: b.organizationId, robotName: b.robotName, robotSerial: b.serialNo, robotId: b.robotId,
       follower: { model: view.follower.model, serial: view.follower.expected, present: view.follower.present }, physicalEnabled: b.physicalEnabled, deviceShort: b.deviceId ? String(b.deviceId).slice(0, 8) : null };
+    const startedAt = Date.now();
+    let robots = null;   // the school's robots, read once for both the names and the check
     // Names are only stored when the station was configured through this screen; otherwise read them from the school (read only, needs the signed-in account)
     if ((!info.schoolName || !info.robotName) && b.organizationId && b.robotId && this.api.status().signedIn) {
-      try { const r = (await this.binding.resources(b.organizationId)).find((x) => x.robotId === b.robotId);
+      robots = this.binding.resources(b.organizationId); robots.catch(() => {});
+      try { const r = (await robots).find((x) => x.robotId === b.robotId);
         if (r) { info.schoolName = info.schoolName || r.schoolName || null; info.robotName = info.robotName || r.name || null; info.robotSerial = info.robotSerial || r.serialNo || null; } } catch { /* the names stay unknown */ }
     }
     if (!view.configured) return { ...info, state: 'not_configured', reason: 'station_not_configured' };
     if (!b.deviceId || !b.robotId) return { ...info, state: 'not_bound', reason: 'station_not_bound' };
     let report = null;
-    try { report = await this.binding.acceptance(); } catch { /* shown as unverified */ }
+    try { report = await this.binding.acceptance({ robots }); } catch { /* shown as unverified */ }
+    this.log({ event: 'station_check_timing', totalMs: Date.now() - startedAt });
     const by = Object.fromEntries((report?.checks || []).map((c) => [c.id, c]));
     if (!by.station_auth) return { ...info, state: 'unverified', reason: 'server_unreachable' };
     if (by.station_auth.state === 'BLOCKED') return { ...info, state: 'unverified', reason: 'server_unreachable' };

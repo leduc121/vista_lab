@@ -2041,3 +2041,14 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--control); border: 2px solid var(--ground); border-radius: 8px; }
+
+/* ---- restoring a remembered session ---- */
+.restore-screen { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; background: var(--ground); color: var(--text); text-align: center; }
+.restore-mark { font-size: 40px; font-weight: 700; letter-spacing: 0.18em; }
+.restore-sub { color: var(--faint); margin-bottom: 28px; }
+.restore-wait { opacity: 0; animation: restore-in 160ms linear 150ms forwards; }
+@keyframes restore-in { to { opacity: 1; } }
+.restore-error { display: flex; flex-direction: column; gap: 10px; align-items: center; max-width: 360px; }
+.op-tabs { display: flex; gap: 4px; margin: 8px 0 0; }
+.op-tabs button { min-height: 34px; padding: 0 14px; border: 1px solid var(--control); border-radius: 8px; background: transparent; color: var(--muted); }
+.op-tabs button[aria-selected='true'] { border-color: var(--accent); color: var(--text); }

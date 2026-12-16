@@ -8,6 +8,8 @@
 - Digital Twin: no invented pose. Before live data it shows the last encoder pose of the same robot and calibration, labelled as not live, or no robot at all.
 - "Về HOME" is named as the middle pose; a completed run returns to the pose it started from.
 - Loading indicator no longer restarts; dark theme for search, filters and scrollbars; physical execution ON/OFF and the enable button on the success screen.
+- Restoring a session shows a centred waiting screen with a retry when the server cannot be reached; the permission answer and the school's robots are asked once instead of twice; timings are written to the station log.
+- Robot Programs: tabs All / Waiting / Already run. "Already run" comes from this computer's own log (it survives a restart) and is not grouped by Lab Session, which needs a server API that does not exist yet. A rerun needs a new approval.
 
 ## Upgrade
 Install over 0.3.x. Configuration, calibration files, binding, enrolled identities and downloaded models are in the user's home and are not part of the package.

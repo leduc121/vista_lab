@@ -23,19 +23,20 @@ class RememberedSession {
 
   /** null = nothing usable is saved. Throws session_restore_unavailable (and keeps the file) when the server cannot be asked. */
   async restore() {
-    let saved;
+    let saved; const startedAt = this.now(); this.timing = null;
     try {
       if (!this.available()) return null;
       saved = JSON.parse(this.safeStorage.decryptString(fs.readFileSync(this.file)));
     } catch (error) { if (error.code !== 'ENOENT') this.clear(); return null; }
     if (typeof saved?.refreshToken !== 'string') { this.clear(); return null; }
-    const cfg = this.getConfig();
+    const cfg = this.getConfig(); const askedAt = this.now();
     let response; let data;
     try {
       const url = `${trustedBase(cfg.supabaseUrl, '', 'VISTA_SUPABASE_URL')}/auth/v1/token?grant_type=refresh_token`;
       response = await this.fetchImpl(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', apikey: cfg.supabaseAnonKey }, body: JSON.stringify({ refresh_token: saved.refreshToken }), signal: AbortSignal.timeout(8000) });
       data = await response.json().catch(() => ({}));
     } catch { throw new Error('session_restore_unavailable'); }
+    this.timing = { keyringMs: askedAt - startedAt, refreshMs: this.now() - askedAt };
     if ([400, 401, 403].includes(response.status)) { this.clear(); return null; }
     if (!response.ok || typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string') throw new Error('session_restore_unavailable');
     const session = { token: data.access_token, refreshToken: data.refresh_token, email: saved.email,

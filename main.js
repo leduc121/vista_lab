@@ -599,7 +599,7 @@ app.whenReady().then(() => {
     try {
       result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
       // the same verified session also serves Robot Setup, so nobody types a password twice
-      try { await setupApi.adopt(operatorAuth.handover()); } catch { /* Robot Setup asks the server again when it is opened */ }
+      try { await setupApi.adopt({ ...operatorAuth.handover(), permissions: operatorAuth.permissions }); } catch { /* Robot Setup asks the server again when it is opened */ }
     } catch (error) {
       // A station that is not bound, or is bound to another school, is not a reason to refuse the sign-in: staff with robot.control continue to
       // Robot Setup (students and other roles were already refused above). Operator functions stay locked until the station matches the account.
@@ -615,20 +615,24 @@ app.whenReady().then(() => {
   // Start-up with "Duy trì đăng nhập": fresh tokens, then the same school, role, robot.control and (in the renderer) Binding checks as a sign-in.
   registerHandle('operator:restore', async () => {
     if (operatorAuth.isAuthorized()) return { restored: true };
+    const startedAt = Date.now(); let authorizedFrom = null;
+    const timed = (outcome, result) => { stationLog({ event: 'session_restore_timing', outcome, keyringMs: remembered.timing?.keyringMs ?? null, refreshMs: remembered.timing?.refreshMs ?? null, authorizationMs: authorizedFrom ? Date.now() - authorizedFrom : null, totalMs: Date.now() - startedAt }); return result; };
     let session;
-    try { session = await remembered.restore(); } catch (error) { return { restored: false, error: error.message }; }
+    try { session = await remembered.restore(); } catch (error) { return timed(error.message, { restored: false, error: error.message }); }
     if (!session) return { restored: false };
+    authorizedFrom = Date.now();
     try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
     try {
       await operatorAuth.adopt(session);
     } catch (error) {
       if (/organization_not_configured|wrong_organization_or_inactive/.test(error.message)) {
-        try { await setupApi.adopt(session); return { restored: true, setupRequired: true }; } catch (refused) { if (refused.message === 'setup_access_denied') remembered.clear(); return { restored: false, error: refused.message }; }
+        try { await setupApi.adopt({ ...session, permissions: operatorAuth.permissions }); return timed('setup_required', { restored: true, setupRequired: true }); }
+        catch (refused) { if (refused.message === 'setup_access_denied') remembered.clear(); return timed(refused.message, { restored: false, error: refused.message }); }
       }
-      return { restored: false, error: error.message };
+      return timed(error.message, { restored: false, error: error.message });
     }
-    try { await setupApi.adopt(operatorAuth.handover()); } catch { /* Robot Setup asks the server again when it is opened */ }
-    return { restored: true };
+    try { await setupApi.adopt({ ...operatorAuth.handover(), permissions: operatorAuth.permissions }); } catch { /* Robot Setup asks the server again when it is opened */ }
+    return timed('restored', { restored: true });
   });
   registerHandle('app:quit', () => app.quit());   // closing is not signing out: a remembered session stays
   registerHandle('operator:logout', async () => { remembered.clear(); setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
@@ -705,8 +709,8 @@ app.whenReady().then(() => {
     await operatorAuth.assertAuthorized();
     const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
     try {
-      const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-1000);
-      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"'));   // other events never push runs out
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
@@ -902,6 +906,7 @@ app.whenReady().then(() => {
   mainWindow = new BrowserWindow({
     width: 1320, height: 860, minWidth: 980, minHeight: 680,
     title: windowTitle(buildInfo),
+    backgroundColor: '#0c1011',   // same as the page: no white flash while it loads
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true
