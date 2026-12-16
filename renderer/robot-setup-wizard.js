@@ -65,7 +65,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
   const s = { screen: 'form', email: '', password: '', account: null, resources: [], organizationId: '', robotId: '', run: null, outcome: null, confirm: { suspendOld: false, acknowledgeSessions: false },
     error: '', busy: false, open: true, diagnostics: null, diagOpen: false, manual: false, tech: false,
-    station: null, stationLoading: false, code: '', codeMissing: false, connecting: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
+    station: null, stationLoading: false, code: '', codeMissing: false, enabling: false, physicalError: '', connecting: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
   const page = h('div', { class: 'setup-page rw-page' });
   root.replaceChildren(page);
   let timer = null;
@@ -138,7 +138,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   }
 
   async function begin() {
-    s.outcome = null; s.notice = ''; s.codeMissing = false; s.confirm = s.confirm || { suspendOld: false, acknowledgeSessions: false };
+    s.outcome = null; s.notice = ''; s.codeMissing = false; s.physicalError = ''; s.confirm = s.confirm || { suspendOld: false, acknowledgeSessions: false };
     const enrollmentCode = s.code.trim();
     s.run = await api.autoStart({ organizationId: s.organizationId, robotId: s.robotId, ...s.confirm, ...(enrollmentCode ? { enrollmentCode } : {}) });
     s.screen = 'running'; render(); poll();
@@ -153,7 +153,6 @@ export function robotSetupView({ h, bridge, root, onClose }) {
           stopPolling(); s.outcome = s.run.outcome; if (['enrollment_code_required', 'enrollment_code_invalid', 'device_permission_required'].includes(s.outcome?.code)) s.needCode = true;
           s.screen = s.outcome.state === 'success' ? 'success' : s.outcome.state === 'needs_confirmation' ? 'confirm' : s.outcome.state === 'cancelled' ? 'form' : 'failed';
           if (s.outcome.state === 'cancelled') s.error = reasonText('cancelled');
-          if (s.screen === 'success') api.logout().catch(() => {});      // the setup account is only needed for configuration
           if (s.outcome.state === 'success') s.code = '';       // a one-time code is never kept
           if (s.diagOpen) await loadDiagnostics();
           s.station = null;
@@ -276,15 +275,30 @@ export function robotSetupView({ h, bridge, root, onClose }) {
     return running.node;
   }
 
+  /** Same call and same main-process checks as before (serial present, commissioning record, calibration, station idle); the click is the decision. */
+  async function enablePhysical() {
+    const m = s.outcome.summary;
+    if (s.enabling) return;
+    s.enabling = true; s.physicalError = ''; render();
+    try { await api.enablePhysical({ confirmSerial: m.serial, confirmed: true }); m.physicalEnabled = true; }
+    catch (error) {
+      const code = String(error?.message || error);
+      if (code.includes('physical_already_enabled')) m.physicalEnabled = true; else s.physicalError = cleanError(error);
+    }
+    s.enabling = false; render();
+  }
+
   function successScreen() {
     const m = s.outcome.summary, fact = (label, value, id, good) => h('div', { class: 'rw-row' }, h('dt', {}, label), h('dd', { 'data-id': id, class: good ? 'rw-good' : '' }, good ? checkMark(16) : '', value));
     return h('section', { class: 'rw-card rw-success', 'data-screen': 'success' },
       h('div', { class: 'rw-head rw-center' }, checkMark(76, 'rw-check rw-check-hero'), h('h2', { 'data-id': 'result-title' }, 'Robot Connected'),
         h('p', { class: 'setup-hint' }, s.outcome.reused ? 'Dùng lại Edge identity đã đăng ký cho robot này.' : 'Đã cấu hình và xác minh.')),
       h('dl', { class: 'rw-rows' }, fact('Trường', m.schoolName || m.organizationId, 'organization'), fact('Robot', `${m.robotName} · ${m.robotSerial || '—'}`, 'resource'),
-        fact('Edge', m.edgeStatus, 'edge', true), fact('Binding', 'Verified', 'configuration', true)),
-      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'open-dashboard', onclick: close }, 'Mở Operator Dashboard'),
-      h('p', { class: 'setup-hint rw-center' }, m.physicalEnabled ? 'Chạy robot thật đang bật.' : 'Chạy robot thật vẫn TẮT cho tới khi được bật riêng.'));
+        fact('Edge', m.edgeStatus, 'edge', true), fact('Binding', 'Verified', 'configuration', true),
+        h('div', { class: 'rw-row' }, h('dt', {}, 'Chạy robot thật'), h('dd', { 'data-id': 'physical', class: m.physicalEnabled ? 'rw-good' : 'rw-off' }, m.physicalEnabled ? 'BẬT' : 'TẮT'))),
+      m.physicalEnabled ? '' : h('button', { type: 'button', class: 'danger-action rw-submit', 'data-id': 'enable-physical', disabled: s.enabling, onclick: enablePhysical }, 'Bật chạy robot thật'),
+      s.physicalError ? h('div', { class: 'setup-alert', role: 'alert', 'data-id': 'physical-error' }, s.physicalError) : '',
+      h('button', { type: 'button', class: 'primary rw-submit', 'data-id': 'open-dashboard', onclick: close }, 'Mở Operator Dashboard'));
   }
 
   function failedScreen() {

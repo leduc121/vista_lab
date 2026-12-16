@@ -2031,3 +2031,4 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .rw-row dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }
 .rw-actions-row { justify-content: center; }
 .vista-loading[hidden] { display: none; }
+.rw-off { color: var(--faint); }
