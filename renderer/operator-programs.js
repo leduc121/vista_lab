@@ -1,5 +1,6 @@
 // Operator screens: station overview, Approved Programs, and the Physical Execution view with the SO-101 Digital Twin.
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
+import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
 import { listProblem, preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
 import { dataSource, executionState, jointRows, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
@@ -56,6 +57,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   const page = h('div', { class: 'sheet-container op-page approved-programs' });
   sheet.replaceChildren(page);
 
+  const spinner = h('div', { class: 'op-empty', 'data-testid': 'program-state-loading' }, loadingView('Đang tải danh sách…'));
   const load = async () => {
     loading = true; problem = null; note = ''; renderList();
     try { programs = await bridge.programList(); loadedAt = Date.now(); }
@@ -127,7 +129,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     const shown = programs.filter(matches);
     countLine.textContent = programs.length ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
-    programHost.replaceChildren(listState(shown));
+    const next = listState(shown);
+    if (!(next === spinner && spinner.parentNode === programHost)) programHost.replaceChildren(next);
   }
   function listState(shown) {
     const empty = (key, ...kids) => h('div', { class: 'op-empty', 'data-testid': `program-state-${key}` }, ...kids);
@@ -136,11 +139,13 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     if (statusKnown && !state.enabled) return empty('not-configured', 'Máy này chưa được cấu hình để chạy chương trình đã duyệt. Mở Robot Setup để cấu hình.');
     if (problem) return h('div', { class: 'op-empty', role: 'alert', 'data-testid': 'program-state-error' }, h('strong', {}, problem.kind), h('p', {}, problem.text), h('p', { class: 'faint' }, `Mã: ${problem.code}`),
       h('button', { class: 'primary', disabled: loading || !state.enabled, onclick: load }, 'Thử lại'));
-    if (loading || !loadedAt) return empty('loading', 'Đang tải danh sách…');
+    if (loading || !loadedAt) return spinner;
     return empty('empty', `Chưa có chương trình nào chờ chạy (kiểm tra lúc ${new Date(loadedAt).toLocaleTimeString('vi-VN')}). Sau khi Instructor duyệt một bài nộp, bấm Tải lại danh sách.`);
   }
   function renderList() {
     if (disposed || execution) return;
+    // re-attaching the list would restart its spinner: while loading keeps showing, only the list itself is repainted
+    if (spinner.isConnected && loading) return paintPrograms();
     page.replaceChildren(
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),

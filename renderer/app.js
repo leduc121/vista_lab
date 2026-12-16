@@ -5,6 +5,7 @@ import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
 import { robotSetupView } from './robot-setup-wizard.js';
+import { loading as loadingView } from './loader.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -707,7 +708,7 @@ async function dashboardView() {
   if (!sheetEl) return;
   sheetEl.replaceChildren(h('div', { class: 'sheet-container' },
     h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'Tổng quan trạm'), h('p', { class: 'view-subline' }, 'Trạng thái được đọc từ runtime cục bộ và phiên Education API hiện tại.'))),
-    h('div', { class: 'loading-bar', role: 'status', 'aria-label': 'Đang kiểm tra trạng thái trạm' })));
+    loadingView('Đang kiểm tra trạng thái trạm…')));
   let cloud = { state: 'UNKNOWN', detail: 'Đang kiểm tra phiên Education API…' };
   let runtime = null;
   let runtimeError = '';
@@ -1345,7 +1346,7 @@ async function robotStationView() {
 }
 
 async function setupWizardView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Thiết lập Edge & SO-101'), h('p', {}, 'Đang kiểm tra runtime cục bộ…')));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Thiết lập Edge & SO-101'), loadingView('Đang kiểm tra runtime cục bộ…')));
   const rows = h('div', { class: 'setup-grid', 'aria-live': 'polite' });
   let diagnostics = null;
   let ports = [];
@@ -1438,7 +1439,7 @@ async function setupWizardView() {
 }
 
 async function settingsView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Cài đặt'), h('p', { class: 'faint' }, 'Đang đọc cấu hình Desktop…')));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Cài đặt'), loadingView('Đang đọc cấu hình Desktop…')));
   try {
     const cfg = await bridge.getCfg();
     let iot = await bridge.iotProvisioningStatus();
@@ -1626,8 +1627,7 @@ async function labsView(silent) {
     sheetEl.replaceChildren(
       h('div', { class: 'sheet-container' },
         h('h1', {}, `Xin chào, ${user.name || 'Học sinh'}`),
-        h('div', { class: 'loading-bar', style: 'margin-top: 20px;' }),
-        h('div', { class: 'loading-bar' })
+        loadingView('Đang tải dữ liệu…')
       )
     );
   }
@@ -2060,7 +2060,7 @@ async function twinWorkspaceView() {
 }
 
 async function recordsView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Recordings & Evidence'), h('div', { class: 'loading-bar' })));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Recordings & Evidence'), loadingView('Đang tải bản ghi…')));
   let episodes = [], experiments = [], selectedEpisode = null, frames = [], replayViewer = null, replayHost = h('div', { class: 'twin-canvas replay-canvas' });
   try { [episodes, experiments] = await Promise.all([bridge.recordingList(), call('history')]); }
   catch (error) { episodes = await bridge.recordingList().catch(() => []); }
@@ -2114,7 +2114,7 @@ async function historyView() {
   sheetEl.replaceChildren(
     h('div', { class: 'sheet-container' },
       h('h1', {}, 'Lịch sử thực nghiệm'),
-      h('div', { class: 'loading-bar', style: 'margin-top: 20px;' })
+      loadingView('Đang tải lịch sử…')
     )
   );
   try {

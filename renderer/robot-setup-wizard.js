@@ -1,6 +1,7 @@
 // Robot Setup, one click. Display and the setup:* calls only: the whole configuration (hardware, school, Resource, Edge identity, binding, verification) is run and
 // checked by the main process (robot-setup-auto.js) with the existing Robot Setup contracts. Nothing here opens the robot, moves it or keeps the password.
 import { robotSetupManualView, setupError } from './robot-setup.js';
+import { swirl } from './loader.js';
 
 const STEP_HELP = {
   hardware: 'Cắm SO-101 Follower bằng USB rồi bấm Thử lại. Nếu vẫn không thấy, kiểm tra cáp và nguồn của robot.',
@@ -55,9 +56,6 @@ const shownSteps = (steps) => SHOWN_STEPS.map(([label, ids]) => {
 });
 
 const svg = (tag, attrs, ...kids) => { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v); el.append(...kids); return el; };
-/** "Swirling" loader (after loading-ui.com), drawn here: the renderer has no React. */
-const swirl = (size) => svg('svg', { viewBox: '0 0 800 800', width: size, height: size, class: 'rw-swirl', 'aria-hidden': 'true' },
-  svg('circle', { cx: 400, cy: 400, r: 200, fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-width': size < 40 ? 90 : 50 }));
 const checkMark = (size, cls = 'rw-check') => svg('svg', { viewBox: '0 0 24 24', width: size, height: size, class: cls, 'aria-hidden': 'true' },
   svg('circle', { cx: 12, cy: 12, r: 11, class: 'rw-check-bg' }), svg('path', { d: 'M7 12.5l3.2 3.2L17 9', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
 
@@ -67,7 +65,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   const api = bridge.setup;
   const s = { screen: 'form', email: '', password: '', account: null, resources: [], organizationId: '', robotId: '', run: null, outcome: null, confirm: { suspendOld: false, acknowledgeSessions: false },
     error: '', busy: false, open: true, diagnostics: null, diagOpen: false, manual: false, tech: false,
-    station: null, stationLoading: false, code: '', codeMissing: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
+    station: null, stationLoading: false, code: '', codeMissing: false, connecting: false, canManage: false, unbind: false, unbinding: false, resuming: false, notice: '' };
   const page = h('div', { class: 'setup-page rw-page' });
   root.replaceChildren(page);
   let timer = null;
@@ -117,7 +115,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   /** The single button: sign in when needed, pick the Resource when it is unambiguous, then run. */
   async function connect() {
     if (s.busy) return;
-    s.busy = true; s.error = ''; render();
+    s.busy = true; s.connecting = true; s.error = ''; render();
     try {
       await ensureLogin();
       const prepared = await api.autoPrepare();
@@ -128,15 +126,15 @@ export function robotSetupView({ h, bridge, root, onClose }) {
         const only = prepared.selected;
         if (only) { s.organizationId = only.organizationId; s.robotId = only.robotId; } else { s.organizationId = ''; s.robotId = ''; }
       }
-      if (!selected()) { s.busy = false; render(); return; }          // several Resources: the person chooses, nothing is guessed
+      if (!selected()) { s.busy = false; s.connecting = false; render(); return; }          // several Resources: the person chooses, nothing is guessed
       if (!s.station || s.stationLoading) await loadStation();
       if (needsCode()) {                                               // signed in, but nothing is started without the code
-        s.codeMissing = true; s.error = reasonText('enrollment_code_required'); s.busy = false; render();
+        s.codeMissing = true; s.error = reasonText('enrollment_code_required'); s.busy = false; s.connecting = false; render();
         page.querySelector('[data-id="code"]')?.focus(); return;
       }
       await begin();
     } catch (error) { s.error = reasonText(String(error?.message || error).replace(/^Error invoking remote method '[^']*': (Error: )?/, '')); s.account = (await api.status().then((x) => x.account.signedIn ? x.account.email : null).catch(() => null)); }
-    s.busy = false; render();
+    s.busy = false; s.connecting = false; render();
   }
 
   async function begin() {
@@ -168,11 +166,23 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   const button = (label, onclick, { primary = false, danger = false, disabled = false, id } = {}) =>
     h('button', { type: 'button', class: primary ? 'primary' : danger ? 'danger-action' : 'ghost', onclick, disabled: disabled || s.busy, 'data-id': id }, label);
 
+  /** Every mark (ring, spinner, check, cross) exists from the start; `data-state` only chooses which one is visible, so nothing is re-created. */
   function stepList(steps) {
-    const MARK = { ok: () => checkMark(20), running: () => swirl(22), fail: () => '✕', blocked: () => '!', warn: () => '!', pending: () => '' };
-    return h('ol', { class: 'rw-steps', 'data-id': 'steps' }, shownSteps(steps).map((x) => h('li', { class: `rw-step rw-${x.state}`, 'data-step': x.id, 'data-state': x.state },
-      h('span', { class: 'rw-mark', 'aria-hidden': 'true' }, MARK[x.state]()), h('span', { class: 'rw-label' }, x.label),
-      x.detail ? h('span', { class: 'rw-detail' }, reasonText(x.detail.replace(/^preflight_failed:.*/, 'preflight_failed'))) : '')));
+    const items = shownSteps(steps).map((x) => {
+      const label = h('span', { class: 'rw-label' }, x.label), detail = h('span', { class: 'rw-detail' });
+      return h('li', { 'data-step': x.id }, h('span', { class: 'rw-mark', 'aria-hidden': 'true' }, h('i', { class: 'rw-ring' }), swirl(22), checkMark(20), h('b', { class: 'rw-cross' }, '!')), label, detail);
+    });
+    const list = h('ol', { class: 'rw-steps', 'data-id': 'steps' }, items);
+    paintSteps(list, steps);
+    return list;
+  }
+  function paintSteps(list, steps) {
+    shownSteps(steps).forEach((x, i) => {
+      const li = list.children[i], name = `rw-step rw-${x.state}`;
+      if (li.className !== name) { li.className = name; li.setAttribute('data-state', x.state); }
+      const text = x.detail ? reasonText(x.detail.replace(/^preflight_failed:.*/, 'preflight_failed')) : '';
+      if (li.lastChild.textContent !== text) li.lastChild.textContent = text;
+    });
   }
 
   const STATE_BADGE = { valid: ['ok', 'Hợp lệ'], invalid: ['bad', 'Không còn hợp lệ'], unverified: ['warn', 'Chưa xác minh (không liên lạc được máy chủ)'], not_bound: ['warn', 'Chưa gắn robot'], not_configured: ['warn', 'Chưa cấu hình'], error: ['warn', 'Không đọc được'] };
@@ -245,14 +255,25 @@ export function robotSetupView({ h, bridge, root, onClose }) {
       h('p', { class: 'setup-hint rw-center' }, 'Mật khẩu không được lưu. Thiết lập không làm robot chuyển động.'));
   }
 
-  function runningScreen() {
+  /** Built once per run; every progress update only patches text and states, so the spinner keeps turning. */
+  let running = null;
+  function paintRunning() {
     const steps = shownSteps(s.run?.steps || []), done = steps.filter((x) => x.state === 'ok').length, current = steps.find((x) => x.state === 'running');
-    return h('section', { class: 'rw-card', 'data-screen': 'running' },
-      h('div', { class: 'rw-head rw-center' }, h('div', { class: 'rw-loader', role: 'status', 'aria-label': 'Đang xử lý' }, swirl(72)),
-        h('h2', {}, current ? current.label : 'Đang cấu hình…'), h('p', { class: 'setup-hint', 'aria-live': 'polite' }, `Hoàn tất ${done}/${steps.length} bước`)),
-      stepList(s.run.steps),
-      h('div', { class: 'setup-row rw-actions-row' }, button('Hủy', async () => { const r = await api.autoCancel(); if (!r.cancelled) s.error = r.reason === 'applying' ? 'Đang ghi cấu hình: bước này tự hoàn tất hoặc tự khôi phục, không hủy giữa chừng.' : ''; render(); }, { id: 'cancel', disabled: !s.run.cancellable })),
-      s.error ? h('div', { class: 'setup-note' }, s.error) : '');
+    const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    set(running.title, current ? current.label : done === steps.length ? 'Đang hoàn tất…' : 'Đang cấu hình…');
+    set(running.count, `Hoàn tất ${done}/${steps.length} bước`);
+    paintSteps(running.list, s.run.steps);
+    running.cancel.disabled = !s.run.cancellable;
+    set(running.note, s.error || ''); running.note.hidden = !s.error;
+  }
+  function runningScreen() {
+    running = { title: h('h2', {}), count: h('p', { class: 'setup-hint', 'aria-live': 'polite' }), list: stepList(s.run.steps), note: h('div', { class: 'setup-note' }),
+      cancel: h('button', { type: 'button', class: 'ghost', 'data-id': 'cancel', onclick: async () => { const r = await api.autoCancel(); if (!r.cancelled) s.error = r.reason === 'applying' ? 'Đang ghi cấu hình: bước này tự hoàn tất hoặc tự khôi phục, không hủy giữa chừng.' : ''; render(); } }, 'Hủy') };
+    running.node = h('section', { class: 'rw-card', 'data-screen': 'running' },
+      h('div', { class: 'rw-head rw-center' }, h('div', { class: 'rw-loader', role: 'status', 'aria-label': 'Đang xử lý' }, swirl(72)), running.title, running.count),
+      running.list, h('div', { class: 'setup-row rw-actions-row' }, running.cancel), running.note);
+    paintRunning();
+    return running.node;
   }
 
   function successScreen() {
@@ -308,6 +329,9 @@ export function robotSetupView({ h, bridge, root, onClose }) {
   function render() {
     if (!s.open) return;
     if (s.manual) return;
+    // Updates while something is loading must not rebuild the page: that would restart the spinner.
+    if (s.screen === 'running' && running?.node.isConnected) return paintRunning();
+    if (s.screen === 'form' && s.connecting && page.querySelector('[data-id="connect"] .rw-swirl')) return;
     const top = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Thiết lập robot'), h('p', { class: 'view-subline' }, 'Gắn SO-101 của máy này với robot của trường.')),
       button('Đóng', close, { id: 'close', disabled: s.screen === 'running' }));
     const body = { form: formScreen, running: runningScreen, success: successScreen, failed: failedScreen, confirm: confirmScreen }[s.screen]();
