@@ -47,8 +47,8 @@ function normalizeSchoolModel(row) {
 }
 
 class OperatorAuth {
-  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, log = () => {} }) {
-    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, log });
+  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, onSession = () => {}, onRefreshRejected = () => {}, log = () => {} }) {
+    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, onSession, onRefreshRejected, log });
     this.session = null;       // { token, refreshToken, expiresAt } — memory only; the refresh token is never logged, persisted or returned by status()
     this._refreshing = null;
     this.verified = null;      // { at, ok, reason, organizationId, scope }
@@ -87,6 +87,7 @@ class OperatorAuth {
 
   async _accept(session) {
     this.session = session;
+    this.onSession({ ...session });
     await this.verify(true);
     if (!this.verified?.ok) { const reason = this.verified?.reason || 'denied'; this._revoke(reason); throw new Error(`operator_access_denied:${reason}`); }
     this.timer = setInterval(() => { this.verify(true).catch(() => {}); }, this.recheckMs); this.timer.unref?.();
@@ -105,11 +106,13 @@ class OperatorAuth {
         const url = `${trustedBase(cfg.supabaseUrl, '', 'VISTA_SUPABASE_URL')}/auth/v1/token?grant_type=refresh_token`;
         const r = await this.fetchImpl(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', apikey: cfg.supabaseAnonKey }, body: JSON.stringify({ refresh_token: sess.refreshToken }), signal: AbortSignal.timeout(8000) });
         const data = await r.json().catch(() => ({}));
+        if ([400, 401, 403].includes(r.status)) this.onRefreshRejected();
         if (!r.ok || typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string') throw new Error('refresh_denied');
         if (this.session !== sess) return false; // logged out / re-logged in while refreshing: drop the result
         const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
         if (!(expiresAt > this.now())) throw new Error('refresh_invalid_expiry');
         this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt, email: sess.email };
+        this.onSession({ ...this.session });
         this.log({ event: 'operator_token_refreshed' });
         return true;
       } catch {

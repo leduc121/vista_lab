@@ -456,6 +456,22 @@ function loginRobotArt() {
   return holder;
 }
 
+/** Where a valid sign-in (typed or restored) lands: dashboard with a good Binding, Robot Setup otherwise. */
+async function enterStation(signedIn) {
+  const station = signedIn?.setupRequired ? null : await bridge.setup.autoStation().catch(() => null);
+  if (signedIn?.setupRequired || ['invalid', 'not_bound'].includes(station?.state)) openRobotSetup(() => operatorLoginView());
+  else operatorShell();
+}
+
+async function operatorBoot() {
+  root.replaceChildren(h('p', { role: 'status', style: 'padding: 24px;' }, 'Đang khôi phục phiên đăng nhập…'));
+  const restored = await bridge.operatorRestore?.().catch(() => null);
+  if (restored?.restored) return enterStation(restored);
+  operatorLoginView(restored?.error === 'session_restore_unavailable' || /verification_unavailable|server_unreachable/.test(restored?.error || '')
+    ? 'Chưa kết nối được máy chủ nên chưa khôi phục được phiên đã lưu. Kiểm tra mạng rồi mở lại app.'
+    : restored?.error ? 'Phiên đã lưu không còn quyền truy cập. Đăng nhập lại.' : undefined);
+}
+
 function operatorLoginView(message) {
   clearTimers(); disposeLoginTwin();
   user = null;
@@ -463,6 +479,9 @@ function operatorLoginView(message) {
   const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
   const err = h('div', { class: 'err', role: 'alert' }, message || '');
   const btn = h('button', { style: 'width: 100%; margin-top: 16px;' }, 'Đăng nhập Operator');
+  const remember = h('input', { type: 'checkbox', 'data-id': 'remember' });
+  const keyringNote = h('div', { class: 'faint', style: 'display:none;' }, 'Máy này chưa có keyring an toàn nên không thể lưu phiên.');
+  bridge.getCfg?.().then((c) => { if (c?.persistentSession === false) { remember.disabled = true; keyringNote.style.display = ''; } }).catch(() => {});
   const REASONS = {
     operator_login_denied: 'Email hoặc mật khẩu không đúng.',
     operator_auth_not_configured: 'Desktop chưa cấu hình Supabase (VISTA_SUPABASE_URL / VISTA_SUPABASE_ANON_KEY).',
@@ -475,12 +494,9 @@ function operatorLoginView(message) {
   const go = async () => {
     err.textContent = ''; btn.disabled = true; btn.textContent = 'Đang xác thực…';
     try {
-      const signedIn = await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value });
+      const signedIn = await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value, remember: remember.checked });
       fPass.value = '';
-      // a valid binding goes to the dashboard; a station that is not bound, or whose binding the server refuses, goes to Robot Setup
-      const station = signedIn?.setupRequired ? null : await bridge.setup.autoStation().catch(() => null);
-      if (signedIn?.setupRequired || ['invalid', 'not_bound'].includes(station?.state)) openRobotSetup(() => operatorLoginView());
-      else operatorShell();
+      await enterStation(signedIn);
     } catch (e) {
       const raw = String(e?.message || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
       err.textContent = REASONS[raw] || `Truy cập bị từ chối (${raw || 'lỗi không xác định'}).`;
@@ -499,6 +515,7 @@ function operatorLoginView(message) {
       h('div', { class: 'subtitle' }, 'Tài khoản nhân sự (Supabase Auth). Không cần đăng nhập học sinh.'),
       h('label', { class: 'f-label' }, 'Email'), fEmail,
       h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
+      h('label', { class: 'check-label', style: 'margin-top: 10px;' }, remember, 'Duy trì đăng nhập'), keyringNote,
       err, btn,
       ))));
   fEmail.focus();
@@ -581,7 +598,8 @@ function operatorShell() {
       stop.el,
       h('div', { class: 'sidebar-profile' },
         h('div', { class: 'profile-info' }, h('div', { class: 'profile-name' }, 'Người vận hành'), state),
-        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Thoát'))),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Đăng xuất'),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: () => { bridge.quitApp?.(); } }, 'Thoát'))),
     sheetEl));
   function go(key) {
     clearTimers();
@@ -2292,4 +2310,4 @@ window.addEventListener('vista:temporary-password-expired', async () => {
 window.addEventListener('vista:session-expired', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
 window.addEventListener('vista:session-rotated', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
 window.addEventListener('vista:password-change-required', () => operatorLoginView('Student workflows are disabled in Operator Desktop.'));
-operatorLoginView();
+operatorBoot();

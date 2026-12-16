@@ -8,6 +8,7 @@ const { promisify } = require('node:util');
 const { Readable } = require('node:stream');
 const { createClient } = require('./api');
 const { secureStorageAvailable: storageAvailable } = require('./session-security');
+const { RememberedSession } = require('./remembered-session');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { VlaDemo } = require('./vla-demo');
@@ -88,6 +89,9 @@ const loadConfig = () => {
 let config;
 let client;
 let mainWindow;
+// Chromium only picks a keyring on desktops it recognises (not Hyprland, Sway, …): ask for the Secret Service there. Without one it stays
+// "basic_text", which this app refuses to use. KDE keeps its own detection (kwallet).
+if (process.platform === 'linux' && !app.commandLine.hasSwitch('password-store') && !/kde/i.test(process.env.XDG_CURRENT_DESKTOP || '')) app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 const assignmentDeepLinks = createAssignmentDeepLinkQueue((assignmentId) => {
@@ -500,12 +504,18 @@ app.whenReady().then(() => {
   registerHandle('vla:cancel', async () => { await requireOperator(); return vla.cancel(); });
   app.on('before-quit', () => vla.cancel());
   // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
+  const remembered = new RememberedSession({ file: path.join(app.getPath('userData'), 'operator-session.enc'), safeStorage, available: secureStorageAvailable, getConfig: () => config });
   const operatorAuth = new OperatorAuth({
     getConfig: () => config,
+    onSession: (session) => remembered.update(session),
+    onRefreshRejected: () => remembered.clear(),
     getOrganizationId: () => { try { return loadStationPair().operatorOrganizationId; } catch { return null; } },
     getAllowedRoles: () => { try { return loadStationPair().operatorRoleCodes || undefined; } catch { return undefined; } },
     log: stationLog,
-    onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
+    onRevoked: (reason) => {
+      if (['token_rejected', 'missing_robot_control', 'role_not_operator'].includes(reason)) remembered.clear();   // access was withdrawn
+      try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {});
+    }
   });
   robotStation = new RobotControlStation({
     operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
@@ -584,6 +594,7 @@ app.whenReady().then(() => {
     // an Operator never inherits (or leaves behind) a Student session
     try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
     setupApi?.logout();
+    remembered.clear(); remembered.enabled = credentials?.remember === true;
     let result;
     try {
       result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
@@ -592,15 +603,35 @@ app.whenReady().then(() => {
     } catch (error) {
       // A station that is not bound, or is bound to another school, is not a reason to refuse the sign-in: staff with robot.control continue to
       // Robot Setup (students and other roles were already refused above). Operator functions stay locked until the station matches the account.
-      if (!/operator_access_denied:(organization_not_configured|wrong_organization_or_inactive)/.test(error.message)) throw error;
-      await setupApi.login({ email: credentials?.email, password: credentials?.password });
+      if (!/operator_access_denied:(organization_not_configured|wrong_organization_or_inactive)/.test(error.message)) { remembered.clear(); throw error; }
+      try { await setupApi.login({ email: credentials?.email, password: credentials?.password }); } catch (refused) { remembered.clear(); throw refused; }
+      remembered.update(setupApi.handover());
       return { ...operatorAuth.status(), setupRequired: true };
     }
     // Import torch/LeLab while the Operator is still walking to the Station page. Starting the service opens no serial port and grants no motor permission.
     if (operatorAuth.isAuthorized()) robotStation.start().catch(() => { /* the Station page shows the state and Start retries */ });
     return result;
   });
-  registerHandle('operator:logout', async () => { setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  // Start-up with "Duy trì đăng nhập": fresh tokens, then the same school, role, robot.control and (in the renderer) Binding checks as a sign-in.
+  registerHandle('operator:restore', async () => {
+    if (operatorAuth.isAuthorized()) return { restored: true };
+    let session;
+    try { session = await remembered.restore(); } catch (error) { return { restored: false, error: error.message }; }
+    if (!session) return { restored: false };
+    try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
+    try {
+      await operatorAuth.adopt(session);
+    } catch (error) {
+      if (/organization_not_configured|wrong_organization_or_inactive/.test(error.message)) {
+        try { await setupApi.adopt(session); return { restored: true, setupRequired: true }; } catch (refused) { if (refused.message === 'setup_access_denied') remembered.clear(); return { restored: false, error: refused.message }; }
+      }
+      return { restored: false, error: error.message };
+    }
+    try { await setupApi.adopt(operatorAuth.handover()); } catch { /* Robot Setup asks the server again when it is opened */ }
+    return { restored: true };
+  });
+  registerHandle('app:quit', () => app.quit());   // closing is not signing out: a remembered session stays
+  registerHandle('operator:logout', async () => { remembered.clear(); setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('operator:models', async () => { await operatorAuth.assertAuthorized(); return operatorAuth.getModelCatalogue(); });
   registerHandle('lelab:start', async (confirmed) => {

@@ -27,9 +27,9 @@ const OPERATOR = ['edge:connect', 'edge:calibration-start', 'edge:calibration-co
 const OPERATOR_STOPS = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect'];
 const EMERGENCY_OPEN = ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout', ...OPERATOR_STOPS];
 const STOP_LOCAL_SESSION = ['iot:runtime-disconnect'];   // MQTT only, not a robot stop: unchanged
-const OPERATOR_SESSION_CHECK = ['lelab:bounds', 'operator:login'];   // own check inside the handler
+const OPERATOR_SESSION_CHECK = ['lelab:bounds', 'operator:login', 'operator:restore'];   // own check inside the handler
 // Reading, simulation-only (MuJoCo / fake:// ports), Student LMS, local data, provisioning. None of them reaches a motor; see HARDWARE_CALLS below.
-const NO_MOTOR = ['cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge:ports', 'edge:joint-state', 'edge:calibration-status', 'edge:calibration-profiles', 'edge:teleop-status',
+const NO_MOTOR = ['app:quit', 'cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge:ports', 'edge:joint-state', 'edge:calibration-status', 'edge:calibration-profiles', 'edge:teleop-status',
   'edge:safety-status', 'edge:physical-status', 'edge:simulate', 'edge:cartesian-move', 'edge:cancel-simulation', 'edge:pause-simulation', 'edge:resume-simulation', 'simulation:select-model',
   'policy:list', 'policy:inspect', 'policy:import', 'policy:load', 'policy:unload', 'policy:stop', 'policy:run', 'operator:models', 'program:history', 'recording:list', 'recording:get', 'recording:start', 'recording:stop',
   'recording:cancel', 'recording:upload', 'onboarding:status', 'lelab:status', 'operator:status', 'program:status', 'program:recording', 'program:telemetry', 'provisioning:status',

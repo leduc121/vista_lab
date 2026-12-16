@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   operatorLogin: (credentials) => ipcRenderer.invoke('operator:login', credentials),
   operatorLogout: () => ipcRenderer.invoke('operator:logout'),
   operatorStatus: () => ipcRenderer.invoke('operator:status'),
+  operatorRestore: () => ipcRenderer.invoke('operator:restore'),
+  quitApp: () => ipcRenderer.invoke('app:quit'),
   operatorModels: () => ipcRenderer.invoke('operator:models'),
   onboardingStatus: () => ipcRenderer.invoke('onboarding:status'),
   onboardingSaveDevices: (req) => ipcRenderer.invoke('onboarding:save-devices', req),
