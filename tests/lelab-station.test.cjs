@@ -5,7 +5,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { classifyRequest, parsePairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, backupCalibrationFiles } = require('../lelab-policy');
+const { classifyRequest, parsePairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, backupCalibrationFiles, pinCalibration } = require('../lelab-policy');
 const { LeLabService } = require('../lelab-service');
 const { RobotControlStation } = require('../lelab-station');
 
@@ -55,9 +55,9 @@ test('teleoperation request: correct serials/hashes pass; swapped ports, legacy 
   assert.throws(() => validateTeleopRequest(goodBody, pair, { realpath: () => { throw new Error('x'); } }), /device_not_present/);
 });
 
-test('calibration request never targets the working calibration files and must use the configured serial', () => {
+test('calibration request may replace the working calibration file, and must use the configured serial', () => {
   const pair = parsePairConfig(rawPair());
-  assert.throws(() => validateCalibrationRequest({ device_type: 'teleop', port: '/dev/ttyACM0', config_file: 'vista_so101_leader_LEAD123456' }, pair, devices(goodMap)), /refusing_to_overwrite/);
+  assert.doesNotThrow(() => validateCalibrationRequest({ device_type: 'teleop', port: '/dev/ttyACM0', config_file: 'vista_so101_leader_LEAD123456' }, pair, devices(goodMap)));
   assert.equal(validateCalibrationRequest({ device_type: 'teleop', port: '/dev/ttyACM0', config_file: 'vista_so101_leader_LEAD123456_retry' }, pair, devices(goodMap)).newConfig, 'vista_so101_leader_LEAD123456_retry.json');
   assert.throws(() => validateCalibrationRequest({ device_type: 'robot', port: '/dev/ttyACM0', config_file: 'new_follower' }, pair, devices(goodMap)), /port_does_not_match_serial/);
 });
@@ -356,7 +356,8 @@ test('calibration backup: copies working JSON with SHA-256/role/serial, never ov
   assert.equal(fs.readFileSync(path.join(r.dir, manifest.files[0].name), 'utf8'), '{"working":true}');
   assert.equal(fs.readFileSync(path.join(calDir, manifest.files[0].name), 'utf8'), '{"working":true}', 'source untouched');
   assert.throws(() => backupCalibrationFiles({ role: 'follower', side, newConfig: 'x_new.json', backupRoot, now: () => when }), /calibration_backup_failed/, 'same-second backup never overwrites');
-  assert.throws(() => backupCalibrationFiles({ role: 'follower', side: { ...side, calibrationDir: path.join(root, 'nope') }, newConfig: 'x.json', backupRoot }), /calibration_backup_failed/);
+  // nothing on disk yet is not a reason to refuse a calibration
+  assert.deepEqual(backupCalibrationFiles({ role: 'follower', side: { ...side, calibrationDir: path.join(root, 'nope') }, newConfig: 'x.json', backupRoot }).files, []);
   assert.throws(() => backupCalibrationFiles({ role: 'follower', side, newConfig: 'x.json', backupRoot: null }), /calibration_backup_dir_missing/);
 
   // station level: no backup dir configured, or a backup that throws -> Start Calibration refused, LeLab never called, no lease, arming kept
@@ -421,4 +422,38 @@ test('packaging: every build path (CI workflows and npm dist scripts) builds the
   }
   const scripts = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts;
   for (const k of ['dist', 'dist:win', 'dist:mac']) assert.match(scripts[k], /build:lelab-ui.*electron-builder/, k);
+});
+
+test('recalibrating the working name: backed up, then the pair and commissioning record follow the new file; a cancel changes nothing and reports it', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'recal-'));
+  const dirs = { follower: path.join(root, 'robots', 'so_follower'), leader: path.join(root, 'teleoperators', 'so_leader') };
+  const cal = (max) => JSON.stringify(Object.fromEntries(['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'].map((j, i) => [j, { id: i + 1, drive_mode: 0, homing_offset: 1, range_min: 100, range_max: max }])));
+  const sha = (file) => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
+  const followerFile = path.join(dirs.follower, 'arm_f.json'), leaderFile = path.join(dirs.leader, 'arm_l.json');
+  fs.writeFileSync(followerFile, cal(3000)); fs.writeFileSync(leaderFile, cal(3000));
+  const oldSha = sha(followerFile);
+  const pairFile = path.join(root, 'so101-pair.json'), executionFile = path.join(root, 'execution.json'), recordFile = path.join(root, 'commissioning.json');
+  fs.writeFileSync(pairFile, JSON.stringify({ schema: 'vista.so101.pair.v1', leader: { usbSerial: 'LEAD123456', acceptedConfigNames: ['arm_l'], calibrationDir: dirs.leader, calibrationSha256: sha(leaderFile) },
+    follower: { usbSerial: 'FOLL123456', acceptedConfigNames: ['arm_f'], calibrationDir: dirs.follower, calibrationSha256: oldSha } }));
+  fs.writeFileSync(executionFile, JSON.stringify({ commissioning: recordFile }));
+  fs.writeFileSync(recordFile, JSON.stringify({ followerSerial: 'FOLL123456', calibrationFile: followerFile, calibrationSha256: oldSha }));
+  const state = { active: false };
+  const station = new RobotControlStation({ service: { state: 'RUNNING', status: () => ({}), target: () => null }, loadPair: () => parsePairConfig(JSON.parse(fs.readFileSync(pairFile, 'utf8'))), portHolders: () => [], pollMs: 600000,
+    deviceDeps: devices(goodMap), requireArming: false, operatorValid: () => true, call: async () => ({ json: { calibration_active: state.active } }),
+    calibrationBackupDir: path.join(root, 'backups'), calibrationProfile: { files: () => [pairFile, recordFile], pin: ({ role, name }) => pinCalibration({ pairFile, executionFile, role, name }) } });
+  const body = { device_type: 'robot', port: '/dev/ttyACM1', config_file: 'arm_f' };
+  // cancelled: LeLab never writes the file
+  await station._gate('calibration', body); station._releaseLeLab();
+  assert.equal(station.status().lastCalibration.ok, false); assert.equal(sha(followerFile), oldSha);
+  assert.equal(JSON.parse(fs.readFileSync(recordFile)).calibrationSha256, oldSha);
+  await new Promise((r) => setTimeout(r, 5));
+  // success
+  await station._gate('calibration', body); fs.writeFileSync(followerFile, cal(3500)); station._releaseLeLab();
+  const done = station.status().lastCalibration;
+  assert.equal(done.ok, true, done.reason);
+  assert.equal(sha(path.join(done.backupDir, 'arm_f.json')), oldSha, 'the replaced file is kept');
+  assert.ok(fs.existsSync(path.join(done.backupDir, 'profile_so101-pair.json')));
+  assert.equal(JSON.parse(fs.readFileSync(pairFile)).follower.calibrationSha256, sha(followerFile));
+  assert.equal(JSON.parse(fs.readFileSync(recordFile)).calibrationSha256, sha(followerFile));
 });

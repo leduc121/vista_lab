@@ -45,8 +45,6 @@ import Logo from "@/components/Logo";
 import VistaTopBar from "@/components/vista/VistaTopBar";
 import PortIdentityHint from "@/components/vista/PortIdentityHint";
 import { useVistaState } from "@/lib/vistaState";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Checkbox } from "@/components/ui/checkbox";
 import PortDetectionButton from "@/components/ui/PortDetectionButton";
 import PortDetectionModal from "@/components/ui/PortDetectionModal";
 import { useApi } from "@/contexts/ApiContext";
@@ -251,10 +249,7 @@ const Calibration = () => {
 
   // VISTA: Start Calibration needs an explicit checklist confirmation AND the Desktop operator permission (the gateway re-checks both).
   const vista = useVistaState();
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [ack, setAck] = useState({ identity: false, hardware: false, effect: false });
-  const handleStartCalibration = () => { setAck({ identity: false, hardware: false, effect: false }); setConfirmOpen(true); };
-  const doStartCalibration = async () => {
+  const handleStartCalibration = async () => {
     if (!robotName) {
       toast({
         title: "No robot selected",
@@ -727,7 +722,7 @@ const Calibration = () => {
                   </Button>
                 )}
                 {!calibrationStatus.calibration_active && !vista?.armed && (
-                  <p className="text-xs text-amber-400">Start is disabled until the operator grants one-time motor permission in the VISTA bar. Opening this page only reads the configuration.</p>
+                  <p className="text-xs text-amber-400">Start needs a signed-in VISTA operator. Opening this page only reads the configuration.</p>
                 )}
                 {!calibrationStatus.calibration_active &&
                   existingConfigs.length > 0 && (
@@ -1100,30 +1095,6 @@ const Calibration = () => {
           </Card>
         )}
       </div>
-
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <DialogContent className="bg-slate-900 border-slate-700 text-white">
-          <DialogHeader>
-            <DialogTitle>Start calibration — confirm</DialogTitle>
-            <DialogDescription className="text-slate-400">
-              Robot <b>{robotName}</b> · {deviceType === "robot" ? "Follower" : "Leader"} · port <code>{port}</code>. This writes a calibration file for this robot and moves/reads motors. Existing working calibration files are never overwritten by VISTA.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 text-sm">
-            <label className="flex gap-2 items-start"><Checkbox checked={ack.identity} onCheckedChange={(v) => setAck({ ...ack, identity: v === true })} />
-              <span>I confirm the robot identity and the port match: {vista && (deviceType === "robot" ? vista.follower : vista.leader)?.serial ? `USB ${(deviceType === "robot" ? vista.follower : vista.leader)!.serial} is ${(deviceType === "robot" ? vista.follower : vista.leader)!.device ?? "not connected"}` : "serial unknown"}.</span></label>
-            <label className="flex gap-2 items-start"><Checkbox checked={ack.hardware} onCheckedChange={(v) => setAck({ ...ack, hardware: v === true })} />
-              <span>The arm is powered, secured, can move freely, and someone is ready to cut motor power.</span></label>
-            <label className="flex gap-2 items-start"><Checkbox checked={ack.effect} onCheckedChange={(v) => setAck({ ...ack, effect: v === true })} />
-              <span>I understand this affects motor calibration. The new file will be named <code>{robotName}.json</code>; a refused request means a working file would have been overwritten.</span></label>
-            {!vista?.armed && <p className="text-amber-400 text-xs">Operator permission is not granted. Use the VISTA bar first.</p>}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" className="border-slate-600 text-slate-300" onClick={() => setConfirmOpen(false)}>Cancel</Button>
-            <Button className="bg-blue-600 hover:bg-blue-700" disabled={!(ack.identity && ack.hardware && ack.effect && vista?.armed)} onClick={() => { setConfirmOpen(false); doStartCalibration(); }}>Start Calibration</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <PortDetectionModal
         open={showPortDetection}

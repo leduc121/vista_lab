@@ -808,7 +808,7 @@ function so101OnboardingPanel(onChanged) {
       }
       kids.push(h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' },
         h('button', { class: 'primary', onclick: () => run(async () => { if (!pick.leader.value || !pick.follower.value) throw new Error('Chọn file hiệu chuẩn cho cả hai tay.'); if (!window.confirm('Ghim hiệu chuẩn đã chọn (SHA-256) cho cặp SO-101 này? Tên file không chứng minh nó thuộc đúng tay — hãy chắc chắn.')) return; await bridge.onboardingFinalize({ confirmed: true, leaderConfig: pick.leader.value, followerConfig: pick.follower.value }); }) }, 'Hoàn tất cấu hình'),
-        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → "Cho phép điều khiển motor" → dùng LeLab Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
+        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → nút bánh răng của robot → Start Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
     }
     if (ob.state === 'PAIR_READY') kids.push(h('div', { class: 'faint' }, 'Cặp SO-101 đã cấu hình và hiệu chuẩn đã được ghim; được nạp lại sau khi khởi động lại ứng dụng.'));
     if (msg) kids.push(h('div', { role: 'alert', style: 'color:#e57373' }, `Lỗi: ${msg}`));
@@ -845,21 +845,14 @@ async function robotControlStationView() {
     try { status = await bridge.lelabStop(); shown = false; mount.replaceChildren('Đã dừng.'); notice = 'Đã dừng LeLab và giải phóng cổng serial. Nếu teleoperation đang chạy, torque Follower đã tắt (arm có thể sụp xuống).'; } catch (error) { notice = `Lỗi khi dừng: ${error.message}`; }
     busy = false; await refresh();
   } }, 'Dừng & ngắt kết nối');
-  const armBtn = h('button', { class: 'danger-action', onclick: async () => {
-    if (busy) return;
-    if (!window.confirm('Cho phép BẮT ĐẦU điều khiển?\n\nBạn có 60 giây để bấm Start; phiên đang chạy không bị giới hạn thời gian và kết thúc khi bấm Stop hoặc có sự kiện dừng an toàn.\n\nFollower đi ngay tới tư thế Leader khi Start: đặt hai tay cùng tư thế, có người giám sát và sẵn sàng cắt nguồn motor Follower.')) return;
-    busy = true; render();
-    try { status = await bridge.lelabArm(true); notice = 'Đã cho phép bắt đầu một lần: bấm Start trong 60 giây. Phiên đang chạy không bị hết hạn.'; } catch (error) { notice = `Lỗi: ${error.message}`; }
-    busy = false; await refresh();
-  } }, 'Cho phép bắt đầu điều khiển');
   function render() {
     const svc = status?.service;
-    const armed = Boolean(status?.armed), owner = status?.hardware?.owner || 'NONE';
+    const owner = status?.hardware?.owner || 'NONE';
     panel.replaceChildren(
       chip('Service', svc ? svc.state : 'STOPPED', svc?.state === 'RUNNING' ? 'ok' : svc?.state === 'ERROR' ? 'bad' : ''),
       chip('Chế độ', modeLabel(), owner === 'NONE' ? '' : 'warn'),
       chip('SO-101', status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? 'ok' : 'bad'),
-      chip('Quyền Start', owner !== 'NONE' ? 'ĐANG CHẠY — Stop để kết thúc' : armed ? 'ĐÃ CHO PHÉP (bấm Start trong 60 giây)' : 'CHƯA', armed || owner !== 'NONE' ? 'warn' : ''),
+      status?.lastCalibration ? chip('Calibration', status.lastCalibration.ok ? `đã lưu ${status.lastCalibration.name}` : `LỖI: ${status.lastCalibration.reason} · bản sao lưu: ${status.lastCalibration.backupDir || 'không có'}`, status.lastCalibration.ok ? 'ok' : 'bad') : '',
       chip('Action guard', svc?.guard ? (svc.guard.installed ? `ĐANG BẬT · đã từ chối ${svc.guard.refusals} lệnh${svc.guard.lastRefusal ? ` (gần nhất: ${svc.guard.lastRefusal})` : ''}` : 'CHƯA CÀI — không điều khiển') : 'chưa chạy', svc?.guard?.installed ? (svc.guard.refusals ? 'warn' : 'ok') : svc?.state === 'RUNNING' ? 'bad' : ''),
       chip('Operator', status?.operator?.authorized ? (status.operator.expiresAt ? `đã xác thực · phiên làm mới tự động (token còn ${Math.max(0, Math.round((status.operator.expiresAt - Date.now()) / 60000))} phút)` : 'đã xác thực') : `CHƯA XÁC THỰC (${status?.operator?.reason || 'đăng nhập Operator'})`, status?.operator?.authorized ? 'ok' : 'bad'),
       chip('Quyền robot', owner),
@@ -869,7 +862,6 @@ async function robotControlStationView() {
     const view = stationView(status, shown);
     startBtn.disabled = busy || view.startDisabled;  // while STARTING (background prewarm) a click simply waits for the same start
     stopBtn.disabled = busy || !svc || svc.state === 'STOPPED';
-    armBtn.disabled = busy || svc?.state !== 'RUNNING' || Boolean(status?.armed) || owner !== 'NONE';
     noticeEl.textContent = view.recovery || notice;
     if (!shown && !view.detach && status?.service?.state === 'STARTING') mount.replaceChildren(view.placeholder);
     titleMode.textContent = modeLabel();
@@ -894,7 +886,7 @@ async function robotControlStationView() {
   sheetEl.style.overflow = 'hidden'; // one surface: the embedded view fills the content area, no nested scrolling
   sheetEl.replaceChildren(h('div', { class: 'station-page' },
     h('div', { class: 'station-bar' },
-      h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
+      h('div', { class: 'station-actions' }, startBtn, stopBtn),
       panel),
     noticeEl, onboardingEl, mount));
   const relayout = () => { if (shown && status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };

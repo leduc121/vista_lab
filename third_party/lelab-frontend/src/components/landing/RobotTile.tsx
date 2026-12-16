@@ -51,7 +51,7 @@ const RobotTile: React.FC<RobotTileProps> = ({
   const production = isProductionRecord(vista, robot);
   const status = robot ? (!production ? (robot.is_clean ? "Legacy / not production" : "Needs configuration") : robot.is_clean ? "Ready" : "Needs configuration") : null;
   const teleopDisabled = !robot || !robot.is_clean || !production || !vista?.armed;
-  const teleopHint = !robot ? "" : !robot.is_clean ? "Configure the robot first." : !production ? "Not a VISTA production record (legacy or unknown calibration)." : "Waiting for operator permission: press \"Cho phép điều khiển motor\" in the VISTA bar, then press Start.";
+  const teleopHint = !robot ? "" : !robot.is_clean ? "Configure the robot first." : !production ? "Not a VISTA production record (legacy or unknown calibration)." : "Sign in as a VISTA operator first.";
 
   return (
     <div className="bg-gray-800 rounded-lg border border-gray-700 p-3 flex flex-col gap-2 relative">

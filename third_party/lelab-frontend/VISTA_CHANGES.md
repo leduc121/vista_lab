@@ -8,3 +8,7 @@ Modified files carry a "MODIFIED BY VISTA" header; VISTA-authored files are mark
 - Find Port: kept (LeLab PortDetectionModal workflow); added USB-serial cross-check against the configured Leader/Follower serials.
 - Teleoperation page: 70/30 layout (3D viewer / status+camera), explicit Stop, "Live Robot Data" shown only while joint messages are actually arriving.
 - Build: lovable-tagger dev plugin removed.
+
+## 0.3.16 — recalibration
+Start Calibration starts at once: the confirmation dialog and the one-time permission step are gone (a signed-in VISTA operator is still required).
+VISTA backs up the files first and points the station profile at the new calibration after it succeeds.

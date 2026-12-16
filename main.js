@@ -19,7 +19,7 @@ const { assertMayConnect, connectivityFacts } = require('./iot-policy');
 const { PolicyActionRecorder } = require('./policy-action-recorder');
 const { LeLabService } = require('./lelab-service');
 const { RobotControlStation } = require('./lelab-station');
-const { loadPairConfig } = require('./lelab-policy');
+const { loadPairConfig, pinCalibration } = require('./lelab-policy');
 const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
 const { StationApi } = require('./station-api');
@@ -510,6 +510,12 @@ app.whenReady().then(() => {
     operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
     staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
+    // The LeLab buttons are the operator's explicit start (nothing starts by opening a page): a signed-in Operator needs no second permission step.
+    requireArming: false,
+    calibrationProfile: {
+      files: () => [pairConfigPath, path.join(app.getPath('userData'), 'commissioning.json')],
+      pin: ({ role, name }) => pinCalibration({ pairFile: pairConfigPath, executionFile: path.join(app.getPath('userData'), 'execution.json'), role, name })
+    },
     service: new LeLabService({ python: lelabPython, guardDir: guardDirRun, // an external Python cannot read inside app.asar: guardDirRun points at app.asar.unpacked
       logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
     loadPair: loadStationPair, log: stationLog,
