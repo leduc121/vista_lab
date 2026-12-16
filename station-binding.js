@@ -346,9 +346,12 @@ class StationBinding {
     // Simulation Edge of this computer also uses, which must keep running.
     const old = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'inactive' };
     const oldUnbound = old.state === 'active' && Boolean(old.device) && !old.device.robotId;
-    const repair = oldUnbound && want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
+    // Same Resource, new Edge identity: allowed when the old one cannot receive anything any more, because it is bound to no Resource or because
+    // the server refuses it (withdrawn or suspended, e.g. after "Change robot" issued a new code). Nothing moves to another Resource.
+    const sameResource = want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
+    const repair = sameResource && (oldUnbound || (Boolean(now.identity) && old.state === 'inactive'));
     add('target_differs', 'Đích khác binding hiện tại', repair || (Boolean(want.robotId) && want.robotId !== now.robotId && want.deviceId !== now.deviceId),
-      repair ? 'Cùng Resource: chỉ thay Edge identity chưa gắn Resource' : 'Resource và Edge Device đều phải mới');
+      repair ? 'Cùng Resource: chỉ thay Edge identity cũ không còn nhận lệnh' : 'Resource và Edge Device đều phải mới');
 
     let robot = null, authorized = ['FAIL', 'school_not_authorized'];
     try { this.api.requireSchool(want.organizationId); authorized = ['PASS', 'Tài khoản Setup có quyền robot.control']; } catch (error) { authorized = ['FAIL', error.message]; }

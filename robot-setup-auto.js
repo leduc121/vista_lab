@@ -59,6 +59,8 @@ class AutoSetup {
     }
     if (!resources.length && errors.length === account.organizations.length) throw new Error(errors[0].code);
     const usable = resources.filter((r) => r.usable);
+    // An identity enrolled earlier on this computer for a Resource (the code already used, the binding not finished) is reused: no new code is needed.
+    for (const r of usable) r.registered = Boolean(await this.binding.findReusableIdentity(r));
     return { account: { email: account.email, canManageDevices: account.organizations.some((o) => o.canManageDevices) }, resources, errors,
       selected: usable.length === 1 ? { organizationId: usable[0].organizationId, robotId: usable[0].robotId } : null };
   }

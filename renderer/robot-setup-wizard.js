@@ -110,7 +110,7 @@ export function robotSetupView({ h, bridge, root, onClose }) {
 
   /** A School Admin may register this station without a code; an Instructor needs one unless the station already has a valid binding for this robot. */
   const stationValid = () => s.station?.state === 'valid';
-  const needsCode = () => !s.canManage && !s.code.trim() && !(stationValid() && s.station.robotId === s.robotId && s.station.organizationId === s.organizationId);
+  const needsCode = () => !s.canManage && !s.code.trim() && !selected()?.registered && !(stationValid() && s.station.robotId === s.robotId && s.station.organizationId === s.organizationId);
 
   /** The single button: sign in when needed, pick the Resource when it is unambiguous, then run. */
   async function connect() {
