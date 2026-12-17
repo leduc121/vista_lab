@@ -1,30 +1,74 @@
-# AI Task — checklist nghiệm thu robot thật
+# AI Task — nghiệm thu robot thật (VISTA Lab Station 1.1.0 candidate)
 
-Người thực hiện: ______  Ngày: ______  Commit: ______
-Chỉ người đứng cạnh robot bấm Start. Để tay gần công tắc nguồn. STOP tắt torque: tay robot sẽ rơi tại chỗ.
+Người thực hiện: ______  Ngày: ______  Bản cài: `VISTA Lab Station-1.1.0-amd64.deb` (SHA-256 `720d4aa7…`) / commit `217856e`
+Chỉ người đứng cạnh robot bấm Start. Một tay luôn đỡ hoặc ở gần công tắc nguồn. **STOP tắt torque: tay robot sẽ rơi tại chỗ**, nên đỡ tay khi thử lần đầu.
+Dừng cả buổi nếu: Twin lệch robot thật ở bất kỳ khớp nào, robot chuyển động khác Preview, hoặc có tiếng/động lạ. Không nới giới hạn, không sửa calibration để "cho chạy được".
 
-## A. Trước khi Start lần đầu
-- [ ] Robot Setup đã xong; Devices & Station báo đúng Follower và Resource.
-- [ ] Mở `commissioning.json`: follower `5B79016810` dùng file tên `vista_so101_leader_5B8E116773.json` trong thư mục `robots/so_follower` (tên do Desktop đặt; số liệu khớp tay follower, xem `AI_VLA.md` mục 8). Không đổi tên, không ghi đè.
-- [ ] **`wrist_roll`:** điểm 0 lệch khoảng 167° so với baseline 02/12. Đặt cổ tay ở giữa, đọc tư thế, kiểm tra hướng hàm kẹp trên Twin giống robot thật. Lệch → dừng, chạy lại Robot Setup cùng người phụ trách, không Start.
-- [ ] **Chiều khớp:** bấm "Đọc tư thế robot" ở 3 tư thế khác nhau (đỡ tay, torque tắt). Digital Twin phải giống robot thật ở cả 5 khớp. Sai một khớp → dừng, không Start.
-- [ ] Camera trên gắn cố định, nhìn trọn vùng làm việc; ảnh live đúng camera.
-- [ ] Calibration camera: 4–6 điểm ở các góc; sai số ≤ 15 mm: ______ mm. Ghi vị trí khay.
+## 0. Chuẩn bị (không cắm robot cũng làm được)
+- [ ] Cài bản 1.1.0 (cần quyền root, bạn tự chạy):
+```bash
+sudo dpkg -i "dist/phase6-candidate/VISTA Lab Station-1.1.0-amd64.deb"
+```
+- [ ] Preflight chỉ đọc, không mở cổng serial:
+```bash
+~/.local/share/vista-edge/venv-physical-mj317/bin/python "/opt/VISTA Lab Station/resources/app.asar.unpacked/vla/ai_preflight.py"
+```
+  Kỳ vọng: 0 FAIL. Hai WARN còn lại là chưa cắm robot và chưa có calibration camera; WARN `wrist_roll zero moved` xử lý ở mục A.
+- [ ] Đăng nhập **tài khoản Instructor** (hoặc School Admin) có `robot.control` ở màn hình Operator. Student không dùng được màn hình này.
+- [ ] Mục "AI Models / VLA": môi trường AI "sẵn sàng", GTX 1650; ba model hiện trong danh sách (xem mục E).
 
-## B. Vision + FK/IK
-- [ ] Chạy không vật: đặt khối, "Xem trước", **nhấc khối ra**, tick đỡ tay, Start. Đầu gắp đi đúng chỗ khối vừa nằm, không chạm bàn. Lệch: ______ mm.
-- [ ] STOP giữa đường (đỡ tay): robot ngừng, trạng thái STOPPED.
-- [ ] "Pick up the red block": gắp, nhấc, đặt lại.
-- [ ] "Move the red block into the tray": 10 lần, ghi số lần thành công: ___/10.
-- [ ] Prompt không hỗ trợ và vật ngoài vùng calibration bị từ chối.
-- [ ] Teleoperation và Robot Programs vẫn chạy sau đó.
+## A. Cắm robot, chưa chuyển động
+- [ ] Devices & Station: Follower đúng (`5B79016810`), Resource đúng, Binding hợp lệ. Cổng USB hiện khi chạy lại preflight.
+- [ ] `commissioning.json` dùng file `vista_so101_leader_5B8E116773.json` trong `robots/so_follower` (tên do Desktop đặt; số liệu khớp tay follower). Không đổi tên, không ghi đè.
+- [ ] **Chiều khớp:** "Đọc tư thế robot" ở 3 tư thế khác nhau (đỡ tay, torque tắt, không chuyển động). Digital Twin phải giống robot thật ở cả 5 khớp. Sai một khớp: dừng, không Start.
+- [ ] **`wrist_roll`:** điểm 0 lệch khoảng 174° so với baseline 02/12. Đặt cổ tay ở giữa, đọc tư thế, hàm kẹp trên Twin phải cùng hướng robot thật. Lệch: dừng, chạy lại Robot Setup cùng người phụ trách.
+- [ ] Teleoperation và Robot Programs vẫn mở được (kiểm nhanh trước khi thử AI).
 
-## C. ACT / SmolVLA (chỉ thử chuyển động, chưa kỳ vọng gắp được)
-- [ ] Đặt camera giống dataset (ACT: front + wrist; SmolVLA: top + wrist).
-- [ ] Đọc tư thế, "Xem trước"; kế hoạch bị từ chối do giới hạn khớp thì ghi lại, không nới giới hạn.
-- [ ] Xem Twin kỹ rồi mới Start một chunk. Ghi nhận chuyển động: ______
+## B. Camera và calibration (Vision + FK/IK)
+- [ ] Camera trên gắn cố định, nhìn trọn vùng làm việc; "Camera đang cắm (live)" hiện ảnh; chọn đúng thiết bị.
+- [ ] Mở "Calibration camera": 4 góc (dấu X trên ảnh), đỡ tay robot (torque tắt), chạm đầu gắp xuống bàn rồi bấm đúng đầu gắp trên ảnh. Ghi thêm vị trí khay, Lưu. Sai số ≤ 15 mm: ______ mm.
+- [ ] Đặt một khối đỏ: khung nhận diện live hiện, tên và % đúng, tốc độ 1–4 FPS (giới hạn trên 4): ______ FPS. Bỏ khối ra thì khung biến mất.
 
-## D. Ghi nhận
+## C. Vision + FK/IK — thứ tự từ ít rủi ro đến nhiều
+Cảnh: một khối đỏ khoảng 4 cm, một khay xanh dương, bàn trống, khối trong vùng đã calibration. Mỗi lần: đọc tư thế, đặt cảnh, Preview, xem Twin, tick đỡ tay, Start.
+
+| # | Prompt | Việc cần làm | Kỳ vọng |
+|---|---|---|---|
+| C1 | `Pick up the red block.` | **Nhấc khối ra khỏi bàn** trước khi Start | Đầu gắp đi đúng chỗ khối vừa nằm, không chạm bàn. Lệch: ____ mm |
+| C2 | `Pick up the red block.` | Đặt khối lại | Gắp, nhấc, giữ 2 s, đặt lại chỗ cũ, thả, về vị trí đầu |
+| C3 | (bất kỳ) | Bấm STOP giữa lúc đang đi (đỡ tay) | Dừng, trạng thái STOPPED, torque tắt |
+| C4 | `Move the red block into the tray.` | Khối + khay | Gắp, di chuyển, thả vào khay. Lặp 10 lần: ___/10 |
+| C5 | `Gắp khối đỏ bỏ vào khay` | Như C4 | Hiểu tiếng Việt, cùng kết quả |
+| C6 | `Move the blue object into the tray.` | Chỉ có khối đỏ | Bị từ chối (không thấy vật xanh), robot không chạy |
+| C7 | `throw the block` | — | Bị từ chối: chỉ hỗ trợ gắp và gắp-đặt |
+| C8 | `Pick up the object and place it on the right.` | Đúng một vật trên bàn | Đặt sang phải; hai vật thì bị từ chối vì mơ hồ |
+
+- [ ] Vật ngoài vùng calibration bị từ chối. Khối ở 4 góc và giữa vùng làm việc: ___/5.
+
+## D. ACT và SmolVLA — chỉ thử chuyển động, không kỳ vọng gắp được
+Các model do người khác huấn luyện trên robot và camera khác; mỗi Start chạy đúng một chunk (3–5 s) rồi quay về. Mục tiêu: xem kế hoạch có qua kiểm tra không và chuyển động có an toàn không.
+
+| # | Model | Phương án | Prompt | Camera cần đặt | Kỳ vọng |
+|---|---|---|---|---|---|
+| D1 | `lichtphyz/act_v3_aug_desktop` | ACT | `Pick up the block and put it in the bin.` | front + wrist (giống dataset) | Preview; nếu `elbow_flex` vượt ±90° thì bị từ chối: ghi lại, **không nới giới hạn** |
+| D2 | `jenyao/so101_act_policy` | ACT | `Pick up the block and put it in the bin.` | front + handeye (cổ tay) | Chỉ để thử kỹ thuật (30 episode) |
+| D3 | `Elbarbary/so101_smolvla` | SmolVLA | `Pick up the cube and place it in the box.` | top + wrist | Suy luận 1–2 s, kế hoạch có/không qua kiểm tra |
+
+- [ ] Mỗi lần: Preview, xem Twin kỹ, rồi mới Start một chunk. Ghi nhận chuyển động: ______
+- [ ] Prompt khác tác vụ đã huấn luyện bị từ chối (ví dụ `Pick up the red block.` với ACT).
+- [ ] Nạp một model tại một thời điểm; GPU không hết bộ nhớ khi đổi qua lại.
+
+## E. Trạng thái model (kiểm tra ngày 2026-12-17)
+| Model | Đã kiểm tra | Kết quả |
+|---|---|---|
+| ACT `lichtphyz/act_v3_aug_desktop` @ `4a34c2c774` | hash, state/action 6 chiều, thứ tự khớp theo dataset, suy luận GPU | sẵn sàng |
+| ACT `jenyao/so101_act_policy` @ `8d534f741b` | như trên | sẵn sàng |
+| SmolVLA `Elbarbary/so101_smolvla` @ `3df582afb9` | như trên (dataset là SO-100: tên khớp `main_*`, cùng thứ tự) | sẵn sàng |
+| YOLO (`ultralytics` 8.4.231) | thư viện cài, GPU thấy; **chưa có file weights** trên máy này | **chưa sẵn sàng**: cần file `.pt` của nhóm, đặt `VISTA_YOLO_WEIGHTS=/đường/dẫn/file.pt` trước khi mở Desktop. Không bắt buộc: bộ phát hiện màu dùng cho khối màu |
+
+## F. Ghi nhận và kết thúc
 - [ ] Telemetry và Digital Twin cập nhật khi chạy; kết quả hiện trong Execution History.
 - [ ] Lưu video, ảnh màn hình và `logs/robot-control-station.jsonl` (`ai_plan`, `ai_run_started`, `ai_run_finished`).
 - [ ] COMPLETED chỉ nghĩa là đi hết quỹ đạo: ghi riêng kết quả gắp quan sát bằng mắt.
+- [ ] Teleoperation và Robot Programs vẫn chạy sau khi thử AI.
+- [ ] Tổng kết: PASS / PARTIAL / FAIL: ______ · Việc còn lại: ______

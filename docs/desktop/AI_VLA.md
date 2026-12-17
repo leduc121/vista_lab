@@ -96,6 +96,10 @@ License dưới đây theo model/dataset card trên Hugging Face ngày 2026-12-1
 - **`wrist_roll` đổi điểm 0:** `homing_offset` là -1194, baseline follower 02/12 là 708, lệch khoảng 167°. Phải so trên Digital Twin trước khi Start.
 - `~/Code/vista/so101_calibration_mapping.json` vẫn ghi baseline 02/12 (`ba9ceb3d…`), đã cũ so với file đang dùng.
 
-## 9. Trạng thái release 1.1.0
+## 9. Trạng thái release 1.1.0 candidate (2026-12-17)
 
-PR #27 (Desktop 1.0.0) còn mở, dạng draft, chưa merge tại 2026-12-17. Sau khi merge: đồng bộ nhánh này với `main`, tăng version 1.1.0, build AppImage/deb, chạy lại `npm test` và hai e2e trên bản cài.
+- Nhánh `feat/ai-vla-pick-place` @ `217856e`, dựng trên đầu PR #27 (`6b9d0c1`); PR #27 còn là draft, chưa merge, ba kiểm tra CI của nó đều xanh. Sau khi merge: nếu squash thì rebase nhánh này, nếu merge commit thì giữ nguyên.
+- Bản dựng (chưa ký): `VISTA Lab Station-1.1.0-amd64.deb` SHA-256 `720d4aa752ceb72d30aba7b5a80cda497eb278e1ed8de5181f2fb259ae5ee1b0`; `VISTA Lab Station-1.1.0-x86_64.AppImage` SHA-256 `5a54339f15facf269fac21a5ff511815474659a0d7a682870e3761683d95477c`. Edge runtime lấy từ bản dựng sẵn của 1.0.0 (code edge không đổi).
+- Kiểm tra trên bản dựng này: `npm test` (27 + 268 + 18 Python) và `typecheck` qua; e2e AI 9/9 và e2e VLA cũ qua trên `linux-unpacked`. Chưa cài `.deb` lên máy và chưa chạy `test:package`.
+- Preflight chỉ đọc: `vla/ai_preflight.py` (27 PASS · 3 WARN · 0 FAIL khi chưa cắm robot).
+- Instructor và School Admin có `robot.control` dùng được các model đã tích hợp trên Desktop; Web chưa có phần quản lý/import model (ngoài phạm vi).
