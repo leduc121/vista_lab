@@ -29,6 +29,7 @@ async function main() {
     const send = (body) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url.startsWith('/auth/v1/token')) return send({ access_token: 'stub', refresh_token: 'stub', expires_in: 3600 });
     if (req.url === '/api/v1/me/permissions') return send({ memberships: [{ organizationId: ORG, roleCode: 'instructor', status: 'active', permissionCodes: ['robot.control'] }] });
+    if (req.url.endsWith('/ai-models/sync')) return send({ organizationId: ORG, generatedAt: new Date().toISOString(), models: [] });
     if (req.url.endsWith('/ai-models')) return send([]);
     res.writeHead(404); res.end('{}');
   });

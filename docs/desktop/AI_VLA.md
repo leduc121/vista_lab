@@ -103,3 +103,13 @@ License dưới đây theo model/dataset card trên Hugging Face ngày 2026-12-1
 - Kiểm tra: `npm test` (27 + 268 + 18 Python), `typecheck`, e2e AI và e2e VLA trên bản đóng gói, `test:package` (xem lời bàn giao).
 - Preflight chỉ đọc: `vla/ai_preflight.py`.
 - Instructor và School Admin có `robot.control` dùng được các model đã tích hợp trên Desktop; Web chưa có phần quản lý/import model (ngoài phạm vi).
+
+## 10. Đồng bộ model của trường (Web → Desktop)
+
+- Danh sách model lấy từ server (`GET /education-admin/organizations/:org/ai-models/sync`, cần quyền `education.ai_model.view`, độc lập với `robot.control`). Chỉ model **active + READY** của trường; server là nơi quyết định model nào được dùng và ghim commit đầy đủ + SHA-256 checkpoint.
+- Màn hình AI Models / VLA chỉ liệt kê model của trường, kèm trạng thái trên máy: `sẵn sàng`, `chưa tải`, `đang tải`, `không tương thích` (cùng commit nhưng khác byte), `lỗi`. Một nút **Tải model về máy** cho model chưa tải; mỗi lần một model; không tự tải hàng loạt.
+- Tải bằng bộ import sẵn có (`vla_demo.py import`) tại commit đã ghim (và backbone SmolVLA đã ghim): chỉ safetensors/JSON, không `trust_remote_code`. SHA-256 sau khi tải phải bằng ghim của server, nếu không thì gỡ khỏi registry và báo `INTEGRITY_MISMATCH`. Checkpoint đã có đúng commit + hash thì không tải lại.
+- Trước khi lập kế hoạch và **trước mỗi lần Start vật lý**, Desktop đọc lại server: model bị School Admin tắt, tài khoản mất quyền hoặc server không trả lời thì không bắt đầu mới (`MODEL_NOT_ALLOWED` / `MODEL_SYNC_UNAVAILABLE`). STOP không bị chặn.
+- Inference vẫn chạy trên máy trạm. Nhãn `Chưa nghiệm thu robot thật` hiển thị cho mọi model cho tới khi Owner ghi nhận một lần chạy robot thật.
+- YOLO: chưa có weights được phép dùng; vẫn dùng bộ phát hiện màu và giao diện chỉ hiện YOLO khi `VISTA_YOLO_WEIGHTS` trỏ tới file có thật. YOLO không nhập qua Web vì `.pt` là pickle có thể chạy mã.
+- Bằng chứng: `tests/ai-model-sync.test.cjs` (6), `tests/operator-auth.test.cjs` (sync), e2e `scripts/ai-task-e2e.cjs` (model bị tắt → `MODEL_NOT_ALLOWED`).

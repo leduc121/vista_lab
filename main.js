@@ -13,6 +13,7 @@ const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = r
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { VlaDemo } = require('./vla-demo');
 const { AiTask } = require('./ai-task');
+const { ModelSync } = require('./ai-model-sync');
 const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
@@ -685,12 +686,20 @@ app.whenReady().then(() => {
   // AI Task: planning in the VLA environment; the robot only through the station agent's safety parts, under the same arbiter (ai-task.js)
   const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
   const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog });
+  const modelSync = new ModelSync({ auth: operatorAuth, python: vla.python, dir: vla.dir, log: stationLog });
   const aiProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('ai:progress', progress); };
-  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); });
+  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); modelSync.cancel(); });
   registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
   registerHandle('ai:detect', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.detect(request); });   // read only: camera frame in, boxes out
   registerHandle('ai:detect-stop', async () => { await operatorAuth.assertAuthorized(); return { stopped: aiTask.stopDetect() }; });
-  registerHandle('ai:plan', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.makePlan(request, aiProgress); });
+  // Models of this school: read from the server, matched with this computer. Read only apart from the one-at-a-time download the Operator asks for.
+  registerHandle('ai:models', async (options) => { await operatorAuth.assertAuthorized(); return modelSync.refresh({ force: options?.force === true }); });
+  registerHandle('ai:model-download', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.download(String(repo || '')); });
+  registerHandle('ai:plan', async (request) => {
+    await operatorAuth.assertAuthorized();
+    if (request?.method === 'act' || request?.method === 'smolvla') await modelSync.assertAllowed(String(request.model || ''));   // the school must still allow it, and these exact bytes must be here
+    return aiTask.makePlan(request, aiProgress);
+  });
   registerHandle('ai:cancel', async () => { await operatorAuth.assertAuthorized(); return aiTask.cancel(); });
   registerHandle('ai:pose', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.readPose(); });
   registerHandle('ai:calibration-point', async (pixel) => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.addCalibrationPoint(pixel); });
@@ -701,6 +710,8 @@ app.whenReady().then(() => {
     await requireStationConsistent();
     if (programs?.status().running) throw new Error('program_already_running');
     robotStation.disarmHardware();
+    const planModel = aiTask.planModel();
+    if (planModel) await modelSync.assertAllowed(planModel);        // disabled since the plan was made, or the account lost the right: nothing new starts
     return aiTask.start(String(planId), { supported: supported === true, allows: (robotId) => binding.allows(robotId) });
   });
   registerHandle('ai:run-status', () => aiTask.runStatus());

@@ -29,6 +29,16 @@ const out = path.resolve(process.argv[2] || path.join(os.tmpdir(), 'vista-ai-e2e
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); }); });
 const ORG = '11111111-1111-4111-8111-111111111111';
+// What the school's server answers for ai-models/sync: the pins of the two checkpoints the e2e uses (the same values as the server catalogue).
+const POLICY = ['config.json', 'model.safetensors', 'policy_preprocessor.json', 'policy_postprocessor.json'];
+const syncRow = (id, name, repo, revision, checksumSha256, type, cameras, extra = {}) => ({ id, name, version: revision.slice(0, 8), license: 'Apache-2.0', source: `huggingface:${repo}@${revision}`, checksumSha256, physicalAcceptance: 'NOT_ACCEPTED', updatedAt: '2026-12-17T00:00:00Z',
+  registry: { type, huggingFaceId: repo, revision, files: POLICY, cameras, stateDim: 6, actionDim: 6, origin: 'catalogue', ...extra } });
+const SYNC_MODELS = [
+  syncRow('m-act', 'ACT lichtphyz', 'lichtphyz/act_v3_aug_desktop', '4a34c2c77447daec12c6e787d83f118856ec2352', 'd7ff22fddadd037686da70fd44416c80a225b0af98a180a09a34395e9ebd50f1', 'act', ['front', 'wrist']),
+  syncRow('m-smol', 'SmolVLA Elbarbary', 'Elbarbary/so101_smolvla', '3df582afb90979b9f31294c2a149f8cd4a61eb58', '73f32e8357711dfce8b997e7a164245911c9ba8ec4c214d442faaf9e487999df', 'smolvla', ['top', 'wrist'],
+    { backbone: { huggingFaceId: 'HuggingFaceTB/SmolVLM2-500M-Video-Instruct', revision: '4cde9d208e19519c36917aa170fffc7e381aa0ad' } }),
+];
+let schoolAllows = true;
 
 async function main() {
   fs.mkdirSync(out, { recursive: true });
@@ -37,6 +47,7 @@ async function main() {
     const send = (body) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url.startsWith('/auth/v1/token')) return send({ access_token: 'stub', refresh_token: 'stub', expires_in: 3600 });
     if (req.url === '/api/v1/me/permissions') return send({ memberships: [{ organizationId: ORG, roleCode: 'instructor', status: 'active', permissionCodes: ['robot.control'] }] });
+    if (req.url.endsWith('/ai-models/sync')) return send({ organizationId: ORG, generatedAt: new Date().toISOString(), models: schoolAllows ? SYNC_MODELS : [] });
     if (req.url.endsWith('/ai-models')) return send([]);
     res.writeHead(404); res.end('{}');
   });
@@ -121,6 +132,14 @@ async function main() {
     r = await plan('ai-smolvla.png');
     assert.equal(r.error, ''); assert.match(r.preview, /CÓ KẾ HOẠCH/);
     console.log(`PASS SmolVLA ${r.ms} ms: ${r.preview.slice(0, 260)}`);
+
+    // The school switches the model off: the next plan is refused by the server's answer, read fresh (nothing new starts without the school's permission).
+    schoolAllows = false;
+    await choose('smolvla', 's1', 'Pick up the cube and place it in the box.');
+    r = await plan();
+    assert.match(r.error, /MODEL_NOT_ALLOWED/);
+    schoolAllows = true;
+    console.log(`PASS model disabled by the school: ${r.error}`);
 
     await page.click(q('ai-method-hybrid'));
     await page.select(q('ai-source'), '');

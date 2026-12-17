@@ -17,6 +17,12 @@ sudo dpkg -i "dist/phase6-candidate/VISTA Lab Station-1.1.0-amd64.deb"
 - [ ] Đăng nhập **tài khoản Instructor** (hoặc School Admin) có `robot.control` ở màn hình Operator. Student không dùng được màn hình này.
 - [ ] Mục "AI Models / VLA": môi trường AI "sẵn sàng", GTX 1650; ba model hiện trong danh sách (xem mục E).
 
+## 0b. FLOW 2 — quản lý model (làm được khi chưa cắm robot)
+- [ ] School Admin (Web → AI Models → Import model): thêm ACT `lichtphyz` từ catalogue, hoặc "From Hugging Face" với 3 ô (tên, loại, `owner/name`); xem thông tin server đọc được; Validate bằng SHA-256 (`python3 scripts/vla_attest_artifact.py <model.safetensors>`); Activate.
+- [ ] Instructor đăng nhập Desktop → AI Models / VLA → chọn ACT: model hiện `sẵn sàng` (hoặc `chưa tải` → bấm **Tải model về máy**).
+- [ ] School Admin Disable model → Preview/Start trên Desktop bị từ chối `MODEL_NOT_ALLOWED`.
+- [ ] Nhãn "Chưa nghiệm thu robot thật" còn trên mọi model.
+
 ## A. Cắm robot, chưa chuyển động
 - [ ] Devices & Station: Follower đúng (`5B79016810`), Resource đúng, Binding hợp lệ. Cổng USB hiện khi chạy lại preflight.
 - [ ] `commissioning.json` dùng file `vista_so101_leader_5B8E116773.json` trong `robots/so_follower` (tên do Desktop đặt; số liệu khớp tay follower). Không đổi tên, không ghi đè.

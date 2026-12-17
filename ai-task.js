@@ -153,7 +153,7 @@ class AiTask {
     }
     if (!station) blockers.push('Máy này chưa thiết lập robot.');
     if (!result.trajectory) blockers.push('Không có quỹ đạo để chạy.');
-    this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;
+    this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;
     this.log({ event: 'ai_plan', method, model: result.model?.repo || null, refusal: result.refusal?.code || null, waypoints: result.trajectory?.length || 0, physicalReady: Boolean(this.plan && !blockers.length) });
     return { ...result, planId: this.plan ? planId : null, stationCheck, physicalBlockers: blockers };
   }
@@ -201,6 +201,9 @@ class AiTask {
     this.log({ event: 'ai_run_started', method: plan.method });
     return this.runStatus();
   }
+
+  /** The model the pending plan was made with (null for Vision + FK/IK): the Desktop asks the server again whether it may still run before Start. */
+  planModel() { return this.plan?.model || null; }
 
   runStatus() {
     return { running: Boolean(this.runner), stopping: this.stopping, last: this.last, sample: this.sample, ageMs: this.sample ? Math.max(0, this.now() - this.sample.receivedAt) : null };

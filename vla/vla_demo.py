@@ -95,7 +95,7 @@ def check_contract(config, preprocessor):
         raise Refused('INCOMPATIBLE_CAMERAS', f"Checkpoint cần thêm ảnh mà mẫu không có: {', '.join(missing)}.")
 
 
-def import_model(repo, revision):
+def import_model(repo, revision, backbone_revision=None):
     if not REPO_RE.match(repo) or not REVISION_RE.match(revision) or '..' in revision:
         raise Refused('BAD_REPOSITORY', 'Nhập repository dạng owner/name và revision hợp lệ.')
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
@@ -129,7 +129,9 @@ def import_model(repo, revision):
         backbone = config.get('vlm_model_name')
         if not backbone or not REPO_RE.match(backbone):
             raise Refused('NOT_A_POLICY', 'config.json không khai báo backbone hợp lệ.')
-        backbone_revision = HfApi().model_info(backbone).sha
+        if backbone_revision is not None and not re.fullmatch(r'[0-9a-f]{40}', backbone_revision):
+            raise Refused('BAD_REPOSITORY', 'Revision của backbone phải là commit 40 ký tự.')
+        backbone_revision = backbone_revision or HfApi().model_info(backbone).sha     # the school's pin when given, else the current commit
         backbone_folder = str(snapshot_download(backbone, revision=backbone_revision, allow_patterns=PROCESSOR_FILES))
     emit('progress', stage='Tính checksum…')
     card = info.card_data
@@ -217,6 +219,7 @@ def main(argv=None):
     imp = sub.add_parser('import')
     imp.add_argument('--repo', required=True)
     imp.add_argument('--revision', default='main')
+    imp.add_argument('--backbone-revision', default=None)
     run = sub.add_parser('run')
     run.add_argument('--model', required=True)
     run.add_argument('--sample', required=True)
@@ -232,7 +235,7 @@ def main(argv=None):
         if args.command == 'status':
             return emit('result', runtime=runtime(), models=list(registry().values()), samples=samples())
         if args.command == 'import':
-            return import_model(args.repo, args.revision)
+            return import_model(args.repo, args.revision, args.backbone_revision)
         return infer(args.model, args.sample, args.prompt, args.seed, args.device)
     except Refused as error:
         emit('error', code=error.code, message=str(error))

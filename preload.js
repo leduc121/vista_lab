@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
   aiStatus: () => ipcRenderer.invoke('ai:status'),
+  aiModels: (options) => ipcRenderer.invoke('ai:models', options),
+  aiModelDownload: (repo) => ipcRenderer.invoke('ai:model-download', repo),
   aiPlan: (request) => ipcRenderer.invoke('ai:plan', request),
   aiDetect: (request) => ipcRenderer.invoke('ai:detect', request),
   aiDetectStop: () => ipcRenderer.invoke('ai:detect-stop'),

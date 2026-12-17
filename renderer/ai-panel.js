@@ -46,7 +46,7 @@ const near = (d, target) => Boolean(target) && d.label === target.label && Math.
 const clock = (ms) => new Date(ms).toLocaleTimeString('vi-VN', { hour12: false });
 
 export function mountAiTask({ h, bridge, host, onDispose }) {
-  let data = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, calibrating = false, trayMode = false, trayPixel = null, calibrationPixels = [];
+  let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, calibrating = false, trayMode = false, trayPixel = null, calibrationPixels = [];
   let activePhase = '', runStartedAt = 0, firstLoad = true;
   let liveRunning = false, liveToken = 0, live = null, liveFps = 0, liveErrors = 0, liveError = '', frameNo = 0, inflight = null;
   const errorBox = h('div', { class: 'err', role: 'alert', 'data-testid': 'ai-error' });
@@ -59,6 +59,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const detectorSelect = h('select', { 'data-testid': 'ai-detector', onchange: () => { memory.detector = detectorSelect.value; clearResult(); } },
     h('option', { value: 'color' }, 'Màu (OpenCV)'), h('option', { value: 'yolo' }, 'YOLO (weights của nhóm)'));
   const modelStatus = h('p', { class: 'faint ai-model-status', 'data-testid': 'ai-model-status' });
+  const STATE_TEXT = { ready: 'sẵn sàng', not_downloaded: 'chưa tải', downloading: 'đang tải', incompatible: 'không tương thích', error: 'lỗi' };
+  const downloadButton = h('button', { type: 'button', class: 'ghost', hidden: true, 'data-testid': 'ai-model-download', onclick: () => void downloadModel() }, 'Tải model về máy');
+  const schoolModel = () => school?.models?.find((m) => m.repo === modelSelect.value) || null;
   const sourceSelect = h('select', { 'aria-label': 'Nguồn ảnh', 'data-testid': 'ai-source', onchange: () => { memory.source = sourceSelect.value; clearResult(); void openSources(); } });
   const cameras = h('div', { class: 'ai-cameras', 'data-testid': 'ai-cameras' });
   const sourceBadge = h('span', { class: 'ai-chip' }, '—');
@@ -95,7 +98,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   const fail = (error) => { errorBox.textContent = aiErrorText(error); };
   const sample = () => data?.samples?.find((s) => s.id === sourceSelect.value) || null;
-  const model = () => data?.models?.find((m) => m.repo === modelSelect.value) || null;
+  const model = () => (schoolModel()?.state === 'ready' ? data?.models?.find((m) => m.repo === modelSelect.value) || null : null);
   const slots = () => memory.method === 'hybrid' ? ['top'] : (model()?.cameras || []).filter((c) => !c.includes('empty_camera')).map((c) => c.replace('observation.images.', ''));
   const setBar = (bar, fraction) => { bar.firstChild.style.transform = `scaleX(${Math.max(0, Math.min(1, fraction))})`; };
   const lift = (veil) => { veil.classList.add('gone'); };
@@ -131,8 +134,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   }
 
   function drawLists() {
-    const models = (data?.models || []).filter((m) => m.architecture === memory.method);
-    modelSelect.replaceChildren(...models.map((m) => h('option', { value: m.repo }, m.repo)));
+    const models = (school?.models || []).filter((m) => m.type === memory.method);       // only what the school allows; the server decides
+    modelSelect.replaceChildren(...models.map((m) => h('option', { value: m.repo }, `${m.repo} · ${STATE_TEXT[m.state] || m.state}`)));
     if (models.some((m) => m.repo === memory.model)) modelSelect.value = memory.model;
     memory.model = modelSelect.value;
     modelSelect.closest('label')?.toggleAttribute('hidden', memory.method === 'hybrid');
@@ -151,7 +154,11 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     const m = model(), task = data?.tasks?.[m?.repo];
     modelStatus.textContent = memory.method === 'hybrid' ? data?.yolo ? 'Chọn bộ phát hiện: màu cho khối màu, YOLO cho vật mà weights của nhóm đã học.' : 'Bộ phát hiện: màu (OpenCV). YOLO bật khi đặt VISTA_YOLO_WEIGHTS.'
       : m ? `Đã tải · license ${m.license} · ${Math.round(m.sizeBytes / 1e6)} MB · camera: ${slots().join(', ')}${task ? ` · tác vụ: ${task.task}. ${task.note}` : ' · chưa khai báo tác vụ'}`
-        : 'Chưa import model cho phương án này (mở "Import model" bên dưới).';
+        : school?.error ? `Chưa đồng bộ được model của trường (${school.error}). Không thể lập kế hoạch cho ACT/SmolVLA cho tới khi đồng bộ lại.`
+        : schoolModel() ? `${schoolModel().name || schoolModel().repo}: ${STATE_TEXT[schoolModel().state]}${schoolModel().progress ? ` · ${schoolModel().progress}` : ''}${schoolModel().error ? ` · ${schoolModel().error.message}` : ''}. Chưa nghiệm thu robot thật.`
+        : 'Trường chưa bật model nào cho phương án này (School Admin bật ở Web → AI Models).';
+    const sm = schoolModel();
+    downloadButton.hidden = memory.method === 'hybrid' || !sm || !['not_downloaded', 'error'].includes(sm.state);
     sync();
   }
 
@@ -480,9 +487,24 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       calibrationLine);
   }
 
+  /** One click: fetch the school's pinned checkpoint to this computer. The main process checks the school's permission, the pinned commit and the SHA-256. */
+  async function downloadModel() {
+    const target = schoolModel();
+    if (!target || busy) return;
+    errorBox.textContent = '';
+    downloadButton.disabled = true;
+    const ticker = setInterval(async () => { try { school = await bridge.aiModels(); if (alive) drawLists(), drawModel(); } catch { /* the download call reports the failure */ } }, 2000);
+    try { school = await bridge.aiModelDownload(target.repo); } catch (error) { fail(error); try { school = await bridge.aiModels(); } catch { /* keep the old list */ } }
+    finally { clearInterval(ticker); downloadButton.disabled = false; }
+    if (!alive) return;
+    try { data = await bridge.aiStatus(); } catch { /* the model list is still correct */ }
+    drawLists(); drawModel(); void openSources();
+  }
+
   async function refresh() {
     try {
       data = await bridge.aiStatus();
+      school = await bridge.aiModels().catch((e) => ({ models: [], error: aiErrorText(e) }));
       if (!alive) return;
       const rt = data.runtime;
       runtimeLine.textContent = rt.ready ? `Môi trường AI sẵn sàng: LeRobot ${rt.lerobot} · torch ${rt.torch} · ${rt.gpu || 'CPU'} · mỗi lần chỉ nạp một model.` : aiErrorText(new Error('vla_runtime_missing'));
@@ -499,7 +521,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const stopProgress = bridge.onAiProgress?.((p) => { progress.textContent = p.stage; });
   onDispose?.(() => { alive = false; stopLive(); document.removeEventListener('visibilitychange', onVisibility); clearInterval(painter); clearInterval(player); clearInterval(poll); stopStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); });
 
-  optionsRow.append(h('label', {}, 'Model', modelSelect), h('label', {}, 'Bộ phát hiện', detectorSelect), modelStatus);
+  optionsRow.append(h('label', {}, 'Model', modelSelect), downloadButton, h('label', {}, 'Bộ phát hiện', detectorSelect), modelStatus);
   clearResult();
   host.replaceChildren(
     h('div', { class: 'ai-head' }, h('h2', {}, 'AI Task'), h('div', { class: 'ai-status' }, runtimeDot, runtimeLine), h('button', { class: 'ghost', onclick: () => { void refresh(); } }, 'Tải lại')),
