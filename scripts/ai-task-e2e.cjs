@@ -127,9 +127,28 @@ async function main() {
     await sleep(2500);
     const lit = await page.$eval(q('ai-canvas-top'), (c) => c.getContext('2d').getImageData(320, 240, 1, 1).data.reduce((a, b) => a + b, 0));
     assert.ok(lit > 0, 'no live camera preview');
+    // Live detection: starts with the camera, stays at 3-5 FPS or less, stops when the method changes (the detector child must be gone).
+    const detectors = () => { try { return Number(require('node:child_process').execSync("pgrep -fc '[a]i_worker.py detect-stream' || true", { encoding: 'utf8' }).trim() || 0); } catch { return 0; } };
+    await page.waitForFunction(() => /FPS/.test(document.querySelector('[data-testid="ai-live"]')?.textContent || ''), { timeout: 60000 });
+    await sleep(4000);
+    const liveText = await text('ai-live'); record.live = liveText;
+    const fps = Number(/([\d.]+) FPS/.exec(liveText)?.[1]);
+    assert.ok(fps > 0 && fps <= 5, `live detection rate ${fps} FPS out of 0-5`);
+    assert.ok(detectors() >= 1, 'live detector is not running');
+    console.log(`PASS live detection: ${liveText}`);
     await page.$eval(q('ai-prompt'), (el) => { el.value = 'Pick up the red block.'; el.dispatchEvent(new Event('input')); });
     r = await plan('ai-live-camera.png');
     console.log(`PASS live camera (Chromium fake device): ${r.error || r.preview.slice(0, 200)}`);
+    await page.click(q('ai-method-act')); await sleep(3000);
+    assert.equal(await page.$eval(q('ai-live'), (el) => el.hidden), true, 'live note must go away with the camera method');
+    assert.equal(detectors(), 0, 'live detector must stop when leaving Vision + FK/IK');
+    console.log('PASS live detection stops when the method changes');
+    await page.click(q('ai-method-hybrid')); await page.select(q('ai-source'), ''); await sleep(3000);
+    assert.ok(detectors() >= 1, 'live detector did not restart');
+    await page.evaluate(() => [...document.querySelectorAll('.sidebar-nav button')].find((b) => b.textContent.trim() === 'Execution History').click());
+    await sleep(3000);
+    assert.equal(detectors(), 0, 'live detector must stop when leaving the page');
+    console.log('PASS live detection stops when leaving the page');
     assert.deepEqual(errors, []);
     const log = path.join(home, 'user-data', 'logs');
     record.stationLog = fs.readdirSync(log).flatMap((f) => fs.readFileSync(path.join(log, f), 'utf8').split('\n').filter((l) => l.includes('"ai_')));

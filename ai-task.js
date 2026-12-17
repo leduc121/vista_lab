@@ -14,7 +14,9 @@ const { telemetrySample } = require('./program-execution');
 
 const PLAN_VALID_MS = 5 * 60_000;
 const POSE_VALID_MS = 2 * 60_000;
-const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, detect: 60_000, pose: 30_000, check: 60_000 };
+const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, detect: 60_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
+const IDLE_DETECT_MS = 15_000;
+const MAX_DETECT_IMAGE = 2_000_000;
 const METHODS = ['hybrid', 'act', 'smolvla'];
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
 const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
@@ -22,6 +24,7 @@ const shortText = (value, max) => (typeof value === 'string' && value.length <= 
 class AiTask {
   constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now }) {
     Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now });
+    this.detector = null; this.detecting = null; this.detectIdle = null;
     this.planner = null; this.runner = null; this.pose = null; this.plan = null; this.points = []; this.sample = null; this.last = null; this.stopping = false;
   }
 
@@ -201,6 +204,70 @@ class AiTask {
 
   runStatus() {
     return { running: Boolean(this.runner), stopping: this.stopping, last: this.last, sample: this.sample, ageMs: this.sample ? Math.max(0, this.now() - this.sample.receivedAt) : null };
+  }
+
+  /**
+   * Live view detection: read only. One long-lived ai_worker.py (detection only: no model, no serial port, no station Python, no arbiter) answers one frame at a time;
+   * a second frame while one is pending is refused so the renderer cannot queue work. The child ends by itself after IDLE_DETECT_MS without a frame.
+   */
+  detect(request = {}) {
+    if (!this.exists(this.python)) return Promise.reject(new Error('vla_runtime_missing'));
+    const { id, image } = request;
+    if (typeof id !== 'string' || !/^[\w-]{1,40}$/.test(id)) return Promise.reject(fail('BAD_REQUEST', 'Thiếu mã khung hình.'));
+    if (typeof image !== 'string' || !/^data:image\/(jpeg|png);base64,/.test(image) || image.length > MAX_DETECT_IMAGE) return Promise.reject(fail('BAD_IMAGE', 'Ảnh không hợp lệ hoặc quá lớn.'));
+    if (this.detecting) return Promise.reject(fail('BUSY', 'Đang nhận diện khung hình trước.'));
+    const child = this._detectorChild();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.stopDetect(); reject(fail('TIMEOUT', 'Nhận diện quá thời gian chờ.')); }, TIMEOUT_MS.detectFrame);
+      this.detecting = { id, resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } };
+      clearTimeout(this.detectIdle);
+      this.detectIdle = setTimeout(() => this.stopDetect(), IDLE_DETECT_MS);
+      this.detectIdle.unref?.();
+      try { child.stdin.write(`${JSON.stringify({ id, image, detector: request.detector === 'yolo' ? 'yolo' : 'color' })}\n`); } catch { this.stopDetect(); }
+    });
+  }
+
+  _detectorChild() {
+    if (this.detector) return this.detector;
+    const keep = ['PATH', 'HOME', 'LANG', 'VISTA_VLA_HOME', 'VISTA_YOLO_WEIGHTS', 'CUDA_VISIBLE_DEVICES'];
+    const env = { ...Object.fromEntries(keep.filter((k) => this.env[k] !== undefined).map((k) => [k, this.env[k]])), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
+    const child = this.spawn(this.python, [path.join(this.dir, 'ai_worker.py'), 'detect-stream'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let buffer = '';
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+        let message; try { message = JSON.parse(line); } catch { continue; }
+        const pending = this.detecting;
+        if (!pending || message.id !== pending.id) continue;
+        this.detecting = null;
+        if (message.type === 'detections') pending.resolve({ id: message.id, detections: message.detections, imageSize: message.imageSize, seconds: message.seconds });
+        else if (message.type === 'error') pending.reject(fail(message.code || 'WORKER_FAILED', message.message || 'Nhận diện lỗi.'));
+      }
+    });
+    child.stderr?.on?.('data', () => {});
+    child.stdin.on?.('error', () => {});
+    const ended = () => {
+      if (this.detector === child) this.detector = null;
+      const pending = this.detecting; this.detecting = null; clearTimeout(this.detectIdle);
+      pending?.reject(fail('CANCELLED', 'Đã dừng nhận diện.'));
+    };
+    child.once('error', ended); child.once('close', ended);
+    this.detector = child;
+    return child;
+  }
+
+  /** Ends the live detector (leaving the page, another method, idle). Safe to call any time; touches nothing else. */
+  stopDetect() {
+    const child = this.detector;
+    clearTimeout(this.detectIdle);
+    if (!child) return false;
+    this.detector = null;
+    try { child.stdin.end(); } catch { /* already closed */ }
+    child.kill('SIGTERM');
+    const pending = this.detecting; this.detecting = null;
+    pending?.reject(fail('CANCELLED', 'Đã dừng nhận diện.'));
+    return true;
   }
 
   /** Never gated. */

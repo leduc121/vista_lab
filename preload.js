@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   },
   aiStatus: () => ipcRenderer.invoke('ai:status'),
   aiPlan: (request) => ipcRenderer.invoke('ai:plan', request),
+  aiDetect: (request) => ipcRenderer.invoke('ai:detect', request),
+  aiDetectStop: () => ipcRenderer.invoke('ai:detect-stop'),
   aiCancel: () => ipcRenderer.invoke('ai:cancel'),
   aiPose: () => ipcRenderer.invoke('ai:pose'),
   aiCalibrationPoint: (pixel) => ipcRenderer.invoke('ai:calibration-point', pixel),

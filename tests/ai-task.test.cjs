@@ -83,3 +83,59 @@ test('an old plan expires', async () => {
   r.advance(PLAN_VALID_MS + 1);
   assert.throws(() => r.task.start(planId, { supported: true }), /PLAN_EXPIRED/);
 });
+
+function detectorRig({ now = () => 1 } = {}) {
+  const spawned = []; const arbiter = new HardwareArbiter();
+  const spawn = (python, args) => {
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.written = []; child.killed = false;
+    child.stdin = { on() {}, write(text) { child.written.push(JSON.parse(text)); }, end() {} };
+    child.kill = () => { child.killed = true; queueMicrotask(() => child.emit('close', null)); };
+    spawned.push({ python, args, child });
+    return child;
+  };
+  const task = new AiTask({ python: '/vla/python', dir: '/app/vla', workDir: os.tmpdir(), arbiter, spawn, exists: () => true, now, env: { PATH: '/bin', SECRET: 'x' }, station: () => { throw new Error('station must not be read'); } });
+  const reply = (index, message) => spawned[index].child.stdout.emit('data', Buffer.from(`${JSON.stringify(message)}\n`));
+  return { task, spawned, reply, arbiter };
+}
+const frame = (id) => ({ id, image: 'data:image/jpeg;base64,AA==' });
+
+test('live detection: one read-only child, the answer belongs to its own frame, a second frame while one is pending is refused', async () => {
+  const r = detectorRig();
+  const first = r.task.detect(frame('f1'));
+  assert.equal(r.spawned.length, 1);
+  assert.deepEqual(r.spawned[0].args, ['/app/vla/ai_worker.py', 'detect-stream']);      // the VLA python, never the station python or ai_execute.py
+  assert.equal(r.spawned[0].python, '/vla/python');
+  await assert.rejects(r.task.detect(frame('f2')), /BUSY/);
+  r.reply(0, { type: 'detections', id: 'other', detections: [] });                       // an answer for another frame is ignored
+  r.reply(0, { type: 'detections', id: 'f1', detections: [{ label: 'red block', bbox: [1, 2, 3, 4], center: [2, 3], confidence: 0.9 }], imageSize: [640, 480], seconds: 0.03 });
+  assert.deepEqual((await first).detections.map((d) => d.label), ['red block']);
+  const second = r.task.detect({ ...frame('f2'), detector: 'yolo' });
+  assert.equal(r.spawned.length, 1);                                                     // the child is reused
+  assert.equal(r.spawned[0].child.written.at(-1).detector, 'yolo');
+  r.reply(0, { type: 'error', id: 'f2', code: 'BAD_IMAGE', message: 'x' });
+  await assert.rejects(second, /BAD_IMAGE/);
+  assert.equal(r.arbiter.owner, OWNERS.NONE);                                           // never takes the hardware arbiter
+  assert.equal(r.task.stopDetect(), true);
+  assert.equal(r.spawned[0].child.killed, true);
+  assert.equal(r.task.stopDetect(), false);
+});
+
+test('live detection: bad input is refused before anything is spawned; leaving the page ends the child and the pending frame', async () => {
+  const r = detectorRig();
+  for (const bad of [{}, { id: 'x y', image: 'data:image/jpeg;base64,AA==' }, { id: 'a', image: 'file:///etc/passwd' }, { id: 'a', image: `data:image/jpeg;base64,${'A'.repeat(2_100_000)}` }]) await assert.rejects(r.task.detect(bad), /BAD_/);
+  assert.equal(r.spawned.length, 0);
+  const pending = r.task.detect(frame('f1'));
+  r.task.stopDetect();
+  await assert.rejects(pending, /CANCELLED/);
+  await r.task.detect(frame('f2')).catch(() => {});
+  assert.equal(r.spawned.length, 2);
+  r.task.stopDetect();
+});
+
+test('live detection does not disturb planning or a run: Start and STOP gates are unchanged', async () => {
+  const r = rig();
+  r.task.detect({ id: 'f1', image: 'data:image/jpeg;base64,AA==' }).catch(() => {});
+  assert.ok(r.calls.some((c) => c.args[1] === 'detect-stream'));
+  assert.equal(r.task.stop(), false);
+  r.task.stopDetect();
+});

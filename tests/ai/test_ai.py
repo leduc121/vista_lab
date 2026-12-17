@@ -1,5 +1,7 @@
+import base64
 import json
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -189,6 +191,36 @@ class Execution(unittest.TestCase):
         for bad in ({}, {'waypoints': [{'joints': [0] * 5, 'gripper': float('nan')}] * 3}, {'waypoints': [{'joints': [0] * 4, 'gripper': 1}] * 3}):
             with self.assertRaises(ai_execute.Rejected):
                 ai_execute.actions_of(bad)
+
+
+class LiveDetection(unittest.TestCase):
+    """`ai_worker.py detect-stream`: the read-only detector behind the live camera view."""
+
+    def run_stream(self, frames):
+        data = lambda path: 'data:image/jpeg;base64,' + base64.b64encode(Path(path).read_bytes()).decode()
+        lines = [json.dumps({'id': 'a', 'image': data(ROOT / 'vla/samples_ai/table-top.jpg')}), json.dumps({'id': 'bad', 'image': 'data:image/png;base64,AAAA'}),
+                 'not json', json.dumps({'id': 'b', 'image': data(ROOT / 'vla/samples_ai/table-top.jpg'), 'detector': 'color'})][:frames]
+        done = subprocess.run([sys.executable, str(ROOT / 'vla/ai_worker.py'), 'detect-stream'], input='\n'.join(lines) + '\n', capture_output=True, text=True, timeout=120)
+        return done.returncode, [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+
+    def test_frames_in_order_with_their_own_boxes_and_errors_do_not_end_the_stream(self):
+        code, out = self.run_stream(4)
+        self.assertEqual(code, 0)
+        self.assertEqual([m['type'] for m in out], ['ready', 'detections', 'error', 'error', 'detections'])
+        self.assertEqual([m.get('id') for m in out[1:]], ['a', 'bad', None, 'b'])
+        red = [d for d in out[1]['detections'] if d['label'].startswith('red')]
+        self.assertEqual(len(red), 1)
+        x0, y0, x1, y1 = red[0]['bbox']
+        self.assertTrue(x0 < 250 < x1 and y0 < 250 < y1)          # the drawn red block is centred at (250, 250) in table-top.jpg
+        self.assertEqual(out[1]['imageSize'], [640, 480])
+        self.assertEqual(out[1]['detections'], out[4]['detections'])
+        self.assertEqual(out[2]['code'], 'BAD_IMAGE')
+
+    def test_the_stream_has_no_robot_or_model_imports(self):
+        source = (ROOT / 'vla/ai_worker.py').read_text()
+        body = source[source.index('def detect_stream'):source.index('def main')]
+        for word in ('serial', 'vista_edge', 'torch', 'infer_policy', 'send_action', 'open('):
+            self.assertNotIn(word, body)
 
 
 if __name__ == '__main__':

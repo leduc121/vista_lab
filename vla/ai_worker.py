@@ -3,6 +3,7 @@
 It has no serial, Edge, API or motor code. It reads one JSON request on stdin and prints JSON lines (same protocol as vla_demo.py).
 
     python ai_worker.py status | detect | plan | calibrate        < request.json
+    python ai_worker.py detect-stream                             one JSON frame per stdin line -> one detections line (live view, read only)
 """
 from __future__ import annotations
 
@@ -300,6 +301,31 @@ def status():
          yolo=bool(os.path.isfile(os.environ.get('VISTA_YOLO_WEIGHTS', ''))))
 
 
+def detect_stream():
+    """Live view: stays alive and answers one frame per stdin line, until stdin closes. Detection only: no plan, no model, no robot, nothing is written to disk.
+
+    in:  {"id": "...", "image": "data:image/jpeg;base64,...", "detector": "color" | "yolo"}
+    out: {"type": "detections", "id", "detections", "imageSize", "seconds"} or {"type": "error", "id", "code", "message"}; one frame failing does not end the stream.
+    """
+    emit('ready')
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        frame_id = None
+        try:
+            request = json.loads(line)
+            frame_id = str(request.get('id', ''))[:40]
+            rgb = decode(request.get('image'))
+            started = time.monotonic()
+            detections = vision.detect(rgb, 'yolo' if request.get('detector') == 'yolo' else 'color')
+            emit('detections', id=frame_id, detections=detections, imageSize=[int(rgb.shape[1]), int(rgb.shape[0])], seconds=round(time.monotonic() - started, 3))
+        except Refused as error:
+            emit('error', id=frame_id, code=error.code, message=str(error))
+        except Exception as error:
+            emit('error', id=frame_id, code='WORKER_FAILED', message=f'{type(error).__name__}: {str(error)[:200]}')
+    return 0
+
+
 def main(argv=None):
     command = (argv or sys.argv[1:] or [''])[0]
     os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
@@ -307,6 +333,8 @@ def main(argv=None):
     try:
         if command == 'status':
             return status()
+        if command == 'detect-stream':
+            return detect_stream()
         request = json.loads(sys.stdin.read() or '{}')
         if command == 'plan':
             return plan(request)

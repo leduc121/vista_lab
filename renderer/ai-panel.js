@@ -39,11 +39,16 @@ const loadImage = (url) => {
   if (!url.startsWith('data:')) images.set(url, promise);
   return promise;
 };
+const LIVE_INTERVAL_MS = 250;   // at most 4 detections a second: the GTX 1650 also draws the Digital Twin
+const LIVE_FRESH_MS = 1500;      // boxes older than this are not drawn
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const near = (d, target) => Boolean(target) && d.label === target.label && Math.hypot(d.center[0] - target.center[0], d.center[1] - target.center[1]) < 40;
 const clock = (ms) => new Date(ms).toLocaleTimeString('vi-VN', { hour12: false });
 
 export function mountAiTask({ h, bridge, host, onDispose }) {
   let data = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, calibrating = false, trayMode = false, trayPixel = null, calibrationPixels = [];
   let activePhase = '', runStartedAt = 0, firstLoad = true;
+  let liveRunning = false, liveToken = 0, live = null, liveFps = 0, liveErrors = 0, liveError = '', frameNo = 0, inflight = null;
   const errorBox = h('div', { class: 'err', role: 'alert', 'data-testid': 'ai-error' });
   const runtimeDot = h('span', { class: 'ai-dot' });
   const runtimeLine = h('p', { class: 'ai-runtime', role: 'status', 'data-testid': 'ai-runtime' }, 'Đang kiểm tra môi trường AI…');
@@ -57,7 +62,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const sourceSelect = h('select', { 'aria-label': 'Nguồn ảnh', 'data-testid': 'ai-source', onchange: () => { memory.source = sourceSelect.value; clearResult(); void openSources(); } });
   const cameras = h('div', { class: 'ai-cameras', 'data-testid': 'ai-cameras' });
   const sourceBadge = h('span', { class: 'ai-chip' }, '—');
-  const detectionChip = h('p', { class: 'faint ai-twin-note', hidden: true });
+  const detectionChip = h('p', { class: 'faint ai-twin-note', hidden: true, role: 'status', 'data-testid': 'ai-live' });
   const cameraVeil = h('div', { class: 'ai-veil' }, swirl(32));
   const calibrationHud = h('p', { class: 'ai-hud', hidden: true });
   const prompt = h('textarea', { rows: '2', 'data-testid': 'ai-prompt', maxlength: '300', 'aria-label': 'Câu lệnh cho robot', placeholder: 'Ví dụ: Move the red block into the tray.',
@@ -188,6 +193,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     sourceBadge.textContent = chosen ? 'ẢNH MẪU' : live ? 'LIVE' : failed ? 'KHÔNG CÓ CAMERA' : '—';
     sourceBadge.className = `ai-chip ${chosen ? '' : live ? 'live' : 'bad'}`;
     lift(cameraVeil);
+    syncLive();
     paint();
     sync();
   }
@@ -196,8 +202,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   function overlay(context) {
     const r = memory.result;
     context.font = '600 17px sans-serif'; context.textBaseline = 'alphabetic';
-    for (const d of r?.detections || []) {
-      const [x0, y0, x1, y1] = d.bbox, color = BOX[d.color] || '#ecf2f1', chosen = r.target && d.center[0] === r.target.center[0] && d.center[1] === r.target.center[1];
+    for (const d of liveFresh() ? live.detections : r?.detections || []) {
+      const [x0, y0, x1, y1] = d.bbox, color = BOX[d.color] || '#ecf2f1', chosen = near(d, r?.target);
       context.strokeStyle = color; context.lineWidth = chosen ? 5 : 2;
       context.strokeRect(x0, y0, x1 - x0, y1 - y0);
       const tag = `${d.label} ${Math.round(d.confidence * 100)}%${chosen ? ' · GẮP' : ''}`, width = context.measureText(tag).width + 12, top = Math.max(0, y0 - 24);
@@ -237,6 +243,67 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     }
   }
   const painter = setInterval(() => { if (Object.keys(videos).length) void paint(); }, 66);
+
+  // ---- live object detection (Vision + FK/IK with a camera open): one frame in flight, results drawn over the newest video frame ------------------
+  const liveFresh = () => liveRunning && live && performance.now() - live.at < LIVE_FRESH_MS;
+  const liveWanted = () => alive && !document.hidden && memory.method === 'hybrid' && Boolean(videos.top) && Boolean(data?.runtime?.ready);
+
+  function updateChip() {
+    const parts = [];
+    if (liveRunning) parts.push(live ? `Trực tiếp · ${liveFps.toFixed(1)} FPS · ${Math.round(live.seconds * 1000)} ms · ${live.detections.length} vật` : 'Trực tiếp · đang khởi động bộ nhận diện…');
+    if (liveError) parts.push(liveError);
+    if (memory.resultAt) parts.push(`Preview lúc ${clock(memory.resultAt)}`);
+    detectionChip.textContent = parts.join(' · ');
+    detectionChip.hidden = !parts.length;
+  }
+
+  function stopLive() {
+    const was = liveRunning;
+    liveRunning = false; liveToken += 1; live = null; liveFps = 0; liveErrors = 0;
+    if (was) {
+      // A frame that was already on its way may reach the main process after this stop and start a detector again: stop once more when it has settled.
+      const pending = inflight, stop = () => bridge.aiDetectStop?.().catch(() => {});
+      void stop(); pending?.then(stop, stop);
+    }
+    updateChip();
+  }
+
+  function syncLive() {
+    if (liveWanted()) { if (!liveRunning) void runLive(); } else if (liveRunning) stopLive();
+  }
+
+  async function runLive() {
+    const token = ++liveToken;
+    liveRunning = true; liveError = ''; live = null; updateChip();
+    const scratch = document.createElement('canvas'); scratch.width = 640; scratch.height = 480;
+    let last = 0;
+    while (token === liveToken && liveRunning) {
+      const began = performance.now(), video = videos.top;
+      if (busy || !video || video.readyState < 2) { await wait(150); continue; }
+      scratch.getContext('2d').drawImage(video, 0, 0, 640, 480);   // the frame that is sent is the frame the boxes belong to
+      try {
+        inflight = bridge.aiDetect({ id: `f${++frameNo}`, image: scratch.toDataURL('image/jpeg', 0.7), detector: detectorSelect.value });
+        const reply = await inflight;
+        if (token !== liveToken) return;
+        const now = performance.now();
+        if (last) liveFps = liveFps ? liveFps * 0.7 + (1000 / (now - last)) * 0.3 : 1000 / (now - last);
+        last = now; liveErrors = 0; liveError = '';
+        live = { at: began, detections: reply.detections || [], seconds: reply.seconds || 0 };
+        drawObjects(true);
+      } catch (error) {
+        if (token !== liveToken) return;
+        const text = aiErrorText(error);
+        if (/\((BUSY|CANCELLED)\)/.test(text)) { await wait(200); continue; }
+        liveErrors += 1;
+        if (liveErrors >= 3) { stopLive(); liveError = `Nhận diện trực tiếp đã dừng: ${text}`; updateChip(); return; }
+        await wait(1000); continue;
+      }
+      updateChip();
+      await wait(Math.max(0, LIVE_INTERVAL_MS - (performance.now() - began)));
+    }
+  }
+  const onVisibility = () => syncLive();
+  document.addEventListener('visibilitychange', onVisibility);
 
   function grab() {
     const frames = {};
@@ -285,17 +352,20 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   function clearResult() {
     memory.result = null; memory.resultAt = null; clearInterval(player); activePhase = '';
     taskBox.replaceChildren(); objectsBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa xem trước.')); phasesBox.replaceChildren(h('li', { class: 'faint' }, 'Chưa có kế hoạch.'));
-    detectionChip.hidden = true; setBar(twinBar, 0);
+    updateChip(); setBar(twinBar, 0);
     replayButton.disabled = true; twinNote.textContent = 'Digital Twin: chưa có kế hoạch.'; errorBox.textContent = ''; void paint(); sync();
   }
 
-  function drawObjects() {
-    const r = memory.result;
-    if (!r) { objectsBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa xem trước.')); return; }
+  let objectsAt = 0;
+  function drawObjects(throttled = false) {
+    const r = memory.result, now = performance.now();
+    if (throttled && now - objectsAt < 1000) return;   // live boxes change several times a second; the list follows once a second so it does not flicker
+    objectsAt = now;
     if (memory.method !== 'hybrid') { objectsBox.replaceChildren(h('p', { class: 'faint' }, 'Policy không tách từng vật: nó nhìn cả ảnh và cho ra action.')); return; }
-    const found = r.detections || [];
+    const found = liveFresh() ? live.detections : r?.detections;
+    if (!found) { objectsBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa xem trước.')); return; }
     objectsBox.replaceChildren(found.length ? h('ul', {}, found.map((d) => {
-      const chosen = r.target && d.center[0] === r.target.center[0] && d.center[1] === r.target.center[1];
+      const chosen = near(d, r?.target);
       return h('li', { class: chosen ? 'chosen' : '' }, h('i', { style: `background:${BOX[d.color] || '#ecf2f1'}` }), h('span', {}, `${d.label}${COLOR_NAME[d.color] ? ` (${COLOR_NAME[d.color]})` : ''}`), h('b', {}, `${Math.round(d.confidence * 100)}%`), chosen ? h('em', {}, 'sẽ gắp') : '');
     })) : h('p', { class: 'faint' }, 'Không thấy vật nào trong ảnh.'));
   }
@@ -315,8 +385,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     if (!r) return taskBox.replaceChildren();
     const fact = (k, v) => [h('dt', {}, k), h('dd', {}, v)];
     const s = r.summary, m = r.measurements;
-    detectionChip.hidden = false;
-    detectionChip.textContent = `Nhận diện lúc ${clock(memory.resultAt || Date.now())}${memory.method === 'hybrid' ? ` · ${(r.detections || []).length} vật` : ''}`;
+    updateChip();
     taskBox.replaceChildren(
       h('div', { class: 'program-card-head' }, h('h3', {}, r.taskText || 'Kế hoạch'), h('span', { class: `op-badge ${r.trajectory ? 'ok' : 'bad'}` }, r.trajectory ? 'CÓ KẾ HOẠCH' : 'KHÔNG CHẠY ĐƯỢC')),
       r.refusal ? h('p', { class: 'err' }, `${r.refusal.reason} (${r.refusal.code})`) : '',
@@ -428,7 +497,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   }
 
   const stopProgress = bridge.onAiProgress?.((p) => { progress.textContent = p.stage; });
-  onDispose?.(() => { alive = false; clearInterval(painter); clearInterval(player); clearInterval(poll); stopStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); });
+  onDispose?.(() => { alive = false; stopLive(); document.removeEventListener('visibilitychange', onVisibility); clearInterval(painter); clearInterval(player); clearInterval(poll); stopStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); });
 
   optionsRow.append(h('label', {}, 'Model', modelSelect), h('label', {}, 'Bộ phát hiện', detectorSelect), modelStatus);
   clearResult();

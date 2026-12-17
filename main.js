@@ -686,8 +686,10 @@ app.whenReady().then(() => {
   const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
   const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog });
   const aiProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('ai:progress', progress); };
-  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); });
+  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); });
   registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
+  registerHandle('ai:detect', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.detect(request); });   // read only: camera frame in, boxes out
+  registerHandle('ai:detect-stop', async () => { await operatorAuth.assertAuthorized(); return { stopped: aiTask.stopDetect() }; });
   registerHandle('ai:plan', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.makePlan(request, aiProgress); });
   registerHandle('ai:cancel', async () => { await operatorAuth.assertAuthorized(); return aiTask.cancel(); });
   registerHandle('ai:pose', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.readPose(); });

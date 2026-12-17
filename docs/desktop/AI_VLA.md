@@ -34,6 +34,8 @@ prompt -> language.py (luật, Anh/Việt) -> phương án do Operator chọn
 -> Digital Twin -> kiểm tra giới hạn trạm + MuJoCo (không mở cổng) -> Start -> ai_execute.py (dùng vista_edge) -> telemetry, STOP
 ```
 
+Live Object Detection (chỉ Vision + FK/IK khi đang mở camera): `ai:detect` là IPC chỉ đọc (cần Operator), gửi một khung hình JPEG và nhận về các hộp; `ai_worker.py detect-stream` là một tiến trình riêng chỉ làm nhận diện (không model, không cổng serial, không `vista_edge`, không arbiter phần cứng). Tối đa 4 khung/giây, mỗi lần một khung, hộp thuộc về chính khung vừa gửi và biến mất sau 1,5 s nếu không có kết quả mới. Preview luôn chụp khung mới để lập kế hoạch. Dừng khi chuyển sang ACT/SmolVLA, rời trang, ẩn cửa sổ, hoặc sau 15 s không có khung (`ai:detect-stop`).
+
 Vision + FK/IK không phải VLA. ACT không đọc câu chữ: prompt chỉ chọn tác vụ, tác vụ khác bị từ chối.
 
 Start chỉ mở khi: ảnh từ camera đang chạy, tư thế đọc từ robot, kế hoạch dưới 5 phút, qua kiểm tra trạm, đúng Robot Resource, Operator hợp lệ, đã tick "tay robot đã được đỡ". Renderer không gửi được quỹ đạo.
@@ -54,6 +56,7 @@ Start chỉ mở khi: ảnh từ camera đang chạy, tư thế đọc từ robo
 | VERIFIED_REAL_MODEL_INFERENCE | ACT ×2 và SmolVLA trên GTX 1650. Bước đầu của `lichtphyz` lệch 0–3° so với action đã ghi của chính tác giả (kiểm tra nối dây, không phải độ tốt trên robot VISTA). YOLO của bạn nhận ra đèn halogen trên frame video demo; bộ màu nhận đúng khối đỏ trên ảnh thật (0,97). |
 | VERIFIED_SIMULATION | `docs/acceptance/ai-vla/execution-fake-driver.json`: chạy hết và STOP bằng FakeDriver, agent thật, giới hạn thật, MuJoCo kiểm tra tự va chạm. Không mô phỏng tiếp xúc hay lực gắp. |
 | VERIFIED_DESKTOP_UI | `scripts/ai-task-e2e.cjs` trên source và trên bản đóng gói `--dir` (6/6 bước, sau mọi thay đổi code); `scripts/vla-demo-e2e.cjs` trên bản đóng gói. Ảnh và `ai-e2e.json` trong `docs/acceptance/ai-vla/` lấy từ bản đóng gói. Đăng nhập là stub, camera là thiết bị giả của Chromium. Chưa phải AppImage/deb đã cài. |
+| VERIFIED_INTEGRATION (Live Detection) | `tests/ai-task.test.cjs` (một khung tại một thời điểm, không chạm arbiter hay Python của trạm, dừng đúng lúc), `tests/ai/test_ai.py` (khung nào ra hộp nấy, lỗi một khung không ngắt luồng), e2e: 4 FPS, tiến trình nhận diện biến mất khi đổi phương án và khi rời trang; khung hình giao diện trung bình 14 ms, không long task. |
 | VERIFIED_INTEGRATION | `npm test` chạy tuần tự: 27 + 265 test Desktop (gồm cổng Start, STOP, phân quyền IPC) và 16 test Python `tests/ai/`, không lỗi; `npm run typecheck` qua. |
 | PENDING_PHYSICAL_ACCEPTANCE | Camera thật, calibration, đọc tư thế, mọi chuyển động. Xem `AI_VLA_PHYSICAL_ACCEPTANCE.md`. |
 

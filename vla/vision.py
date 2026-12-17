@@ -43,9 +43,15 @@ def detect_colors(rgb: np.ndarray) -> list[dict]:
     return sorted(found, key=lambda d: (d['bbox'][1], d['bbox'][0]))
 
 
+_YOLO: dict = {}   # one loaded model per weights file: the live view calls this several times a second
+
+
 def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
     from ultralytics import YOLO
-    result = YOLO(weights)(rgb[..., ::-1], verbose=False, conf=0.4)[0]
+    if weights not in _YOLO:
+        _YOLO.clear()
+        _YOLO[weights] = YOLO(weights)
+    result = _YOLO[weights](rgb[..., ::-1], verbose=False, conf=0.4)[0]
     found = []
     for box in result.boxes or []:
         x0, y0, x1, y1 = (float(v) for v in box.xyxy[0])
