@@ -27,7 +27,7 @@ async function mount({ calibration = null, commissioned = true, plan = { planId:
     aiStatus: async () => status, aiModels: async () => ({ models: [] }), onAiProgress: () => () => {}, aiRunStatus: async () => ({ running: false }), aiDetect: async () => ({ detections: [] }), aiDetectStop: async () => ({}),
     aiPose: async () => { calls.pose += 1; return { pose: [0, 0, 0, 0, 0, 0] }; },
     aiCalibrationBegin: async () => { calls.begin += 1; return {}; },
-    aiCalibrationPoint: async () => { calls.point += 1; await wait(pointDelay); if (pointFails) throw new Error('ai:DUPLICATE_POINT:Robot chưa di chuyển'); return { points: calls.point, timing: { checkMs: 10, readMs: 20 } }; },
+    aiCalibrationPoint: async (pixel, index) => { calls.point += 1; (calls.args ||= []).push([pixel, index]); await wait(pointDelay); if (pointFails) throw new Error('ai:DUPLICATE_POINT:Robot chưa di chuyển'); return { points: calls.point, timing: { checkMs: 10, readMs: 20 } }; },
     aiCalibrationUndo: async () => { calls.undo += 1; return {}; }, aiCalibrationReset: async () => { calls.reset += 1; return {}; },
     aiCalibrationSave: async (r) => { calls.save.push(r); status.calibration = { points: 5, rmsMm: 2.1, checkMm: 3.2, hasTray: true }; return { calibration: { rmsMm: 2.1, checkMm: 3.2 } }; },
     aiPlan: async () => { calls.plan += 1; await wait(20); return plan; }, aiStart: async (id, s) => { calls.start.push([id, s]); return {}; }, aiStop: async () => ({}), aiCancel: async () => ({}),
@@ -151,4 +151,25 @@ test('set up once: prompt, heights, detector and the camera exposure come back w
   assert.match(second.$('ai-setup').querySelector('summary').textContent, /đầy đủ/);      // nothing to enter again
   assert.equal(second.$('ai-setup').open, false);                                           // and collapsed
   second.dispose();
+});
+
+test('calibration: the panel sits below the camera (never over it), clicks map to image pixels at any display size, and one point can be re-recorded alone', async () => {
+  const ui = await mount();
+  click(ui.window, ui.$('ai-calibrate')); await flush();
+  const view = ui.host.querySelector('.ai-view');
+  assert.equal(view.contains(ui.$('ai-calpanel')), false);                         // not an overlay on the picture
+  const c = ui.$('ai-canvas-top');
+  c.getBoundingClientRect = () => ({ left: 100, top: 50, width: 320, height: 240 });  // the picture is shown at half size
+  click(ui.window, c, { clientX: 100 + 160, clientY: 50 + 120 }); await wait(80);      // the centre of the displayed picture
+  assert.deepEqual(ui.calls.args[0][0].map(Math.round), [320, 240]);                // = the centre pixel of the 640x480 frame
+  click(ui.window, c, { clientX: 100, clientY: 50 }); await wait(80);                 // the top-left corner of the picture is clickable
+  assert.deepEqual(ui.calls.args[1][0].map(Math.round), [0, 0]);
+  for (const [x, y] of [[500, 100], [500, 400]]) { click(ui.window, c, { clientX: 100 + x / 2, clientY: 50 + y / 2 }); await wait(80); }
+  const chips = [...ui.$('ai-calpanel').querySelectorAll('.ai-calsteps button')];
+  chips[1].click(); await wait(10);                                                    // point 2 only
+  click(ui.window, c, { clientX: 100 + 150, clientY: 50 + 40 }); await wait(80);
+  assert.equal(ui.calls.args.at(-1)[1], 1);                                           // replaced index 1, nothing else redone
+  assert.equal(ui.$('ai-calpanel').querySelectorAll('.done').length, 4);
+  assert.equal(ui.calls.reset, 0);
+  ui.dispose();
 });

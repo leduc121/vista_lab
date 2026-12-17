@@ -141,16 +141,15 @@ class CalibrationChecks(unittest.TestCase):
         self.assertTrue(result['hasTray'])
         self.assertEqual(len(result['points']), 5)
 
-    def test_wrong_check_point_is_refused(self):
+    def test_a_large_error_is_reported_not_used_as_a_cut_off(self):
         bad = self.touch(self.CHECK); bad['pixel'] = [bad['pixel'][0] + 80, bad['pixel'][1] + 80]
-        with self.assertRaises(ai_worker.Refused) as ctx:
-            self.run_calibrate({'points': [self.touch(j) for j in self.POSES], 'check': bad})
-        self.assertIn('kiểm tra', str(ctx.exception))
+        result = self.run_calibrate({'points': [self.touch(j) for j in self.POSES], 'check': bad})
+        self.assertGreater(result['checkMm'], 15)          # saved all the same: the Operator reads the number
 
-    def test_points_bunched_together_are_refused(self):
-        near = [self.touch([20 + i, -20, 60, 40, 0]) for i in range(4)]
+    def test_a_degenerate_transform_is_still_refused(self):
+        same = [self.touch(self.POSES[0])] * 4
         with self.assertRaises(ai_worker.Refused):
-            self.run_calibrate({'points': near})
+            self.run_calibrate({'points': same})
 
 
 class Halogen(unittest.TestCase):

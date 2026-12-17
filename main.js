@@ -706,12 +706,12 @@ app.whenReady().then(() => {
   // robot is read. The timing of each phase is returned so a slow click can be traced to its cause.
   let calibrationBound = false;
   registerHandle('ai:calibration-begin', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); calibrationBound = true; return aiTask.resetCalibrationPoints(); });
-  registerHandle('ai:calibration-point', async (pixel) => {
+  registerHandle('ai:calibration-point', async (pixel, index) => {
     const started = Date.now();
     await operatorAuth.assertAuthorized();
     if (!calibrationBound) throw new Error('calibration_not_started');
     const checkedAt = Date.now();
-    const point = await aiTask.addCalibrationPoint(pixel);
+    const point = await aiTask.addCalibrationPoint(pixel, Number.isInteger(index) ? index : null);
     return { ...point, timing: { checkMs: checkedAt - started, readMs: Date.now() - checkedAt } };
   });
   registerHandle('ai:calibration-undo', async () => { await operatorAuth.assertAuthorized(); return aiTask.undoCalibrationPoint(); });

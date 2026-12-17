@@ -50,7 +50,7 @@ const near = (d, target) => Boolean(target) && d.label === target.label && Math.
 const clock = (ms) => new Date(ms).toLocaleTimeString('vi-VN', { hour12: false });
 
 export function mountAiTask({ h, bridge, host, onDispose }) {
-  let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, cal = { on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '' }, topLabel = '';
+  let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, cal = { on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null }, topLabel = '';
   let activePhase = '', runStartedAt = 0, firstLoad = true;
   memory.real = false;                       // opening the app never starts in real mode
   let liveRunning = false, liveToken = 0, live = null, liveFps = 0, liveErrors = 0, liveError = '', frameNo = 0, inflight = null;
@@ -569,17 +569,22 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   // ---- camera calibration: panel on the camera view. 4 touched points -> 1 independent check point -> tray -> save. -------------------------------
   // One robot read at a time: a click while one is pending is dropped (never queued). The marker and spinner appear at once; a point counts only when it was recorded.
   const calStep = () => (cal.points.length < 4 ? 'points' : !cal.check ? 'check' : !cal.tray ? 'tray' : 'save');
-  const calText = () => ({ points: `Điểm ${cal.points.length + 1}/4: chạm mũi ngàm xuống mặt bàn, rồi bấm đúng mũi ngàm trên ảnh.`, check: 'Điểm kiểm tra: chạm một điểm KHÁC ở giữa vùng làm việc, rồi bấm trên ảnh.',
-    tray: 'Bấm vào giữa ô khay trứng muốn thả bóng.', save: 'Đủ dữ liệu. Bấm Lưu.' })[calStep()];
+  const calText = () => Number.isInteger(cal.editing) ? `Ghi lại điểm ${cal.editing < 4 ? cal.editing + 1 : 'K'}: chạm mũi ngàm tại vị trí mới, rồi bấm đúng mũi ngàm trên ảnh.` : cal.editing === 'tray' ? 'Bấm vào giữa ô khay trứng.' : ({ points: `Điểm ${cal.points.length + 1}/4: chạm mũi ngàm xuống mặt bàn, rồi bấm đúng mũi ngàm trên ảnh.`, check: 'Điểm kiểm tra: chạm một điểm KHÁC ở giữa vùng làm việc, rồi bấm trên ảnh.',
+    tray: 'Bấm vào giữa ô khay trứng muốn thả bóng.', save: 'Đủ dữ liệu. Bấm Lưu, hoặc bấm một số/K/T ở trên để ghi lại riêng điểm đó.' })[calStep()];
   const calPanel = h('div', { class: 'ai-calpanel', hidden: true, role: 'status', 'data-testid': 'ai-calpanel' });
-  const freshCal = () => ({ on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '' });
+  const freshCal = () => ({ on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null });
   function renderCal() {
     calPanel.hidden = !cal.on;
     if (!cal.on) return;
     const done = cal.points.length + (cal.check ? 1 : 0) + (cal.tray ? 1 : 0), idle = !cal.pending && !cal.saving;
     const labels = ['1', '2', '3', '4', 'K', 'T'];
     calPanel.replaceChildren(
-      h('div', { class: 'ai-calsteps' }, labels.map((label, i) => h('span', { class: i < done ? 'done' : i === done ? 'now' : '' }, label))),
+      h('div', { class: 'ai-calsteps' }, labels.map((label, i) => {
+        const recorded = i < 4 ? i < cal.points.length : i === 4 ? Boolean(cal.check) : Boolean(cal.tray);
+        const editing = cal.editing === (i === 5 ? 'tray' : i);
+        return h('button', { type: 'button', class: `${recorded ? 'done' : i === done ? 'now' : ''} ${editing ? 'edit' : ''}`, title: recorded ? 'Ghi lại riêng điểm này' : '', disabled: !idle || (!recorded && !editing),
+          onclick: () => { if (!recorded) return; cal.editing = editing ? null : (i === 5 ? 'tray' : i); cal.error = ''; renderCal(); } }, label);
+      })),
       h('p', { class: 'ai-caltext' }, cal.pending ? h('i', { class: 'ai-spin' }) : '', cal.pending ? ' Đang đọc tư thế robot…' : cal.saving ? ' Đang lưu…' : calText()),
       cal.error ? h('p', { class: 'ai-calerr' }, `${cal.error} Bấm lại để thử.`) : cal.note ? h('p', { class: 'faint' }, cal.note) : '',
       h('div', { class: 'ai-calbtns' },
@@ -598,16 +603,19 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     syncLive(); renderCal(); sync(); void paint();      // live detection pauses during calibration
   }
   async function calClick(pixel) {
-    const step = calStep();
     if (cal.pending || cal.saving) return;
     cal.error = '';
-    if (step === 'tray') { cal.tray = pixel; renderCal(); return; }
-    if (step === 'save') return;
+    if (cal.editing === 'tray') { cal.tray = pixel; cal.editing = null; renderCal(); return; }
+    const index = Number.isInteger(cal.editing) ? cal.editing : null, step = calStep();
+    if (index === null && step === 'tray') { cal.tray = pixel; renderCal(); return; }
+    if (index === null && step === 'save') return;
     cal.pending = { pixel }; renderCal();
     try {
-      const r = await bridge.aiCalibrationPoint(pixel);
+      const r = await bridge.aiCalibrationPoint(pixel, index === null ? undefined : index);
       if (!alive || !cal.on) return;
-      if (step === 'points') cal.points.push(pixel); else cal.check = pixel;
+      const slot = index === null ? (step === 'points' ? cal.points.length : 4) : index;
+      if (slot < 4) cal.points[slot] = pixel; else cal.check = pixel;
+      cal.editing = null;
       cal.note = r.timing ? `Đã ghi (${((r.timing.checkMs + r.timing.readMs) / 1000).toFixed(1)} s).` : 'Đã ghi.';
     } catch (error) { if (alive) cal.error = aiErrorText(error); }
     finally { cal.pending = null; if (alive) renderCal(); }
@@ -704,7 +712,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     h('div', { class: 'ai-stage' },
       h('section', { class: 'ai-pane', 'aria-label': 'Camera Live View' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Camera Live View'), sourceBadge, h('span', { class: 'ai-grow' }), sourceSelect),
-        h('div', { class: 'ai-view' }, cameras, calPanel, cameraVeil), detectionChip),
+        h('div', { class: 'ai-view' }, cameras, cameraVeil), calPanel, detectionChip),
       h('section', { class: 'ai-pane', 'aria-label': 'Digital Twin' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Digital Twin'), twinBadge, h('span', { class: 'ai-grow' }), replayButton),
         h('div', { class: 'ai-view' }, twinHost, twinVeil),

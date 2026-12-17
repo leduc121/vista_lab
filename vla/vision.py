@@ -21,7 +21,6 @@ HSV_RANGES = {   # OpenCV hue 0..179
     'blue': (((95, 100, 40), (130, 255, 255)),),
 }
 MIN_AREA, BLOCK_MAX_AREA = 0.0004, 0.03     # fraction of the image; bigger blobs are containers
-MAX_RMS_MM = 15.0
 
 
 def detect_colors(rgb: np.ndarray) -> list[dict]:
@@ -162,8 +161,9 @@ def fit_homography(points: list[dict]) -> dict:
         raise ValueError('Không tính được phép biến đổi từ các điểm này.')
     error = np.linalg.norm(project(matrix, pixel) - xy, axis=1)
     rms = float(np.sqrt(np.mean(error ** 2)) * 1000)
-    if not rms <= MAX_RMS_MM:
-        raise ValueError(f'Sai số {rms:.0f} mm, quá lớn (giới hạn {MAX_RMS_MM:.0f} mm). Ghi lại các điểm.')
+    if not (np.isfinite(matrix).all() and np.isfinite(rms)) or abs(np.linalg.det(matrix[:2, :2])) < 1e-12:
+        raise ValueError('Phép biến đổi không hợp lệ (suy biến). Ghi lại các điểm.')
+    # the error is reported, never used as a cut-off: the Operator reads it and decides
     return {'matrix': matrix.tolist(), 'rmsMm': round(rms, 2), 'points': len(points)}
 
 

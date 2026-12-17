@@ -123,18 +123,20 @@ class AiTask {
    * One camera calibration point: the pixel the operator clicked + where the arm is now (gripper tip touching that spot).
    * One request at a time (a second click while one is being read is refused, never queued). The joints are read fresh from the robot every time.
    */
-  async addCalibrationPoint(pixel) {
+  async addCalibrationPoint(pixel, index = null) {
     if (!Array.isArray(pixel) || pixel.length !== 2 || !pixel.every(Number.isFinite)) throw fail('BAD_POINT', 'Bấm vào đúng đầu gắp trên ảnh.');
+    const replacing = Number.isInteger(index);
+    if (replacing && !(index >= 0 && index < this.points.length)) throw fail('BAD_POINT', 'Điểm cần ghi lại không tồn tại.');
     if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm trước, chờ xong rồi bấm tiếp.');
-    if (this.points.length >= MAX_CALIBRATION_POINTS) throw fail('BAD_POINT', 'Đã đủ điểm.');
-    if (this.points.some((p) => Math.hypot(p.pixel[0] - pixel[0], p.pixel[1] - pixel[1]) < MIN_POINT_GAP_PX)) throw fail('DUPLICATE_POINT', 'Điểm này trùng một điểm đã ghi (cùng vị trí trên ảnh).');
+    if (!replacing && this.points.length >= MAX_CALIBRATION_POINTS) throw fail('BAD_POINT', 'Đã đủ điểm.');
+    if (this.points.some((p, i) => i !== index && Math.hypot(p.pixel[0] - pixel[0], p.pixel[1] - pixel[1]) < MIN_POINT_GAP_PX)) throw fail('DUPLICATE_POINT', 'Điểm này trùng một điểm đã ghi (cùng vị trí trên ảnh).');
     this.pointBusy = true;
     const started = this.now();
     try {
       const { pose } = await this.readPose();
-      const joints = pose.slice(0, 5), previous = this.points.at(-1);
+      const joints = pose.slice(0, 5), previous = replacing ? null : this.points.at(-1);
       if (previous && Math.max(...joints.map((v, i) => Math.abs(v - previous.joints[i]))) < MIN_POINT_MOVE_DEG) throw fail('DUPLICATE_POINT', 'Robot chưa di chuyển so với điểm trước: chạm một điểm khác trên bàn.');
-      this.points.push({ pixel, joints });
+      if (replacing) this.points[index] = { pixel, joints }; else this.points.push({ pixel, joints });
       return { points: this.points.length, pose, ms: this.now() - started };
     } finally { this.pointBusy = false; }
   }

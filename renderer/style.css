@@ -2159,12 +2159,12 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-mode .seg.active { background: var(--accent-light); color: var(--pill-accent-ink); }
 .ai-mode .seg.active.danger { background: #402321; color: #ffb4a9; }
 .ai-act .rw-swirl[style*="none"] { display: none; }
-.ai-calpanel { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 3; display: grid; gap: 6px; padding: 10px 12px; border-radius: 8px; background: rgba(12, 16, 17, .92); border: 1px solid var(--border); }
+.ai-calpanel { display: grid; gap: 6px; padding: 10px 12px; border-radius: 8px; background: rgba(12, 16, 17, .92); border: 1px solid var(--border); }
 .ai-calpanel[hidden] { display: none; }
 .ai-calsteps { display: flex; gap: 6px; }
-.ai-calsteps span { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); color: var(--faint); font-size: 11px; font-weight: 700; }
-.ai-calsteps span.done { background: #2f6f55; border-color: #6bd49a; color: #eafff4; }
-.ai-calsteps span.now { border-color: #f1b75b; color: #f1b75b; }
+.ai-calsteps button { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); color: var(--faint); font-size: 11px; font-weight: 700; }
+.ai-calsteps button.done { background: #2f6f55; border-color: #6bd49a; color: #eafff4; }
+.ai-calsteps button.now { border-color: #f1b75b; color: #f1b75b; }
 .ai-caltext { margin: 0; font-size: 13px; color: var(--text); }
 .ai-calerr { margin: 0; font-size: 12px; color: var(--pill-negative-ink, #ffb4a9); }
 .ai-calbtns { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -2179,3 +2179,8 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-setup-grid label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
 .ai-setup-grid input { padding: 6px 8px; border: 1px solid var(--rule); border-radius: 6px; background: transparent; color: var(--text); }
 @media (prefers-reduced-motion: reduce) { .ai-spin { animation-duration: 2s; } }
+
+.ai-calsteps button { padding: 0; background: transparent; cursor: default; }
+.ai-calsteps button.done { cursor: pointer; }
+.ai-calsteps button.edit { outline: 2px solid #f1b75b; outline-offset: 1px; }
+.ai-calsteps button:disabled { opacity: 1; }

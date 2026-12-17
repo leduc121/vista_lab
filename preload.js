@@ -40,7 +40,7 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   aiCancel: () => ipcRenderer.invoke('ai:cancel'),
   aiPose: () => ipcRenderer.invoke('ai:pose'),
   aiCalibrationBegin: () => ipcRenderer.invoke('ai:calibration-begin'),
-  aiCalibrationPoint: (pixel) => ipcRenderer.invoke('ai:calibration-point', pixel),
+  aiCalibrationPoint: (pixel, index) => ipcRenderer.invoke('ai:calibration-point', pixel, index),
   aiCalibrationUndo: () => ipcRenderer.invoke('ai:calibration-undo'),
   aiCalibrationReset: () => ipcRenderer.invoke('ai:calibration-reset'),
   aiCalibrationSave: (request) => ipcRenderer.invoke('ai:calibration-save', request),

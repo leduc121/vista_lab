@@ -255,6 +255,8 @@ def plan(request):
         blockers.append('Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file).')
     if source['state'] != 'robot':
         blockers.append('Chưa đọc tư thế thật của robot.')
+    if method == 'hybrid' and (cal := load_calibration()) and cal.get('checkMm') is None:
+        blockers.append('Calibration chưa có điểm kiểm tra độc lập (K): ghi lại điểm kiểm tra trước khi chạy robot thật.')
     if result.get('trajectory'):
         result['summary'] = motion.summary(result['trajectory'])
         # a learned policy knows nothing about this table: once the station's camera calibration exists, its measured height bounds every method
@@ -262,11 +264,6 @@ def plan(request):
             result['tableZ'] = calibration.get('tableZ')
     emit('result', method=method, prompt=request.get('prompt'), task=task, taskText=language.describe(task), source=source,
          physicalBlockers=blockers, totalSeconds=round(time.monotonic() - started, 2), execution='NOT_EXECUTED', **result)
-
-
-MIN_HULL_FRACTION = 0.04      # the four touched points must span at least this share of the image
-MIN_POINT_GAP_M = 0.02        # and be at least 2 cm apart on the table
-MAX_CHECK_MM = 15.0           # the independent check point must be predicted this well
 
 
 def touch_point(p):
@@ -284,15 +281,6 @@ def calibrate(request):
     size = request.get('imageSize')
     if not (isinstance(size, list) and len(size) == 2):
         raise Refused('BAD_REQUEST', 'Thiếu kích thước ảnh.')
-    if len(points) >= 2:
-        xy = np.array([p['xy'] for p in points])
-        gaps = [float(np.linalg.norm(xy[i] - xy[j])) for i in range(len(xy)) for j in range(i + 1, len(xy))]
-        if min(gaps) < MIN_POINT_GAP_M:
-            raise Refused('CALIBRATION_REFUSED', f'Hai điểm cách nhau chỉ {min(gaps) * 1000:.0f} mm trên bàn: chạm các điểm xa nhau hơn (ít nhất {MIN_POINT_GAP_M * 1000:.0f} mm).')
-        import cv2
-        hull = cv2.contourArea(cv2.convexHull(np.array([p['pixel'] for p in points], dtype=np.float32)))
-        if hull < MIN_HULL_FRACTION * float(size[0]) * float(size[1]):
-            raise Refused('CALIBRATION_REFUSED', 'Các điểm quá gần nhau trên ảnh: chọn 4 góc của vùng làm việc (giá đỡ và khay nằm trong vùng đó).')
     try:
         fit = vision.fit_homography(points)
     except ValueError as error:
@@ -302,8 +290,6 @@ def calibrate(request):
         check = touch_point(request['check'])
         predicted = vision.project(fit['matrix'], check['pixel'])[0]
         check_mm = round(float(np.linalg.norm(predicted - np.array(check['xy'])) * 1000), 2)
-        if not check_mm <= MAX_CHECK_MM:
-            raise Refused('CALIBRATION_REFUSED', f'Điểm kiểm tra lệch {check_mm:.0f} mm (giới hạn {MAX_CHECK_MM:.0f} mm): ghi lại các điểm, chạm đúng mũi ngàm.')
         points.append({**check, 'check': True})
     heights = [p['z'] for p in points]
     spread = (max(heights) - min(heights)) * 1000

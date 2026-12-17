@@ -191,3 +191,15 @@ test('calibration: the arm that did not move since the previous point is a dupli
   await assert.rejects(r.task.addCalibrationPoint([400, 300]), /DUPLICATE_POINT/);
   assert.equal(r.task.points.length, 1);
 });
+
+test('calibration: one point can be replaced without touching the others', async () => {
+  const r = rig({ poseOf: (i) => i * 10 });
+  await r.task.addCalibrationPoint([100, 100]); await r.task.addCalibrationPoint([400, 100]); await r.task.addCalibrationPoint([400, 300]);
+  const before = r.task.points.map((p) => p.joints.join());
+  const result = await r.task.addCalibrationPoint([250, 150], 1);
+  assert.equal(result.points, 3);
+  assert.deepEqual(r.task.points[1].pixel, [250, 150]);
+  assert.equal(r.task.points[0].joints.join(), before[0]); assert.equal(r.task.points[2].joints.join(), before[2]);
+  await assert.rejects(r.task.addCalibrationPoint([105, 100], 1), /DUPLICATE_POINT/);   // still not on top of point 0
+  await assert.rejects(r.task.addCalibrationPoint([10, 10], 9), /BAD_POINT/);
+});
