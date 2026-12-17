@@ -1,6 +1,6 @@
 # AI Task — nghiệm thu robot thật (VISTA Lab Station 1.1.0 candidate)
 
-Người thực hiện: ______  Ngày: ______  Bản cài: `VISTA Lab Station-1.1.0-amd64.deb` (SHA-256 `720d4aa7…`) / commit `217856e`
+Người thực hiện: ______  Ngày: ______  Bản cài: `VISTA Lab Station-1.1.0-amd64.deb` (SHA-256 và commit: xem `build-info.json` trong gói và lời bàn giao)
 Chỉ người đứng cạnh robot bấm Start. Một tay luôn đỡ hoặc ở gần công tắc nguồn. **STOP tắt torque: tay robot sẽ rơi tại chỗ**, nên đỡ tay khi thử lần đầu.
 Dừng cả buổi nếu: Twin lệch robot thật ở bất kỳ khớp nào, robot chuyển động khác Preview, hoặc có tiếng/động lạ. Không nới giới hạn, không sửa calibration để "cho chạy được".
 

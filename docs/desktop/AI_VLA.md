@@ -98,8 +98,8 @@ License dưới đây theo model/dataset card trên Hugging Face ngày 2026-12-1
 
 ## 9. Trạng thái release 1.1.0 candidate (2026-12-17)
 
-- Nhánh `feat/ai-vla-pick-place` @ `217856e`, dựng trên đầu PR #27 (`6b9d0c1`); PR #27 còn là draft, chưa merge, ba kiểm tra CI của nó đều xanh. Sau khi merge: nếu squash thì rebase nhánh này, nếu merge commit thì giữ nguyên.
-- Bản dựng (chưa ký): `VISTA Lab Station-1.1.0-amd64.deb` SHA-256 `720d4aa752ceb72d30aba7b5a80cda497eb278e1ed8de5181f2fb259ae5ee1b0`; `VISTA Lab Station-1.1.0-x86_64.AppImage` SHA-256 `5a54339f15facf269fac21a5ff511815474659a0d7a682870e3761683d95477c`. Edge runtime lấy từ bản dựng sẵn của 1.0.0 (code edge không đổi).
-- Kiểm tra trên bản dựng này: `npm test` (27 + 268 + 18 Python) và `typecheck` qua; e2e AI 9/9 và e2e VLA cũ qua trên `linux-unpacked`. Chưa cài `.deb` lên máy và chưa chạy `test:package`.
-- Preflight chỉ đọc: `vla/ai_preflight.py` (27 PASS · 3 WARN · 0 FAIL khi chưa cắm robot).
+- PR #27 (Desktop 1.0.0) đã merge vào `main` (`5bdab2e`). Nhánh `feat/ai-vla-pick-place` đã merge `main`; chưa push.
+- SHA-256 của `.deb` và `.AppImage` được ghi trong lời bàn giao cùng ngày, vì không thể nằm trong chính commit được build.
+- Kiểm tra: `npm test` (27 + 268 + 18 Python), `typecheck`, e2e AI và e2e VLA trên bản đóng gói, `test:package` (xem lời bàn giao).
+- Preflight chỉ đọc: `vla/ai_preflight.py`.
 - Instructor và School Admin có `robot.control` dùng được các model đã tích hợp trên Desktop; Web chưa có phần quản lý/import model (ngoài phạm vi).
