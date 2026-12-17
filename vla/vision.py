@@ -1,12 +1,16 @@
 """Object detection on one camera frame, and the camera -> table mapping.
 
 Default detector: HSV colour segmentation (no weights, no licence question) for coloured blocks and trays.
-Optional YOLO detector: a .pt file the team trained, named by VISTA_YOLO_WEIGHTS (needs the `ultralytics` package; loading a .pt runs pickle, so trusted files only).
+Optional YOLO detector: a .pt file named by VISTA_YOLO_WEIGHTS, or the fixed path <VISTA_VLA_HOME>/yolo/halogen.pt (needs the `ultralytics` package).
+A .pt is a pickle and loading one can run code, so before ultralytics touches it `check_checkpoint` reads the pickle WITHOUT executing it and refuses any file that
+references anything but the layer classes of a YOLO network (fail closed). Weights are never shipped in the installer: their licence is the owner's to grant.
 Camera -> robot: a homography from >= 4 points the operator touched with the gripper on the table. It is only valid while camera and table stay where they were.
 """
 from __future__ import annotations
 
 import os
+import zipfile
+from pathlib import Path
 
 import numpy as np
 
@@ -43,15 +47,64 @@ def detect_colors(rgb: np.ndarray) -> list[dict]:
     return sorted(found, key=lambda d: (d['bbox'][1], d['bbox'][0]))
 
 
+YOLO_ALLOWED_EXACT = frozenset({
+    'collections.OrderedDict', '__builtin__.set', 'builtins.set', 'torch._utils._rebuild_tensor_v2', 'torch._utils._rebuild_parameter', 'torch.Size',
+    'torch.FloatStorage', 'torch.HalfStorage', 'torch.LongStorage', 'torch.IntStorage', 'torch.BoolStorage'})
+YOLO_ALLOWED_PREFIX = ('torch.nn.modules.', 'ultralytics.nn.modules.', 'ultralytics.nn.tasks.')
+
+
+class UnsafeCheckpoint(ValueError):
+    pass
+
+
+def check_checkpoint(path: str) -> list[str]:
+    """Static check of a PyTorch .pt (a zip holding one pickle). Executes nothing. Returns the globals it references, or raises UnsafeCheckpoint."""
+    import pickletools
+    try:
+        archive = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as error:
+        raise UnsafeCheckpoint(f'Không đọc được checkpoint YOLO: {error}') from None
+    pickles = [n for n in archive.namelist() if n.endswith('.pkl')]
+    if len(pickles) != 1 or not pickles[0].endswith('data.pkl'):
+        raise UnsafeCheckpoint('Checkpoint YOLO không đúng cấu trúc (cần đúng một data.pkl).')
+    seen = []
+    try:
+        for op, arg, _ in pickletools.genops(archive.read(pickles[0])):
+            if op.name == 'GLOBAL':
+                name = str(arg).replace(' ', '.')
+                seen.append(name)
+                if name not in YOLO_ALLOWED_EXACT and not name.startswith(YOLO_ALLOWED_PREFIX):
+                    raise UnsafeCheckpoint(f'Checkpoint tham chiếu {name}, không thuộc mạng YOLO; từ chối nạp (có thể chạy mã).')
+            elif op.name in ('STACK_GLOBAL', 'INST', 'OBJ', 'EXT1', 'EXT2', 'EXT4'):
+                raise UnsafeCheckpoint(f'Checkpoint dùng opcode {op.name}; từ chối nạp.')
+    except UnsafeCheckpoint:
+        raise
+    except Exception as error:
+        raise UnsafeCheckpoint(f'Không phân tích được checkpoint YOLO: {type(error).__name__}') from None
+    return seen
+
+
+def yolo_weights_path() -> str:
+    explicit = os.environ.get('VISTA_YOLO_WEIGHTS', '')
+    if explicit:
+        return explicit
+    return str(Path(os.environ.get('VISTA_VLA_HOME') or Path.home() / '.local/share/vista-vla') / 'yolo' / 'halogen.pt')
+
+
+def yolo_available() -> bool:
+    return os.path.isfile(yolo_weights_path())
+
+
 _YOLO: dict = {}   # one loaded model per weights file: the live view calls this several times a second
 
 
 def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
     from ultralytics import YOLO
     if weights not in _YOLO:
+        check_checkpoint(weights)       # raises before ultralytics ever unpickles it
         _YOLO.clear()
         _YOLO[weights] = YOLO(weights)
-    result = _YOLO[weights](rgb[..., ::-1], verbose=False, conf=0.4)[0]
+    result = _YOLO[weights](rgb[..., ::-1], verbose=False, conf=0.5, imgsz=1024)[0]
     found = []
     for box in result.boxes or []:
         x0, y0, x1, y1 = (float(v) for v in box.xyxy[0])
@@ -66,15 +119,25 @@ def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
 
 def detect(rgb: np.ndarray, detector: str = 'color') -> list[dict]:
     if detector == 'yolo':
-        weights = os.environ.get('VISTA_YOLO_WEIGHTS', '')
+        weights = yolo_weights_path()
         if not os.path.isfile(weights):
-            raise ValueError('Chưa cấu hình YOLO: đặt VISTA_YOLO_WEIGHTS trỏ tới file .pt của nhóm.')
-        return detect_yolo(rgb, weights)
+            raise ValueError(f'Chưa có weights YOLO: cần file {weights} (hoặc đặt VISTA_YOLO_WEIGHTS).')
+        try:
+            return detect_yolo(rgb, weights)
+        except UnsafeCheckpoint as error:
+            raise ValueError(str(error)) from None
     return detect_colors(rgb)
 
 
 def select(detections: list[dict], target: dict) -> tuple[dict | None, str | None]:
     """The one object the task names. More than one match is ambiguous: refuse, do not pick at random."""
+    if target.get('shape') == 'halogen':    # only the YOLO class "halogen" is a halogen bulb; a colour blob never is
+        matches = [d for d in detections if d.get('detector') == 'yolo' and str(d['label']).lower() == 'halogen']
+        if not matches:
+            return None, 'Không thấy bóng halogen trong ảnh (detector YOLO halogen).'
+        if len(matches) > 1:
+            return None, f'Có {len(matches)} bóng halogen; để lại một bóng trong vùng làm việc.'
+        return matches[0], None
     matches = [d for d in detections if d['kind'] == 'block' and (target.get('color') is None or d['color'] == target['color'])]
     if not matches:
         return None, f"Không thấy vật {target.get('color') or ''} trong ảnh.".replace('  ', ' ')

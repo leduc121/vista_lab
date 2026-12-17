@@ -114,6 +114,59 @@ class Tasks(unittest.TestCase):
             ai_worker.check_task('someone/unknown', language.parse('put the block in the bin'))
 
 
+class Halogen(unittest.TestCase):
+    """A halogen bulb is its own object: its own words, only the YOLO class answers to it, and nothing unsafe is unpickled to find it."""
+
+    def test_both_languages_give_halogen_pick_and_place_into_the_tray(self):
+        for prompt in ('Pick up the halogen bulb and place it in the egg tray.', 'Gắp bóng đèn halogen và đặt vào khay trứng.'):
+            task = language.parse(prompt)
+            self.assertTrue(task['ok'], prompt)
+            self.assertEqual((task['intent'], task['object'], task['destination']['type']), ('pick_place', {'color': None, 'shape': 'halogen'}, 'tray'), prompt)
+            self.assertIn('halogen', language.describe(task))
+
+    def test_a_colour_blob_is_never_a_halogen(self):
+        blob = {'label': 'red block', 'color': 'red', 'kind': 'block', 'bbox': [0, 0, 9, 9], 'center': [4, 4], 'confidence': 0.9, 'detector': 'color'}
+        self.assertIsNone(vision.select([blob], {'color': None, 'shape': 'halogen'})[0])
+        bulb = {'label': 'halogen', 'color': None, 'kind': 'block', 'bbox': [0, 0, 9, 9], 'center': [4, 4], 'confidence': 0.9, 'detector': 'yolo'}
+        self.assertEqual(vision.select([blob, bulb], {'color': None, 'shape': 'halogen'})[0], bulb)
+        self.assertIsNone(vision.select([bulb, dict(bulb, center=[40, 40])], {'color': None, 'shape': 'halogen'})[0])   # two bulbs: refuse, never pick one at random
+
+    def checkpoint(self, folder, global_name):
+        import pickle
+        import zipfile
+        path = Path(folder) / 'w.pt'
+        module, name = global_name.rsplit('.', 1)
+        body = b'\x80\x02c' + module.encode() + b'\n' + name.encode() + b'\nq\x00.'     # protocol 2: GLOBAL, then STOP; never executed
+        with zipfile.ZipFile(path, 'w') as z:
+            z.writestr('archive/data.pkl', body)
+        return str(path)
+
+    def test_checkpoint_gate_reads_without_executing_and_refuses_anything_but_network_layers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(vision.check_checkpoint(self.checkpoint(folder, 'torch.nn.modules.conv.Conv2d')), ['torch.nn.modules.conv.Conv2d'])
+            self.assertEqual(vision.check_checkpoint(self.checkpoint(folder, 'ultralytics.nn.tasks.DetectionModel')), ['ultralytics.nn.tasks.DetectionModel'])
+            for bad in ('os.system', 'builtins.eval', 'subprocess.Popen', 'torch.load', 'torch.storage._load_from_bytes'):
+                with self.assertRaises(vision.UnsafeCheckpoint, msg=bad):
+                    vision.check_checkpoint(self.checkpoint(folder, bad))
+            (Path(folder) / 'notzip.pt').write_bytes(b'not a zip')
+            with self.assertRaises(vision.UnsafeCheckpoint):
+                vision.check_checkpoint(str(Path(folder) / 'notzip.pt'))
+
+    def test_detect_refuses_to_hand_a_dangerous_file_to_ultralytics(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.checkpoint(folder, 'os.system')
+            with self.assertRaises(ValueError) as caught:
+                vision._YOLO.clear()
+                try:
+                    import ultralytics  # noqa: F401
+                except ImportError:
+                    self.skipTest('ultralytics not installed')
+                vision.detect_yolo(np.zeros((8, 8, 3), np.uint8), path)
+            self.assertIn('os.system', str(caught.exception))
+
+
 class FakeDriver:
     """A follower that follows its targets exactly. It is not a robot: results from it are software evidence only."""
 

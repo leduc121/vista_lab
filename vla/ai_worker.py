@@ -118,7 +118,8 @@ def plan_hybrid(request, task, images, state, source, sample):
     calibration = sample.get('calibration') if sample else load_calibration()
     started = time.monotonic()
     try:
-        detections = vision.detect(rgb, request.get('detector') or 'color')
+        detector = 'yolo' if task['object']['shape'] == 'halogen' else request.get('detector') or 'color'    # a halogen bulb is never searched with colours
+        detections = vision.detect(rgb, detector)
     except (ValueError, ImportError) as error:
         raise Refused('DETECTOR_UNAVAILABLE', str(error)) from None
     detect_seconds = time.monotonic() - started
@@ -298,7 +299,7 @@ def status():
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
     emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
          calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points'])},
-         yolo=bool(os.path.isfile(os.environ.get('VISTA_YOLO_WEIGHTS', ''))))
+         yolo=vision.yolo_available())
 
 
 def detect_stream():

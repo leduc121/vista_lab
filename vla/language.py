@@ -9,7 +9,8 @@ import unicodedata
 
 COLORS = {'red': ('red', 'đỏ'), 'blue': ('blue', 'xanh dương', 'xanh lam', 'xanh nước biển'), 'green': ('green', 'xanh lá', 'xanh lục'),
           'yellow': ('yellow', 'vàng')}
-SHAPES = {'block': ('block', 'cube', 'khối', 'khối gỗ', 'hộp nhỏ'), 'object': ('object', 'thing', 'item', 'it', 'lamp', 'halogen', 'bulb', 'vật', 'đồ vật', 'vật thể', 'đèn', 'bóng đèn')}
+SHAPES = {'block': ('block', 'cube', 'khối', 'khối gỗ', 'hộp nhỏ'), 'object': ('object', 'thing', 'item', 'it', 'vật', 'đồ vật', 'vật thể'),
+          'halogen': ('halogen', 'halogen bulb', 'lamp', 'bulb', 'bóng đèn halogen', 'đèn halogen', 'bóng halogen', 'bóng đèn', 'đèn')}
 CONTAINERS = {'tray': ('tray', 'khay'), 'box': ('box', 'hộp'), 'bin': ('bin', 'bowl', 'cup', 'thùng', 'bát', 'cốc')}
 SIDES = {'left': ('left', 'trái'), 'right': ('right', 'phải'), 'front': ('front', 'forward', 'phía trước'), 'back': ('back', 'behind', 'phía sau')}
 PICK = ('pick up', 'pickup', 'pick', 'grab', 'grasp', 'take', 'lift', 'nhặt', 'gắp', 'cầm', 'lấy')
@@ -90,7 +91,7 @@ def parse(prompt: str) -> dict:
 
 def describe(task: dict) -> str:
     colors = {'red': 'đỏ', 'blue': 'xanh dương', 'green': 'xanh lá', 'yellow': 'vàng', None: ''}
-    name = f"{'khối' if task['object']['shape'] == 'block' else 'vật'} {colors[task['object']['color']]}".strip()
+    name = {'block': 'khối', 'halogen': 'bóng đèn halogen'}.get(task['object']['shape'], 'vật') + f" {colors[task['object']['color']]}".rstrip()
     dest = task.get('destination')
     if not dest:
         return f'Gắp {name}, nhấc lên rồi đặt lại chỗ cũ'

@@ -15,7 +15,7 @@ const HINT = {
   act: 'Policy đã học một tác vụ; prompt chỉ dùng để chọn tác vụ, mô hình không đọc câu chữ.',
   smolvla: 'Mô hình VLA: ảnh, câu lệnh và tư thế robot cho ra chuỗi action.',
 };
-const EXAMPLES = ['Pick up the red block.', 'Move the blue object into the tray.', 'Pick up the object and place it on the right.'];
+const EXAMPLES = ['Pick up the halogen bulb and place it in the egg tray.', 'Gắp bóng đèn halogen và đặt vào khay trứng.', 'Pick up the halogen bulb.'];
 const JOINTS = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 const JOINT_SHORT = ['pan', 'lift', 'elbow', 'wrist', 'roll', 'grip'];
 const SLOT_LABEL = { top: 'Camera trên', front: 'Camera trước', wrist: 'Camera cổ tay', handeye: 'Camera cổ tay' };
@@ -140,7 +140,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     memory.model = modelSelect.value;
     modelSelect.closest('label')?.toggleAttribute('hidden', memory.method === 'hybrid');
     detectorSelect.closest('label')?.toggleAttribute('hidden', memory.method !== 'hybrid' || !data?.yolo);
-    detectorSelect.value = data?.yolo ? memory.detector || 'color' : 'color';
+    detectorSelect.value = data?.yolo ? memory.detector || 'yolo' : 'color';
     const samples = (data?.samples || []).filter((s) => s.for === memory.method);
     sourceSelect.replaceChildren(h('option', { value: '' }, 'Camera đang cắm (live)'), ...samples.map((s) => h('option', { value: s.id }, s.label)));
     sourceSelect.value = samples.some((s) => s.id === memory.source) ? memory.source : (memory.source === '' && memory.cameraChosen ? '' : samples[0]?.id || '');
@@ -152,7 +152,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   function drawModel() {
     const m = model(), task = data?.tasks?.[m?.repo];
-    modelStatus.textContent = memory.method === 'hybrid' ? data?.yolo ? 'Chọn bộ phát hiện: màu cho khối màu, YOLO cho vật mà weights của nhóm đã học.' : 'Bộ phát hiện: màu (OpenCV). YOLO bật khi đặt VISTA_YOLO_WEIGHTS.'
+    modelStatus.textContent = memory.method === 'hybrid' ? data?.yolo ? 'Bộ phát hiện: YOLO halogen (mặc định). Màu (OpenCV) chỉ cho khối màu; bóng halogen không bao giờ dùng bộ phát hiện màu.' : 'Chưa có weights YOLO halogen (~/.local/share/vista-vla/yolo/halogen.pt): chưa gắp được bóng halogen. Bộ phát hiện màu chỉ cho khối màu.'
       : m ? `Đã tải · license ${m.license} · ${Math.round(m.sizeBytes / 1e6)} MB · camera: ${slots().join(', ')}${task ? ` · tác vụ: ${task.task}. ${task.note}` : ' · chưa khai báo tác vụ'}`
         : school?.error ? `Chưa đồng bộ được model của trường (${school.error}). Không thể lập kế hoạch cho ACT/SmolVLA cho tới khi đồng bộ lại.`
         : schoolModel() ? `${schoolModel().name || schoolModel().repo}: ${STATE_TEXT[schoolModel().state]}${schoolModel().progress ? ` · ${schoolModel().progress}` : ''}${schoolModel().error ? ` · ${schoolModel().error.message}` : ''}. Chưa nghiệm thu robot thật.`
