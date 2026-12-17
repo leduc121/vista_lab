@@ -23,6 +23,7 @@ const shortText = (value, max) => (typeof value === 'string' && value.length <= 
 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
 const HALOGEN_PROMPT = /halogen|bóng đèn|bulb/i;
+const MAX_CALIBRATION_POINTS = 5, MIN_POINT_GAP_PX = 20, MIN_POINT_MOVE_DEG = 1.5;
 const HEIGHT_LIMITS = { graspHeight: [0.005, 0.12], placeHeight: [0.02, 0.2] };
 function cleanSettings(value) {
   const out = {};
@@ -118,20 +119,35 @@ class AiTask {
     } finally { this.arbiter.release(OWNERS.AI_TASK); }
   }
 
-  /** One camera calibration point: the pixel the operator clicked + where the arm is now (gripper tip touching that spot). */
+  /**
+   * One camera calibration point: the pixel the operator clicked + where the arm is now (gripper tip touching that spot).
+   * One request at a time (a second click while one is being read is refused, never queued). The joints are read fresh from the robot every time.
+   */
   async addCalibrationPoint(pixel) {
     if (!Array.isArray(pixel) || pixel.length !== 2 || !pixel.every(Number.isFinite)) throw fail('BAD_POINT', 'Bấm vào đúng đầu gắp trên ảnh.');
-    if (this.points.length >= 12) throw fail('BAD_POINT', 'Đã đủ điểm.');
-    const { pose } = await this.readPose();
-    this.points.push({ pixel, joints: pose.slice(0, 5) });
-    return { points: this.points.length, pose };
+    if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm trước, chờ xong rồi bấm tiếp.');
+    if (this.points.length >= MAX_CALIBRATION_POINTS) throw fail('BAD_POINT', 'Đã đủ điểm.');
+    if (this.points.some((p) => Math.hypot(p.pixel[0] - pixel[0], p.pixel[1] - pixel[1]) < MIN_POINT_GAP_PX)) throw fail('DUPLICATE_POINT', 'Điểm này trùng một điểm đã ghi (cùng vị trí trên ảnh).');
+    this.pointBusy = true;
+    const started = this.now();
+    try {
+      const { pose } = await this.readPose();
+      const joints = pose.slice(0, 5), previous = this.points.at(-1);
+      if (previous && Math.max(...joints.map((v, i) => Math.abs(v - previous.joints[i]))) < MIN_POINT_MOVE_DEG) throw fail('DUPLICATE_POINT', 'Robot chưa di chuyển so với điểm trước: chạm một điểm khác trên bàn.');
+      this.points.push({ pixel, joints });
+      return { points: this.points.length, pose, ms: this.now() - started };
+    } finally { this.pointBusy = false; }
   }
 
-  resetCalibrationPoints() { this.points = []; return { points: 0 }; }
+  undoCalibrationPoint() { if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm, chờ xong.'); this.points.pop(); return { points: this.points.length }; }
+
+  resetCalibrationPoints() { if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm, chờ xong.'); this.points = []; return { points: 0 }; }
 
   async saveCalibration({ imageSize, trayPixel } = {}) {
     this._idle();
-    const result = await this._worker('calibrate', { points: this.points, imageSize, trayPixel: Array.isArray(trayPixel) ? trayPixel : null });
+    if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm, chờ xong.');
+    if (this.points.length < 5) throw fail('BAD_POINT', 'Cần 4 điểm và 1 điểm kiểm tra độc lập.');
+    const result = await this._worker('calibrate', { points: this.points.slice(0, -1), check: this.points.at(-1), imageSize, trayPixel: Array.isArray(trayPixel) ? trayPixel : null });
     this.points = []; this.plan = null;
     return result;
   }

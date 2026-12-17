@@ -10,7 +10,8 @@ const { AiTask, PLAN_VALID_MS } = require('../ai-task');
 const { HardwareArbiter, OWNERS } = require('../lelab-policy');
 
 const trajectory = [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }, { t: 0.05, joints: [1, 0, 0, 0, 0], gripper: 10, phase: 'home' }];
-function rig({ blockers = [], checkFails = false, commissioned = true } = {}) {
+function rig({ blockers = [], checkFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
+  let poseCount = 0;
   const calls = []; let clock = 1_000_000; const arbiter = new HardwareArbiter();
   const spawn = (python, args) => {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.written = '';
@@ -19,7 +20,12 @@ function rig({ blockers = [], checkFails = false, commissioned = true } = {}) {
     const mode = args[1];
     calls.push({ python, mode, args, child });
     const reply = (message, code = 0) => queueMicrotask(() => { child.stdout.emit('data', Buffer.from(`${JSON.stringify(message)}\n`)); child.emit('close', code); });
-    if (mode === 'pose') reply({ type: 'result', pose: { shoulder_pan: 1, shoulder_lift: 2, elbow_flex: 3, wrist_flex: 4, wrist_roll: 5, gripper: 20 } });
+    if (mode === 'pose') {
+      const at = poseCount++, base = { shoulder_pan: 1, shoulder_lift: 2, elbow_flex: 3, wrist_flex: 4, wrist_roll: 5, gripper: 20 };
+      const answer = () => reply({ type: 'result', pose: poseOf ? { ...base, shoulder_pan: poseOf(at) } : base });
+      poseDelayMs ? setTimeout(answer, poseDelayMs) : answer();
+    }
+    if (mode === 'calibrate') reply({ type: 'result', calibration: { rmsMm: 1, checkMm: 2 } });
     if (mode === 'plan') reply({ type: 'result', trajectory, tableZ: 0, physicalBlockers: blockers });
     if (mode === 'check') reply(checkFails ? { type: 'error', code: 'BELOW_TABLE', message: 'under the table' } : { type: 'result', ok: true, robotId: 'robot-1' }, checkFails ? 1 : 0);
     return child;
@@ -158,4 +164,30 @@ test('a halogen plan without measured heights previews but can never reach the r
   await r.task.readPose();
   const measured = await r.task.makePlan({ ...r.request, prompt: 'Pick up the halogen bulb.', settings: { graspHeight: 0.03, placeHeight: 0.07 } });
   assert.ok(!measured.physicalBlockers.some((b) => /Chiều cao/.test(b)));
+});
+
+test('calibration: one point at a time, duplicates refused, undo, and 4 points + an independent check go to the worker', async () => {
+  const r = rig({ poseOf: (i) => i * 10, poseDelayMs: 30 });
+  const first = r.task.addCalibrationPoint([100, 100]);
+  await assert.rejects(r.task.addCalibrationPoint([300, 200]), /POINT_BUSY/);            // a second click while one is being read is refused, never queued
+  assert.equal((await first).points, 1);
+  await assert.rejects(r.task.addCalibrationPoint([105, 104]), /DUPLICATE_POINT/);       // same place on the image
+  assert.equal(r.task.points.length, 1);
+  assert.equal(r.calls.filter((c) => c.mode === 'pose').length, 1);                       // the duplicate never touched the robot
+  assert.equal((await r.task.addCalibrationPoint([400, 100])).points, 2);
+  assert.equal(r.task.undoCalibrationPoint().points, 1);
+  for (const px of [[400, 100], [400, 300], [100, 300], [250, 200]]) await r.task.addCalibrationPoint(px);
+  assert.equal(r.task.points.length, 5);
+  await assert.rejects(r.task.addCalibrationPoint([500, 400]), /Đã đủ điểm/);
+  await r.task.saveCalibration({ imageSize: [640, 480], trayPixel: [500, 300] });
+  const call = r.calls.filter((c) => c.mode === 'calibrate').pop();
+  assert.equal(call.child.input.points.length, 4);
+  assert.deepEqual(call.child.input.check.pixel, [250, 200]);
+});
+
+test('calibration: the arm that did not move since the previous point is a duplicate', async () => {
+  const r = rig();                                    // the fake arm always answers the same joints
+  await r.task.addCalibrationPoint([100, 100]);
+  await assert.rejects(r.task.addCalibrationPoint([400, 300]), /DUPLICATE_POINT/);
+  assert.equal(r.task.points.length, 1);
 });

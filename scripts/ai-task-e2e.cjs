@@ -96,6 +96,7 @@ async function main() {
       await page.click(q(`ai-method-${method}`));
       await page.select(q('ai-source'), sample);
       await sleep(400);
+      if (method === 'hybrid') await page.select(q('ai-detector'), 'color');   // the colour samples; with the halogen weights present the panel defaults to YOLO
       await page.$eval(q('ai-prompt'), (el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }, prompt);
     };
     const plan = async (shot) => {
@@ -106,7 +107,15 @@ async function main() {
       const result = { ms: Date.now() - began, error: await text('ai-error'), preview: await page.$eval(q('ai-task-preview'), (el) => el.innerText.split('\n').slice(0, 24).join(' | ')) };
       await sleep(3500);   // let the twin play into the motion before the picture
       if (shot) { await page.$eval(q('ai-task-preview'), (el) => el.closest('.op-tile').scrollIntoView()); await page.screenshot({ path: path.join(out, shot) }); }
-      assert.equal(await page.$eval(q('ai-start'), (el) => el.disabled), true, 'Start must stay locked for a sample observation');
+      if (!result.error) {
+        // Run in real mode on a sample observation must plan, explain why it cannot run the robot, and start nothing
+        await page.waitForFunction(() => !document.querySelector('[data-testid="ai-run-button"]').disabled, { timeout: 60000 });
+        await page.click(q('ai-mode-real')); await page.click(q('ai-run-button')); await sleep(600);
+        await page.waitForFunction(() => !document.querySelector('[data-testid="ai-run-button"]').disabled, { timeout: 10 * 60000 });
+        assert.equal(await page.$eval(q('ai-stop'), (el) => el.disabled), true, 'a sample observation must never start the robot');
+        assert.match(await text('ai-error'), /camera|robot/i, `the refusal must be explained; error="${await text('ai-error')}" hint="${await text('ai-start-hint')}"`);
+        await page.click(q('ai-mode-sim'));
+      }
       record.runs.push(result);
       return result;
     };

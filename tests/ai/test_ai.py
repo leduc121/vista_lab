@@ -114,6 +114,45 @@ class Tasks(unittest.TestCase):
             ai_worker.check_task('someone/unknown', language.parse('put the block in the bin'))
 
 
+class CalibrationChecks(unittest.TestCase):
+    POSES = [[30, -20, 60, 40, 0], [-30, -20, 60, 40, 0], [30, 5, 35, 45, 0], [-30, 5, 35, 45, 0]]
+    CHECK = [0, -10, 48, 42, 0]
+
+    def touch(self, joints, scale=3200.0):
+        tip = motion.fk(joints).position
+        return {'pixel': [320 - float(tip[1]) * scale, 240 - (float(tip[0]) - 0.19) * scale], 'joints': joints}
+
+    def run_calibrate(self, request):
+        import tempfile
+        out = []
+        saved_emit, saved_path = ai_worker.emit, ai_worker.CALIBRATION
+        ai_worker.emit = lambda kind, **kw: out.append((kind, kw))
+        with tempfile.TemporaryDirectory() as tmp:
+            ai_worker.CALIBRATION = Path(tmp) / 'cal.json'
+            try:
+                ai_worker.calibrate({'imageSize': [640, 480], **request})
+                return out[-1][1]['calibration']
+            finally:
+                ai_worker.emit, ai_worker.CALIBRATION = saved_emit, saved_path
+
+    def test_independent_check_point_is_measured_and_saved(self):
+        result = self.run_calibrate({'points': [self.touch(j) for j in self.POSES], 'check': self.touch(self.CHECK), 'trayPixel': [500, 300]})
+        self.assertLess(result['checkMm'], 15)
+        self.assertTrue(result['hasTray'])
+        self.assertEqual(len(result['points']), 5)
+
+    def test_wrong_check_point_is_refused(self):
+        bad = self.touch(self.CHECK); bad['pixel'] = [bad['pixel'][0] + 80, bad['pixel'][1] + 80]
+        with self.assertRaises(ai_worker.Refused) as ctx:
+            self.run_calibrate({'points': [self.touch(j) for j in self.POSES], 'check': bad})
+        self.assertIn('kiểm tra', str(ctx.exception))
+
+    def test_points_bunched_together_are_refused(self):
+        near = [self.touch([20 + i, -20, 60, 40, 0]) for i in range(4)]
+        with self.assertRaises(ai_worker.Refused):
+            self.run_calibrate({'points': near})
+
+
 class Halogen(unittest.TestCase):
     """A halogen bulb is its own object: its own words, only the YOLO class answers to it, and nothing unsafe is unpickled to find it."""
 

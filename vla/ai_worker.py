@@ -264,32 +264,56 @@ def plan(request):
          physicalBlockers=blockers, totalSeconds=round(time.monotonic() - started, 2), execution='NOT_EXECUTED', **result)
 
 
+MIN_HULL_FRACTION = 0.04      # the four touched points must span at least this share of the image
+MIN_POINT_GAP_M = 0.02        # and be at least 2 cm apart on the table
+MAX_CHECK_MM = 15.0           # the independent check point must be predicted this well
+
+
+def touch_point(p):
+    try:
+        pixel = [float(v) for v in p['pixel']]
+        joints = [float(v) for v in p['joints']]
+        tip = motion.fk(joints[:5]).position
+    except (KeyError, TypeError, ValueError):
+        raise Refused('BAD_POINT', 'Mỗi điểm cần pixel trên ảnh và tư thế robot.') from None
+    return {'pixel': pixel, 'xy': [float(tip[0]), float(tip[1])], 'z': float(tip[2]), 'joints': joints[:5]}
+
+
 def calibrate(request):
-    points = []
-    for p in request.get('points') or []:
-        try:
-            pixel = [float(v) for v in p['pixel']]
-            joints = [float(v) for v in p['joints']]
-            tip = motion.fk(joints[:5]).position
-        except (KeyError, TypeError, ValueError):
-            raise Refused('BAD_POINT', 'Mỗi điểm cần pixel trên ảnh và tư thế robot.') from None
-        points.append({'pixel': pixel, 'xy': [float(tip[0]), float(tip[1])], 'z': float(tip[2]), 'joints': joints[:5]})
+    points = [touch_point(p) for p in request.get('points') or []]
     size = request.get('imageSize')
     if not (isinstance(size, list) and len(size) == 2):
         raise Refused('BAD_REQUEST', 'Thiếu kích thước ảnh.')
+    if len(points) >= 2:
+        xy = np.array([p['xy'] for p in points])
+        gaps = [float(np.linalg.norm(xy[i] - xy[j])) for i in range(len(xy)) for j in range(i + 1, len(xy))]
+        if min(gaps) < MIN_POINT_GAP_M:
+            raise Refused('CALIBRATION_REFUSED', f'Hai điểm cách nhau chỉ {min(gaps) * 1000:.0f} mm trên bàn: chạm các điểm xa nhau hơn (ít nhất {MIN_POINT_GAP_M * 1000:.0f} mm).')
+        import cv2
+        hull = cv2.contourArea(cv2.convexHull(np.array([p['pixel'] for p in points], dtype=np.float32)))
+        if hull < MIN_HULL_FRACTION * float(size[0]) * float(size[1]):
+            raise Refused('CALIBRATION_REFUSED', 'Các điểm quá gần nhau trên ảnh: chọn 4 góc của vùng làm việc (giá đỡ và khay nằm trong vùng đó).')
     try:
         fit = vision.fit_homography(points)
     except ValueError as error:
         raise Refused('CALIBRATION_REFUSED', str(error)) from None
+    check_mm = None
+    if request.get('check') is not None:
+        check = touch_point(request['check'])
+        predicted = vision.project(fit['matrix'], check['pixel'])[0]
+        check_mm = round(float(np.linalg.norm(predicted - np.array(check['xy'])) * 1000), 2)
+        if not check_mm <= MAX_CHECK_MM:
+            raise Refused('CALIBRATION_REFUSED', f'Điểm kiểm tra lệch {check_mm:.0f} mm (giới hạn {MAX_CHECK_MM:.0f} mm): ghi lại các điểm, chạm đúng mũi ngàm.')
+        points.append({**check, 'check': True})
     heights = [p['z'] for p in points]
     spread = (max(heights) - min(heights)) * 1000
     if spread > 25:
         raise Refused('CALIBRATION_REFUSED', f'Đầu gắp ở các điểm lệch cao {spread:.0f} mm: phải chạm mặt bàn ở mọi điểm.')
-    data = {**fit, 'imageSize': size, 'points': points, 'tableZ': round(float(np.median(heights)) - 0.003, 4), 'trayPixel': request.get('trayPixel'),
+    data = {**fit, 'imageSize': size, 'points': points, 'checkMm': check_mm, 'tableZ': round(float(np.median(heights)) - 0.003, 4), 'trayPixel': request.get('trayPixel'),
             'createdAt': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
     HOME.mkdir(parents=True, exist_ok=True)
     CALIBRATION.write_text(json.dumps(data, indent=1))
-    emit('result', calibration={k: data[k] for k in ('rmsMm', 'tableZ', 'points', 'createdAt', 'imageSize')})
+    emit('result', calibration={k: data[k] for k in ('rmsMm', 'checkMm', 'tableZ', 'points', 'createdAt', 'imageSize')} | {'hasTray': bool(data['trayPixel'])})
 
 
 def status():
@@ -298,7 +322,7 @@ def status():
     for sample in source['samples']:
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
     emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
-         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points'])},
+         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
          yolo=vision.yolo_available())
 
 
