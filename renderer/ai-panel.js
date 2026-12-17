@@ -68,6 +68,22 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const detectionChip = h('p', { class: 'faint ai-twin-note', hidden: true, role: 'status', 'data-testid': 'ai-live' });
   const cameraVeil = h('div', { class: 'ai-veil' }, swirl(32));
   const calibrationHud = h('p', { class: 'ai-hud', hidden: true });
+  // Head camera exposure: auto exposure blows the bulb's highlights out and YOLO loses it. Measured on the real bulb: 4000 keeps conf 0.88-0.90 with 5% clipped pixels
+  // inside the box (auto: 18%). Chosen per camera, remembered, re-applied every time the camera opens. Cameras without manual exposure are left alone.
+  const CAMERA_KEY = 'vista.ai.camera.v1', DEFAULT_EXPOSURE = 4000;
+  const cameraSettings = (() => { try { return JSON.parse(localStorage.getItem(CAMERA_KEY) || '{}'); } catch { return {}; } })();
+  async function applyExposure(track) {
+    try {
+      const caps = track.getCapabilities?.() || {};
+      if (!caps.exposureMode?.includes('manual') || !caps.exposureTime) return;
+      const key = track.label || 'camera';
+      const wanted = Number(cameraSettings[key]?.exposureTime) || DEFAULT_EXPOSURE;
+      const value = Math.min(caps.exposureTime.max, Math.max(caps.exposureTime.min, wanted));
+      await track.applyConstraints({ advanced: [{ exposureMode: 'manual', exposureTime: value }] });
+      cameraSettings[key] = { exposureTime: value };
+      localStorage.setItem(CAMERA_KEY, JSON.stringify(cameraSettings));
+    } catch { /* the camera keeps its own exposure */ }
+  }
   const HEIGHTS_KEY = 'vista.ai.heights.v1';
   const savedHeights = (() => { try { return JSON.parse(localStorage.getItem(HEIGHTS_KEY) || '{}'); } catch { return {}; } })();
   const heightMm = (input) => (input.value === '' ? NaN : Number(input.value));
@@ -93,7 +109,6 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const twinNote = h('p', { class: 'faint ai-twin-note' }, 'Digital Twin: chưa có kế hoạch.');
   const twinBadge = h('span', { class: 'ai-chip' }, 'XEM TRƯỚC');
   const poseButton = h('button', { class: 'ghost', 'data-testid': 'ai-pose', onclick: () => readPose() }, 'Đọc tư thế robot');
-  const supported = h('input', { type: 'checkbox', 'data-testid': 'ai-supported', onchange: () => sync() });
   const startButton = h('button', { class: 'ai-act go', 'data-testid': 'ai-start', disabled: true, onclick: () => start() }, 'Start');
   const stopButton = h('button', { class: 'ai-act stop', 'data-testid': 'ai-stop', disabled: true, onclick: () => { void bridge.aiStop().catch((e) => fail(e)); } }, 'STOP');
   const startHint = h('p', { class: 'ai-start-hint', role: 'status', 'data-testid': 'ai-start-hint' });
@@ -120,15 +135,15 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     poseButton.disabled = busy || running || !data?.robot?.commissioned;
     const blockers = memory.result?.physicalBlockers || [];
     const ready = memory.result?.planId && !blockers.length;
-    startButton.disabled = busy || running || !ready || !supported.checked;
+    startButton.disabled = busy || running || !ready;
     stopButton.disabled = !running;
     stopButton.classList.toggle('live', running);
     startHint.textContent = running ? 'Robot đang chạy. STOP tắt torque ngay: tay robot có thể rơi.'
       : !memory.result?.trajectory ? 'Bấm Preview để lập kế hoạch.'
       : blockers.length ? `Chưa Start được: ${blockers[0]}`
       : !memory.result.planId ? 'Kế hoạch đã dùng. Bấm Preview để lập lại.'
-      : !supported.checked ? 'Đỡ tay robot, giữ vùng làm việc trống rồi tick ô bên dưới.' : 'Sẵn sàng. Để tay gần công tắc nguồn.';
-    startHint.dataset.tone = running ? 'warn' : ready && supported.checked ? 'ok' : '';
+      : 'Sẵn sàng. Giữ vùng làm việc trống, tay gần công tắc nguồn.';
+    startHint.dataset.tone = running ? 'warn' : ready ? 'ok' : '';
   };
 
   function drawMethods() {
@@ -197,6 +212,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: memory.devices[slot] ? { deviceId: { exact: memory.devices[slot] }, width: 640, height: 480 } : { width: 640, height: 480 }, audio: false });
         if (!alive) { stream.getTracks().forEach((t) => t.stop()); return; }
+        if (slot === 'top') await applyExposure(stream.getVideoTracks()[0]);
         streams[slot] = stream;
         const video = h('video', { muted: true, playsinline: true }); video.muted = true; video.srcObject = stream; await video.play(); videos[slot] = video;
         const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
@@ -424,6 +440,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const makePlan = () => { if (planButton.disabled) return undefined; return guarded(async () => {
     clearResult();
     const chosen = sample();
+    const halogenPrompt = memory.method === 'hybrid' && !chosen && /halogen|bóng đèn|bulb/i.test(prompt.value);
+    if (halogenPrompt && (!(heightMm(graspInput) > 0) || !(heightMm(placeInput) > 0))) throw new Error('Nhập chiều cao điểm kẹp và điểm thả (mm, đo thật) trước khi Preview. Không dùng giá trị đoán.');
+    if (!chosen && data?.robot?.commissioned) { try { const { pose } = await bridge.aiPose(); robotLine.textContent = `Tư thế hiện tại (torque tắt): ${JOINTS.map((n, i) => `${n} ${pose[i]}`).join(' · ')}`; } catch { /* the plan will say the pose is unknown and Start stays blocked */ } }
     const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } };
     if (chosen) request.sample = chosen.id;
     else { request.images = grab(); request.imageSource = 'camera'; memory.frames = { ...request.images }; }
@@ -467,12 +486,12 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       runBox.replaceChildren(h('p', {}, h('span', { class: `op-badge ${ok ? 'ok' : 'bad'}` }, status.last.state), ` ${status.last.prompt || ''} · ${Math.round((status.last.durationMs || 0) / 1000)} s${status.last.code ? ` · ${status.last.code}` : ''}`),
         ok ? h('p', { class: 'faint' }, 'COMPLETED nghĩa là robot đã đi hết quỹ đạo, không chứng minh vật đã được gắp: hãy kiểm tra bằng mắt.') : '');
     } else if (!runBox.firstChild) runBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa có lượt chạy nào. Kết quả và telemetry sẽ hiện ở đây.'));
-    if (was && !running) { supported.checked = false; highlightPhase(''); }
+    if (was && !running) highlightPhase('');
     sync();
   }
 
   const start = () => guarded(async () => {
-    await bridge.aiStart(memory.result.planId, supported.checked);
+    await bridge.aiStart(memory.result.planId, true);
     memory.result.planId = null;
     running = true; runStartedAt = Date.now(); runBar.classList.remove('bad'); sync();
   });
@@ -555,7 +574,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       h('section', { class: 'ai-card' }, taskBox, h('h3', { class: 'ai-sub' }, 'Kế hoạch chuyển động'), phasesBox),
       h('section', { class: 'ai-card' }, h('h3', {}, 'Vật thể nhận diện'), objectsBox)),
     h('div', { class: 'ai-execution' },
-      h('div', { class: 'ai-exec-head' }, h('h3', {}, 'Thực thi trên robot thật'), h('label', { class: 'ai-check' }, supported, 'Tay robot đã được đỡ, vùng làm việc trống'), poseButton),
+      h('div', { class: 'ai-exec-head' }, h('h3', {}, 'Thực thi trên robot thật'), poseButton),
       robotLine, runBar, runBox, telemetry),
     calibrationBox);
   sync();

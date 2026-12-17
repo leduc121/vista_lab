@@ -179,7 +179,6 @@ class AiTask {
     if (this.now() - plan.at > PLAN_VALID_MS || !this.pose || this.now() - this.pose.at > PLAN_VALID_MS) throw fail('PLAN_EXPIRED', 'Kế hoạch đã quá 5 phút: đọc tư thế và lập lại.');
     if (plan.blockers.length || !plan.file || !station) throw fail('NOT_READY', plan.blockers.join(' ') || 'Chưa đủ điều kiện chạy robot thật.');
     if (!allows(plan.robotId)) throw fail('RESOURCE_NOT_BOUND', 'Robot của trạm không khớp Resource đã gắn.');
-    if (supported !== true) throw fail('SUPPORT_NOT_CONFIRMED', 'Xác nhận tay robot đã được đỡ.');
     this.arbiter.acquire(OWNERS.AI_TASK, 'AI task');
     this.plan = null; this.pose = null;       // one plan, one run; the arm will have moved
     this.sample = null; this.stopping = false;

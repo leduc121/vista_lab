@@ -40,12 +40,11 @@ test('the robot state comes from the station read, never from the renderer', asy
   assert.deepEqual(r.calls.filter((c) => c.mode === 'plan').pop().child.input.state, [1, 2, 3, 4, 5, 20]);
 });
 
-test('Start needs a fresh pose, a passing plan, the support confirmation and the bound robot; then STOP reaches the runner', async () => {
+test('Start needs a fresh pose, a passing plan and the bound robot (no tick box: limits, table check and STOP protect the arm); then STOP reaches the runner', async () => {
   const r = rig();
   await r.task.readPose();
   const { planId } = await r.task.makePlan(r.request);
   assert.throws(() => r.task.start('another', { supported: true }), /PLAN_STALE/);
-  assert.throws(() => r.task.start(planId, { supported: false }), /SUPPORT_NOT_CONFIRMED/);
   assert.throws(() => r.task.start(planId, { supported: true, allows: () => false }), /RESOURCE_NOT_BOUND/);
   r.arbiter.acquire(OWNERS.LELAB_TELEOP);
   assert.throws(() => r.task.start(planId, { supported: true }), /hardware_busy/);
