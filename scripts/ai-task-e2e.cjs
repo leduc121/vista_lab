@@ -160,7 +160,7 @@ async function main() {
     const lit = await page.$eval(q('ai-canvas-top'), (c) => c.getContext('2d').getImageData(320, 240, 1, 1).data.reduce((a, b) => a + b, 0));
     assert.ok(lit > 0, 'no live camera preview');
     // Live detection: starts with the camera, stays at 3-5 FPS or less, stops when the method changes (the detector child must be gone).
-    const detectors = () => { try { return Number(require('node:child_process').execSync("pgrep -fc '[a]i_worker.py detect-stream' || true", { encoding: 'utf8' }).trim() || 0); } catch { return 0; } };
+    const detectors = () => { try { return Number(require('node:child_process').execSync(`pgrep -fc '[${path.join(ROOT, 'vla')[0]}]${path.join(ROOT, 'vla').slice(1)}/ai_worker.py detect-stream' || true`, { encoding: 'utf8' })   /* only this test's own workers: an installed Desktop running elsewhere is not counted */.trim() || 0); } catch { return 0; } };
     await page.waitForFunction(() => /FPS/.test(document.querySelector('[data-testid="ai-live"]')?.textContent || ''), { timeout: 60000 });
     await sleep(4000);
     const liveText = await text('ai-live'); record.live = liveText;

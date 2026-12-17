@@ -22,6 +22,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import language   # noqa: E402
+import limits     # noqa: E402
 import motion     # noqa: E402
 import scene      # noqa: E402
 import vision     # noqa: E402
@@ -161,7 +162,7 @@ def plan_hybrid(request, task, images, state, source, sample):
     try:
         settings = dict(request.get('settings') or {})
         settings.setdefault('tableZ', calibration.get('tableZ', 0.0))
-        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), **settings)
+        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
     except motion.PlanRefused as error:
         return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
     return {**result, 'target': target, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
@@ -260,6 +261,7 @@ def plan_policy(request, task, images, state, source, sample):
 
 def plan(request):
     started = time.monotonic()
+    motion.set_limits(limits.span_from_commissioning(request['commissioning']) if isinstance(request.get('commissioning'), str) else None)   # this arm's verified range
     method = request.get('method')
     if method not in ('hybrid', 'act', 'smolvla'):
         raise Refused('BAD_REQUEST', 'Chọn phương án: hybrid, act hoặc smolvla.')

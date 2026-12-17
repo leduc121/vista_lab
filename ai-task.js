@@ -14,20 +14,11 @@ const { telemetrySample } = require('./program-execution');
 
 const PLAN_VALID_MS = 5 * 60_000;
 const POSE_VALID_MS = 2 * 60_000;
-const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, verify: 60_000, detect: 60_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
+const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, verify: 60_000, detect: 60_000, fold: 120_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
 const IDLE_DETECT_MS = 15_000;
 const MAX_DETECT_IMAGE = 2_000_000;
 const METHODS = ['hybrid', 'act', 'smolvla'];
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
-/** The station refuses a pose or path beyond the commissioned joint limits. Say which joint, where, and the supported way out (the app never drives the motors itself). */
-const limitMessage = (text) => {
-  const m = /waypoint (\d+): (\w+)=(-?[\d.]+) outside \[(-?[\d.]+), (-?[\d.]+)\]/.exec(String(text));
-  if (!m) return null;
-  const [, index, joint, value, low, high] = m;
-  return Number(index) === 0
-    ? `Tư thế hiện tại của Follower nằm ngoài giới hạn đã commission: ${joint} = ${value}°, giới hạn [${low}, ${high}]°. Robot không chạy từ tư thế này. Đưa khớp đó vào trong giới hạn bằng tay cầm Leader (Teleoperation) hoặc tư thế nghỉ ở Robot Setup, rồi bấm Run lại. App không tự điều khiển motor.`
-    : `Quỹ đạo vượt giới hạn đã commission ở waypoint ${index}: ${joint} = ${value}°, giới hạn [${low}, ${high}]°.`;
-};
 const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
@@ -240,10 +231,21 @@ class AiTask {
       if (this.pose && this.now() - this.pose.at <= POSE_VALID_MS) { input.state = this.pose.values; input.stateSource = 'robot'; }
     }
     this.plan = null; this.lastPlace = null;
+    const planStation = this._station();
+    if (planStation) input.commissioning = planStation.commissioning;     // the planner reads the arm's verified joint range from the pinned calibration
+    let foldBlocker = null;
+    if (planStation && input.state) {
+      // from a folded pose the gripper can sweep through the shoulder: the station's own MuJoCo check finds the way out (and, flown backwards, the way home)
+      try {
+        const fold = await this._call(planStation.python, this._execArgs('fold-path', planStation, ['--state', JSON.stringify(input.state.slice(0, 5))]), { input: {}, timeout: TIMEOUT_MS.fold, track: true });
+        if (Array.isArray(fold?.path) && Array.isArray(fold?.qUp)) input.fold = { path: fold.path, qUp: fold.qUp };
+      } catch (error) { foldBlocker = error.message.split(':').slice(2).join(':') || error.message; }
+    }
     const result = await this._worker('plan', input, onProgress);
     this.lastPlace = result.place || null;        // where the bulb was meant to go (hole mask or the T point): the evidence check after the run needs it
     const planId = crypto.randomUUID();
     const blockers = [...(result.physicalBlockers || [])];
+    if (foldBlocker) blockers.push(`Đường mở tay máy khỏi tư thế hiện tại: ${foldBlocker}`);
     let stationCheck = null;
     const station = this._station();
     if (result.trajectory && station) {
@@ -252,7 +254,7 @@ class AiTask {
       fs.writeFileSync(file, JSON.stringify({ waypoints: result.trajectory, tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null }), { mode: 0o600 });
       try {
         stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
-      } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(limitMessage(error.message) || `Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
+      } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
     }
     if (!request.sample && HALOGEN_PROMPT.test(prompt) && (input.settings?.preset || !(input.settings?.graspHeight && input.settings?.placeHeight))) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
     if (!station) blockers.push('Máy này chưa thiết lập robot.');
@@ -282,7 +284,7 @@ class AiTask {
       ended = true;
       this.runner = null; this.stopping = false;
       this.arbiter.release(OWNERS.AI_TASK);
-      this.last = { ...this.last, state: result?.state || 'FAILED', code: result ? result.code || null : `PROCESS_EXIT_${code}`, commands: result?.commands ?? null, durationMs: this.now() - startedAt };
+      this.last = { ...this.last, state: result?.state || 'FAILED', code: result ? result.code || null : `PROCESS_EXIT_${code}`, commands: result?.commands ?? null, detail: result?.detail || null, durationMs: this.now() - startedAt };
       this.log({ event: 'ai_run_finished', ...this.last });
     };
     try {
@@ -295,7 +297,7 @@ class AiTask {
         let m; try { m = JSON.parse(line); } catch { continue; }
         if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample;
         else if (m.type === 'result') result = m;
-        else if (m.type === 'error') result = { state: 'FAILED', code: m.code };
+        else if (m.type === 'error') result = { state: 'FAILED', code: m.code, detail: m.message };
       }
     });
     this.runner.stderr.on('data', () => {});

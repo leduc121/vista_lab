@@ -577,6 +577,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       const ok = status.last.state === 'COMPLETED';
       runBar.hidden = false; setBar(runBar, ok ? 1 : 0); runBar.classList.toggle('bad', !ok);
       runBox.replaceChildren(h('p', {}, h('span', { class: `op-badge ${ok ? 'ok' : 'bad'}` }, status.last.state), ` ${status.last.prompt || ''} · ${Math.round((status.last.durationMs || 0) / 1000)} s${status.last.code ? ` · ${status.last.code}` : ''}`),
+        status.last.detail ? h('p', { class: 'faint' }, status.last.detail) : '',
         ok ? h('p', { class: 'faint' }, 'COMPLETED nghĩa là robot đã đi hết quỹ đạo, không chứng minh vật đã được gắp: hãy kiểm tra bằng mắt.') : '');
       if (ok && verifiedRun !== status.last.startedAt) { verifiedRun = status.last.startedAt; void verifyRun(); }
     } else if (!runBox.firstChild) runBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa có lượt chạy nào. Kết quả và telemetry sẽ hiện ở đây.'));

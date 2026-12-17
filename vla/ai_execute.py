@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import limits  # noqa: E402
 DT = 0.05
 MAX_WAYPOINTS = 2400        # 120 s, the station's plan limit
 TABLE_MARGIN_M = 0.02
@@ -51,31 +53,190 @@ def actions_of(trajectory):
 
 
 def check(actions, profile, path_check, table_z=None, table_plane=None):
-    """The same limits an approved program must meet, applied to every waypoint and every step between them."""
+    """Every limit a run must meet, applied to every waypoint and every step between them. ALL problems are collected and reported together, never one at a time."""
     limits, speed = profile['jointLimitsDeg'], profile['maxSpeedDegS']
-    for i, action in enumerate(actions):
-        for joint, (low, high) in limits.items():
-            if not low <= action[f'{joint}.pos'] <= high:
-                raise Rejected('OUTSIDE_COMMISSIONED_LIMITS', f'waypoint {i}: {joint}={action[f"{joint}.pos"]} outside [{low:.0f}, {high:.0f}]')
-            if i and abs(action[f'{joint}.pos'] - actions[i - 1][f'{joint}.pos']) / DT > speed + 0.05:
-                raise Rejected('TOO_FAST', f'waypoint {i}: {joint} faster than {speed:.0f} deg/s')
-        if not 0 <= action['gripper.pos'] <= 100:
-            raise Rejected('OUTSIDE_COMMISSIONED_LIMITS', f'waypoint {i}: gripper outside 0..100')
+    problems = []
+    for joint, (low, high) in limits.items():
+        values = [a[f'{joint}.pos'] for a in actions]
+        if min(values) < low or max(values) > high:
+            first = next(i for i, v in enumerate(values) if not low <= v <= high)
+            problems.append(('OUTSIDE_COMMISSIONED_LIMITS', f'{joint}: quỹ đạo đi từ {min(values):.1f}° đến {max(values):.1f}°, phạm vi đã xác minh [{low:.1f}, {high:.1f}]° (vượt đầu tiên ở waypoint {first})'))
+        fastest = max((abs(b - a) / DT for a, b in zip(values, values[1:])), default=0.0)
+        if fastest > speed + 0.05:
+            problems.append(('TOO_FAST', f'{joint}: nhanh nhất {fastest:.0f}°/s, giới hạn {speed:.0f}°/s'))
+    grip = [a['gripper.pos'] for a in actions]
+    if min(grip) < 0 or max(grip) > 100:
+        problems.append(('OUTSIDE_COMMISSIONED_LIMITS', f'gripper: {min(grip):.1f}..{max(grip):.1f}%, phạm vi 0..100%'))
     if table_z is not None or table_plane is not None:
         sys.path.insert(0, str(HERE.parent / 'edge'))
         import numpy as np
         from checkik_kinematics.kinematics import SO101Kinematics
         kinematics = SO101Kinematics(HERE.parent / 'edge/checkik_kinematics/so101_new_calib.urdf')
+        worst = None
         for i, action in enumerate(actions[::4]):
             x, y, z = kinematics.forward_kinematics(np.radians([action[f'{j}.pos'] for j in ARM])).position
             floor = table_plane[0] * x + table_plane[1] * y + table_plane[2] if table_plane else table_z    # the table is a plane in the FK frame (see vision.fit_table_plane)
-            if z < floor - TABLE_MARGIN_M:
-                raise Rejected('BELOW_TABLE', f'waypoint {i * 4}: the gripper would be {1000 * (floor - z):.0f} mm under the table at x={x * 1000:.0f}, y={y * 1000:.0f} mm')
-    # self-collision along the whole path (the check samples straight segments between successive poses)
-    step = max(1, len(actions) // 60)
-    keys = actions[::step] + [actions[-1]]
-    for a, b in zip(keys, keys[1:]):
-        path_check(a, b, samples=8)
+            depth = floor - TABLE_MARGIN_M - z
+            if depth > 0 and (worst is None or depth > worst[0]):
+                worst = (depth, i * 4, x, y)
+        if worst:
+            problems.append(('BELOW_TABLE', f'bàn: đầu gắp xuống thấp hơn mặt bàn {1000 * worst[0]:.0f} mm ở waypoint {worst[1]} (x={worst[2] * 1000:.0f}, y={worst[3] * 1000:.0f} mm)'))
+    # Self-collision, waypoint by waypoint (every 50 ms, at most ~1.5 degrees apart). The only contact allowed is the one the arm already has where it starts (a resting arm
+    # folded on itself: the model's meshes overlap there), and never deeper than at the start: the baseline is the first waypoint for EVERY pose, so a path cannot creep into
+    # a collision a millimetre at a time and no straight chord between far-apart keyframes can cut a corner of the real path.
+    for index, action in enumerate(actions):
+        try:
+            path_check(actions[0], action, samples=1)
+        except Exception as error:
+            pair = str(error).split(' collide')[0].replace('transit path: ', '')
+            problems.append((getattr(error, 'code', None) or 'SELF_COLLISION', f'va chạm tự thân: {pair} ở waypoint {index}/{len(actions) - 1}'))
+            break
+    problems.sort(key=lambda problem: problem[0] != 'OUTSIDE_COMMISSIONED_LIMITS')      # stable: range problems first, then speed, table, collision
+    if problems:
+        error = Rejected(problems[0][0], ' | '.join(text for _, text in problems))
+        error.problems = problems
+        raise error
+
+
+def fold_path(state, model_dir, commissioning, Engine):
+    """A collision-free way out of where the arm stands (often folded, gripper tucked against the shoulder) to a clear working pose above it, found with the station's own
+    MuJoCo self-collision check. The plan flies the same path backwards to come home. No port is opened."""
+    import itertools
+    import numpy as np
+    sys.path.insert(0, str(HERE))
+    import motion
+    motion.set_limits(limits.span_from_commissioning(commissioning))
+    start = np.asarray(state[:5], dtype=float)
+    xyz = np.asarray(motion.fk(start).position, dtype=float)
+    engine = Engine(model_dir)
+    names = list(ARM)
+    index = {name: i for i, name in enumerate(names)}
+    GRIP = 60.0     # the plan opens the jaws before it moves
+    state_box = {'error': 'no candidate'}
+
+    def action(q):
+        return {**{f'{name}.pos': float(v) for name, v in zip(names, q)}, 'gripper.pos': GRIP}
+
+    def free(points):
+        # every sampled pose (at most 2 degrees apart) is judged against the START pose's own contacts, the same rule ai_execute.check applies to the plan
+        try:
+            engine.check_path(action(start), action(points[0]), samples=1)
+            for a_q, b_q in zip(points, points[1:]):
+                steps = max(1, math.ceil(float(np.abs(b_q - a_q).max()) / 2.0))
+                for k in range(1, steps + 1):
+                    engine.check_path(action(start), action(a_q + (b_q - a_q) * k / steps), samples=1)
+        except Exception as error:
+            state_box['error'] = str(error)[:140]
+            return False
+        if min(float(motion.fk(q).position[2]) for q in points) < float(xyz[2]) - 0.001:      # never lower than where the arm already is
+            state_box['error'] = 'đường mở đi thấp hơn tư thế bắt đầu'
+            return False
+        return True
+
+    def search(q_up):
+        big = ['shoulder_lift', 'elbow_flex', 'wrist_flex']
+        for order in itertools.permutations(big):      # one joint after another
+            for pan_first in (True, False):
+                stages = ([[('shoulder_pan', 1.0), ('wrist_roll', 1.0)]] if pan_first else []) + [[(joint, 1.0)] for joint in order] + ([] if pan_first else [[('shoulder_pan', 1.0), ('wrist_roll', 1.0)]])
+                q, points = start.copy(), [start.copy()]
+                for stage in stages:
+                    nxt = q.copy()
+                    for joint, _ in stage:
+                        nxt[index[joint]] = q_up[index[joint]]
+                    if not np.allclose(nxt, q):
+                        points.append(nxt)
+                    q = nxt
+                if free(points):
+                    return points
+        return rrt(q_up)
+
+    def rrt(q_up, seconds=14.0, step=4.0):
+        """RRT-Connect in joint space between the start and the clear pose: the two trees grow towards random poses (and towards each other) through poses and
+        short segments the station's collision check accepts. Deterministic (fixed seed). The result is shortcut-smoothed."""
+        rng = np.random.default_rng(7)
+        low = np.array([motion.LIMITS_DEG[i][0] for i in range(5)]); high = np.array([motion.LIMITS_DEG[i][1] for i in range(5)])
+        lo, hi = np.minimum(low, np.minimum(start, q_up)), np.maximum(high, np.maximum(start, q_up))       # the measured start may lie in the margin band
+        floor_z = float(xyz[2]) - 0.001
+
+        def valid_pose(q):
+            if float(motion.fk(q).position[2]) < floor_z:
+                return False
+            try:
+                engine.check_path(action(start), action(q), samples=1)
+            except Exception:
+                return False
+            return True
+
+        def valid_edge(a_q, b_q):
+            return free([a_q, b_q])
+
+        trees = [[(start.copy(), -1)], [(q_up.copy(), -1)]]
+
+        def nearest(tree, q):
+            return min(range(len(tree)), key=lambda k: float(np.linalg.norm(tree[k][0] - q)))
+
+        def extend(tree, target):
+            k = nearest(tree, target)
+            q = tree[k][0]
+            delta = target - q
+            norm = float(np.linalg.norm(delta))
+            nxt = target.copy() if norm <= step else q + delta / norm * step
+            if not valid_pose(nxt) or not valid_edge(q, nxt):
+                return None
+            tree.append((nxt, k))
+            return len(tree) - 1
+
+        def chain(tree, k):
+            out = []
+            while k != -1:
+                out.append(tree[k][0]); k = tree[k][1]
+            return out
+
+        began = time.monotonic()
+        swapped = False
+        while time.monotonic() - began < seconds:
+            target = rng.uniform(lo, hi) if rng.random() > 0.15 else (trees[1][0][0] if not swapped else trees[0][0][0])
+            a_tree, b_tree = trees[0], trees[1]
+            k = extend(a_tree, target)
+            if k is not None:
+                new = a_tree[k][0]
+                while True:       # connect: keep extending the other tree towards the new pose
+                    m = extend(b_tree, new)
+                    if m is None:
+                        break
+                    if float(np.linalg.norm(b_tree[m][0] - new)) < 1e-6:
+                        path_a = list(reversed(chain(a_tree, k)))
+                        path_b = chain(b_tree, m)
+                        points = (path_a + path_b) if not swapped else list(reversed(path_b + list(reversed(path_a))))
+                        points[0], points[-1] = start.copy(), q_up.copy()
+                        # shortcut: drop any waypoint the neighbours can reach directly
+                        out = [points[0]]
+                        n = 0
+                        while n < len(points) - 1:
+                            far = len(points) - 1
+                            while far > n + 1 and not free([points[n], points[far]]):
+                                far -= 1
+                            out.append(points[far]); n = far
+                        return out
+            trees.reverse(); swapped = not swapped
+        state_box['error'] = 'không tìm được đường nối trong thời gian cho phép'
+        return None
+
+    # the clear pose: jaws straight down, above the start (a little further out when the start is close to the base), as high as the arm reaches
+    for scale in (1.0, 1.25, 1.5):
+        for rise in (0.12, 0.09, 0.06):
+            target = np.array([xyz[0] * scale, xyz[1] * scale, xyz[2] + rise])
+            try:
+                q_up = motion.solve_topdown(target)
+            except motion.PlanRefused:
+                state_box['error'] = 'không có tư thế làm việc phía trên điểm bắt đầu'
+                continue
+            if not free([q_up]):
+                continue
+            points = search(q_up)
+            if points:
+                return {'path': [[round(float(v), 3) for v in q] for q in points], 'qUp': [round(float(v), 3) for v in q_up], 'target': [round(float(v), 4) for v in target]}
+    raise Rejected('NO_UNFOLD_PATH', f'không tìm được đường mở tay máy khỏi tư thế hiện tại mà không va chạm ({state_box["error"]}); đưa tay máy về tư thế thoáng hơn rồi lập lại kế hoạch')
 
 
 def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None):
@@ -86,8 +247,10 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
 
     result = {'state': 'FAILED', 'code': None, 'commands': 0, 'waypoints': len(actions)}
 
-    def finish(state, code=None):
+    def finish(state, code=None, detail=None):
         result.update(state=state, code=code)
+        if detail:
+            result['detail'] = str(detail)[:600]
         return result
 
     connected = False
@@ -98,9 +261,13 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
         speed = min(profile.get('approachSpeedDegS', X.APPROACH_SPEED_DEG_S), profile['maxSpeedDegS'])
 
         def verify(present):
+            outside = [f'{joint}={present.get(f"{joint}.pos")} ngoài [{low:.1f}, {high:.1f}]°' for joint, (low, high) in profile['calibrationSpanDeg'].items()
+                       if not isinstance(present.get(f'{joint}.pos'), (int, float)) or not low - 3.0 <= present[f'{joint}.pos'] <= high + 3.0]
+            if outside:      # every joint at once
+                raise C.CommissioningError('tư thế đọc được nằm ngoài phạm vi calibration: ' + '; '.join(outside))
             C.check_pose(present, profile)
             path_check(present, actions[0])
-            path_check(actions[-1], present)
+            path_check(present, actions[-1])      # the way back is the way out reversed: judged from where the arm stands, which may already touch itself at rest
 
         driver.connect(verify=verify)      # torque comes on here, after the pose and both transit moves passed
         connected = True
@@ -130,9 +297,9 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
                 return ended
         return finish('COMPLETED')
     except Rejected as error:
-        return finish('FAILED', error.code)
-    except C.CommissioningError:
-        return finish('FAILED', 'OUTSIDE_COMMISSIONED_LIMITS')
+        return finish('FAILED', error.code, error)
+    except C.CommissioningError as error:
+        return finish('FAILED', 'OUTSIDE_COMMISSIONED_LIMITS', error)
     except ActionRefused as error:
         return finish('STOPPED' if stop.is_set() else 'FAILED', error.code)
     except Exception as error:   # a driver fault ends the run; it is reported, never hidden
@@ -144,11 +311,12 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='vista-ai-execute')
-    ap.add_argument('mode', choices=['pose', 'pose-server', 'check', 'run'])
+    ap.add_argument('mode', choices=['pose', 'pose-server', 'fold-path', 'check', 'run'])
     ap.add_argument('--agent-dir', required=True)
     ap.add_argument('--commissioning', required=True)
     ap.add_argument('--model-dir')
     ap.add_argument('--trajectory')
+    ap.add_argument('--state', help='fold-path: the five arm joints in degrees, as JSON')
     ap.add_argument('--confirm-physical', action='store_true')
     a = ap.parse_args(argv)
     sys.path.insert(0, a.agent_dir)
@@ -158,6 +326,7 @@ def main(argv=None):
         from vista_edge.so101_adapter import from_commissioning
         from vista_edge.telemetry import TelemetryEmitter
         profile = C.load(a.commissioning)
+        profile = {**profile, 'jointLimitsDeg': limits.operating_limits(profile, a.commissioning)}     # the verified range of THIS arm, not the agent's fixed student-program +-90
         if a.mode == 'pose-server':
             # Calibration: the slow part of a pose read is importing LeRobot. Import once, then answer READ lines; each read still opens and closes the bus (torque off)
             # exactly like the one-shot `pose`, so nothing holds the port between reads. Never writes a goal, never enables torque.
@@ -177,6 +346,8 @@ def main(argv=None):
         if a.mode == 'pose':
             pose = from_commissioning(profile).read_pose()
             return emit('result', pose={name: round(float(value), 2) for name, value in pose.items()})
+        if a.mode == 'fold-path':
+            return emit('result', **fold_path(json.loads(a.state), a.model_dir, a.commissioning, Engine))
         trajectory = json.loads(Path(a.trajectory).read_text())
         actions, table_z, table_plane = actions_of(trajectory), trajectory.get('tableZ'), trajectory.get('tablePlane')
         path_check = Engine(a.model_dir).check_path

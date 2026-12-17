@@ -15,6 +15,7 @@ import ai_execute   # noqa: E402
 import ai_worker    # noqa: E402
 import language     # noqa: E402
 import motion       # noqa: E402
+import limits       # noqa: E402
 import scene        # noqa: E402
 import vision       # noqa: E402
 
@@ -187,6 +188,75 @@ class CalibrationChecks(unittest.TestCase):
             self.run_calibrate({'points': same})
 
 
+class JointRange(unittest.TestCase):
+    """One verified joint range for the planner and the runner: this arm's calibration, not the agent's fixed +-90 student-program limits."""
+    CAL = {'shoulder_pan': {'range_min': 719, 'range_max': 3488}, 'shoulder_lift': {'range_min': 929, 'range_max': 3366}, 'elbow_flex': {'range_min': 708, 'range_max': 2974},
+           'wrist_flex': {'range_min': 801, 'range_max': 3203}, 'wrist_roll': {'range_min': 47, 'range_max': 3913}, 'gripper': {'range_min': 1523, 'range_max': 3035}}
+
+    def files(self, tmp, explicit=None):
+        cal = Path(tmp, 'cal.json'); cal.write_text(json.dumps(self.CAL))
+        com = Path(tmp, 'com.json'); com.write_text(json.dumps({'calibrationFile': str(cal), **({'jointLimitsDeg': explicit} if explicit else {})}))
+        return cal, com
+
+    def test_the_range_is_the_calibrated_span_centred_on_zero(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cal, com = self.files(tmp)
+            span = limits.span_from_calibration(cal)
+        self.assertAlmostEqual(span['shoulder_lift'][1], 107.12, places=1); self.assertAlmostEqual(span['elbow_flex'][1], 99.60, places=1)
+        self.assertAlmostEqual(span['wrist_roll'][1], 169.93, places=1); self.assertAlmostEqual(span['shoulder_pan'][0], -121.71, places=1)
+
+    def test_the_runner_uses_the_span_and_an_owner_limit_can_only_tighten_it(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cal, com = self.files(tmp)
+            span = limits.span_from_calibration(cal)
+            self.assertEqual(limits.operating_limits({'calibrationSpanDeg': span}, com), span)
+            cal, com = self.files(tmp, explicit={'shoulder_pan': [-60, 60], 'elbow_flex': [-150, 150]})
+            got = limits.operating_limits({'calibrationSpanDeg': span}, com)
+        self.assertEqual(got['shoulder_pan'], [-60.0, 60.0])                       # tightened by the owner
+        self.assertAlmostEqual(got['elbow_flex'][1], 99.6, places=1)                # never widened beyond what was verified
+
+    def test_the_planner_range_follows_and_keeps_a_margin_from_the_recorded_ends(self):
+        import tempfile
+        saved = motion.LIMITS_DEG.copy()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal, com = self.files(tmp)
+                motion.set_limits(limits.span_from_commissioning(com))
+            self.assertAlmostEqual(motion.LIMITS_DEG[2][1], 99.6 - limits.PLANNER_MARGIN_DEG, places=1)
+            self.assertGreater(motion.LIMITS_DEG[1][0], -107.2)
+            self.assertLess(motion.LIMITS_DEG[1][0], -90)                           # the old fixed +-90 is gone
+            motion.set_limits(None)                                                  # a machine without a commissioned arm keeps the last range, never invents one
+        finally:
+            motion.LIMITS_DEG = saved
+
+    def test_a_plan_leaves_a_folded_start_by_the_found_path_and_comes_home_by_the_same_path_reversed(self):
+        start = [-11.82, -101.76, 94.95, 78.68, 84.22]
+        q_up = motion.solve_topdown(np.array([0.135, 0.012, 0.081]))
+        middle = [-9.0, -98.0, 90.8, 77.0, 80.0]
+        fold = {'path': [start, middle, [float(v) for v in q_up]], 'qUp': [float(v) for v in q_up]}
+        points = motion.pick_place([0.33, 0.02], [0.32, -0.09], start_joints=start, start_gripper=4.0, table_plane=[-0.104, -0.0088, -0.0025], fold=fold, graspHeight=0.04, placeHeight=0.065)
+        joints = [p['joints'] for p in points]
+        self.assertEqual(joints[0], start); self.assertEqual(joints[-1], start)
+        near = lambda a, b: max(abs(x - y) for x, y in zip(a, b)) < 0.01
+        out = next(i for i, j in enumerate(joints) if near(j, middle))
+        back = max(i for i, j in enumerate(joints) if near(j, middle))
+        self.assertLess(out, 40); self.assertGreater(back, len(joints) - 80)         # through the middle of the fold path on the way out, and again on the way home
+
+    def test_a_trajectory_is_checked_on_all_joints_and_every_problem_is_reported_together(self):
+        profile = {'jointLimitsDeg': {j: [-100, 100] for j in ai_execute.ARM}, 'maxSpeedDegS': 60}
+        base = {f'{j}.pos': 0.0 for j in ai_execute.ARM} | {'gripper.pos': 10.0}
+        actions = [dict(base), dict(base, **{'shoulder_lift.pos': -110.0, 'elbow_flex.pos': 105.0, 'wrist_flex.pos': 99.0, 'gripper.pos': 120.0}), dict(base)]
+        with self.assertRaises(ai_execute.Rejected) as raised:
+            ai_execute.check(actions, profile, lambda a, b, samples=8: None)
+        text = str(raised.exception)
+        for part in ('shoulder_lift', 'elbow_flex', 'gripper', 'TOO_FAST' if False else 'nhanh nhất'):
+            self.assertIn(part, text)
+        self.assertNotIn('wrist_flex: quỹ đạo', text)                               # inside the range: no range problem reported for it
+        self.assertGreaterEqual(len(raised.exception.problems), 4)
+
+
 class TwoModelScene(unittest.TestCase):
     """The bulb model and the empty-hole model together: what is picked, where it is placed, what is ignored, and the evidence afterwards."""
     CAL = {'matrix': [[0, 0.001, 0.1], [-0.001, 0, 0.32], [0, 0, 1]], 'imageSize': [640, 480], 'trayPixel': [500, 290],
@@ -346,7 +416,7 @@ class FakeDriver:
 
 @unittest.skipUnless(agent_dir(), 'station agent (vista_edge) is not installed on this machine')
 class Execution(unittest.TestCase):
-    profile = {'jointLimitsDeg': {j: [-90, 90] for j in ai_execute.ARM}, 'calibrationSpanDeg': {j: [-100, 100] for j in ai_execute.ARM},
+    profile = {'jointLimitsDeg': {j: [-100, 100] for j in ai_execute.ARM}, 'calibrationSpanDeg': {j: [-100, 100] for j in ai_execute.ARM},
                'maxSpeedDegS': 60, 'approachSpeedDegS': 30, 'maxTrackingErrorDeg': 15}
 
     @classmethod
@@ -387,7 +457,7 @@ class Execution(unittest.TestCase):
 
     def test_refused_before_torque(self):
         base = {f'{j}.pos': 0.0 for j in ai_execute.ARM} | {'gripper.pos': 10.0}
-        for actions, code in (([base, base | {'elbow_flex.pos': 95.0}], 'OUTSIDE_COMMISSIONED_LIMITS'), ([base, base | {'shoulder_pan.pos': 30.0}], 'TOO_FAST')):
+        for actions, code in (([base, base | {'elbow_flex.pos': 105.0}], 'OUTSIDE_COMMISSIONED_LIMITS'), ([base, base | {'shoulder_pan.pos': 30.0}], 'TOO_FAST')):
             out, driver = self.run_it(actions)
             self.assertEqual(out['code'], code)
             self.assertEqual(driver.disconnects + len(driver.sent), 0)

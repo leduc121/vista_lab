@@ -14,13 +14,23 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'edge'))
 from checkik_kinematics.kinematics import JOINT_NAMES, SO101Kinematics   # noqa: E402
+import limits   # noqa: E402
 
 DT = 0.05
 SPEED_DEG_S = 30.0
 GRIPPER_PCT_S = 50.0
 GRIPPER_NOISE = 3.0
-# the same plan limits as the station agent (vista_edge.plan.JOINT_LIMITS_DEG); the commissioned arm may be narrower
-LIMITS_DEG = np.array([[-90, 90], [-90, 90], [-90, 90], [-90, 90], [-150, 150]], dtype=float)
+# Joint range used by the IK and the policy chunk check. With a commissioned follower it is that arm's verified (calibrated) range less a margin (see limits.py);
+# without one, the SO-101 URDF's own limits. Never the station agent's fixed student-program limits.
+_URDF = SO101Kinematics(HERE.parent / 'edge/checkik_kinematics/so101_new_calib.urdf')
+LIMITS_DEG = np.degrees(np.column_stack((_URDF.lower_limits[:5], _URDF.upper_limits[:5])))
+
+
+def set_limits(span) -> None:
+    """Use the commissioned follower's verified range (limits.span_from_commissioning); None keeps the URDF range."""
+    global LIMITS_DEG
+    if span:
+        LIMITS_DEG = np.array(limits.planner_limits(span), dtype=float)
 HOME = np.zeros(5)
 DOWN = np.array([0.0, 0.0, -1.0])
 TOOL_AXIS = 2                    # gripper_frame_link +Z points out of the jaws
@@ -134,7 +144,7 @@ class _Builder:
         return self.points
 
 
-def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, table_plane=None, **settings) -> list[dict]:
+def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, table_plane=None, fold=None, **settings) -> list[dict]:
     """home -> above object -> open -> down -> close -> up -> above destination -> down -> open -> up -> home. place_xy None = lift, hold 2 s, set it back."""
     s = {**DEFAULTS, **{k: float(v) for k, v in settings.items() if k in DEFAULTS and v is not None}}
     # The table is a plane in the robot's own frame (fitted from the calibration touches); without one it is the single height `tableZ`.
@@ -152,8 +162,16 @@ def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, ta
         start_xyz = np.asarray(fk(start_joints).position, dtype=float)
         start_axis = np.asarray(fk(start_joints).rotation, dtype=float)[:, TOOL_AXIS]
         plan.move(plan.q, s['gripperOpen'], 'open')
-        lifted, q_up = _clear_pose(start_xyz, start_axis, start_joints, s['approachHeight'] + 0.04)
-        plan.move(q_up, None, 'lift0', speed=20.0)
+        if fold and fold.get('path'):
+            # the station's own collision check found this way out of the folded pose (ai_execute.fold_path): joints move one after another, and the plan comes home the same way
+            for q in fold['path'][1:]:
+                plan.move(np.asarray(q, dtype=float), None, 'lift0', speed=20.0)
+            q_up = np.asarray(fold['qUp'], dtype=float)
+            lifted = np.asarray(fk(q_up).position, dtype=float)
+            start_axis = DOWN        # the clear pose has the jaws straight down
+        else:
+            lifted, q_up = _clear_pose(start_xyz, start_axis, start_joints, s['approachHeight'] + 0.04)
+            plan.move(q_up, None, 'lift0', speed=20.0)
         plan.line(lifted, over, 'approach', steps=max(2, math.ceil(np.linalg.norm(over - lifted) / 0.015)), axes=(start_axis, DOWN))
     plan.line(over, grasp, 'descend')
     plan.move(plan.q, s['gripperClosed'], 'grasp')
@@ -166,26 +184,36 @@ def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, ta
         plan.line(over, grasp, 'lower')
         plan.move(plan.q, s['gripperOpen'], 'release')
         plan.line(grasp, over, 'retreat')
-        _return(plan, over, start_joints, at, s)
+        _return(plan, over, start_joints, at, s, fold)
     else:
         drop, above = at(place_xy, s['placeHeight']), at(place_xy, max(approach + 0.02, s['placeHeight'] + 0.03))
         plan.move(solve_topdown(above), None, 'transfer')
         plan.line(above, drop, 'lower')
         plan.move(plan.q, s['gripperOpen'], 'release')
         plan.line(drop, above, 'retreat')
-        _return(plan, above, start_joints, at, s)
+        _return(plan, above, start_joints, at, s, fold)
     return plan.done()
 
 
-def _return(plan, from_xyz, start_joints, at, s):
+def _return(plan, from_xyz, start_joints, at, s, fold=None):
     """Back to where the arm started (the plan ends there, so the station's own return transit is zero), by a clear path: across at height, then down."""
     if start_joints is None:
         plan.move(HOME, None, 'return')
         return
     start_xyz = np.asarray(fk(start_joints).position, dtype=float)
     start_axis = np.asarray(fk(start_joints).rotation, dtype=float)[:, TOOL_AXIS]
-    top, q_up = _clear_pose(start_xyz, start_axis, start_joints, s['approachHeight'] + 0.04)
+    if fold and fold.get('path'):
+        q_up = np.asarray(fold['qUp'], dtype=float)
+        top = np.asarray(fk(q_up).position, dtype=float)
+        start_axis = DOWN
+    else:
+        top, q_up = _clear_pose(start_xyz, start_axis, start_joints, s['approachHeight'] + 0.04)
     plan.line(np.asarray(from_xyz, dtype=float), top, 'return', steps=max(2, math.ceil(np.linalg.norm(top - np.asarray(from_xyz)) / 0.015)), axes=(DOWN, start_axis))
+    if fold and fold.get('path'):
+        plan.move(q_up, None, 'return0', speed=20.0)
+        for q in reversed(fold['path'][:-1]):
+            plan.move(np.asarray(q, dtype=float), None, 'return0', speed=20.0)
+        return
     plan.move(np.asarray(start_joints, dtype=float), None, 'return0', speed=20.0)
 
 

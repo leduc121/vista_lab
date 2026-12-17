@@ -10,7 +10,7 @@ const { AiTask, PLAN_VALID_MS } = require('../ai-task');
 const { HardwareArbiter, OWNERS } = require('../lelab-policy');
 
 const trajectory = [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }, { t: 0.05, joints: [1, 0, 0, 0, 0], gripper: 10, phase: 'home' }];
-function rig({ blockers = [], checkFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
+function rig({ blockers = [], checkFails = false, foldFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
   let poseCount = 0;
   const calls = []; let clock = 1_000_000; const arbiter = new HardwareArbiter();
   const servePose = (child) => {
@@ -33,6 +33,7 @@ function rig({ blockers = [], checkFails = false, commissioned = true, poseOf = 
     }
     if (mode === 'calibrate') reply({ type: 'result', calibration: { rmsMm: 1, checkMm: 2 } });
     if (mode === 'plan') reply({ type: 'result', trajectory, tableZ: 0, physicalBlockers: blockers });
+    if (mode === 'fold-path') reply(foldFails ? { type: 'error', code: 'NO_UNFOLD_PATH', message: 'không tìm được đường mở' } : { type: 'result', path: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], qUp: [0, 0, 0, 0, 0] }, foldFails ? 1 : 0);
     if (mode === 'check') reply(checkFails ? { type: 'error', code: 'BELOW_TABLE', message: 'under the table' } : { type: 'result', ok: true, robotId: 'robot-1' }, checkFails ? 1 : 0);
     return child;
   };
@@ -210,4 +211,20 @@ test('calibration: one point can be replaced without touching the others', async
   assert.equal(r.task.points[0].joints.join(), before[0]); assert.equal(r.task.points[2].joints.join(), before[2]);
   await assert.rejects(r.task.addCalibrationPoint([105, 100], 1), /DUPLICATE_POINT/);   // still not on top of point 0
   await assert.rejects(r.task.addCalibrationPoint([10, 10], 9), /BAD_POINT/);
+});
+
+test('the planner gets the arm\'s verified range and a collision-free way out of the folded pose; if none exists the run is blocked with the reason, the plan still previews', async () => {
+  const r = rig();
+  await r.task.readPose();
+  await r.task.makePlan(r.request);
+  const input = r.calls.filter((c) => c.mode === 'plan').pop().child.input;
+  assert.equal(input.commissioning, '/c.json');
+  assert.deepEqual(input.fold, { path: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], qUp: [0, 0, 0, 0, 0] });
+  assert.deepEqual(r.calls.find((c) => c.mode === 'fold-path').args.slice(-2), ['--state', '[1,2,3,4,5]']);
+  const bad = rig({ foldFails: true });
+  await bad.task.readPose();
+  const plan = await bad.task.makePlan(bad.request);
+  assert.ok(plan.trajectory.length > 0, 'the preview is still made');
+  assert.match(plan.physicalBlockers.join(' '), /không tìm được đường mở/);
+  assert.equal(bad.calls.filter((c) => c.mode === 'plan').pop().child.input.fold, undefined);
 });
