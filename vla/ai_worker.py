@@ -1,0 +1,362 @@
+"""AI task worker: prompt + one observation -> a proposed trajectory (hybrid vision + IK, ACT or SmolVLA). One process per request, so one model at a time.
+
+It has no serial, Edge, API or motor code. It reads one JSON request on stdin and prints JSON lines (same protocol as vla_demo.py).
+
+    python ai_worker.py status | detect | plan | calibrate        < request.json
+    python ai_worker.py detect-stream                             one JSON frame per stdin line -> one detections line (live view, read only)
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import resource
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import language   # noqa: E402
+import motion     # noqa: E402
+import vision     # noqa: E402
+from vla_demo import HOME, Refused, emit, registry, runtime, visual_features   # noqa: E402
+
+CALIBRATION = HOME / 'camera-calibration.json'
+SAMPLES = HERE / 'samples_ai'
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+# What each verified checkpoint was trained to do. A policy is not language conditioned (ACT) or was trained on one task: any other request is refused.
+TASKS = {
+    'lichtphyz/act_v3_aug_desktop': {'task': 'Gắp khối gỗ và thả vào thùng', 'objects': (None,), 'destinations': ('bin', 'box', 'tray'), 'note': '125 episode, tác giả báo 9/10 trên robot của họ.'},
+    'jenyao/so101_act_policy': {'task': 'Gắp và đặt (bản huấn luyện ngắn)', 'objects': (None,), 'destinations': ('bin', 'box', 'tray'), 'note': '30 episode, 800 bước huấn luyện: chỉ để thử kỹ thuật.'},
+    'Elbarbary/so101_smolvla': {'task': 'Pick up the cube and place it in the box.', 'objects': (None,), 'destinations': ('box', 'tray', 'bin'), 'note': 'Huấn luyện trên lerobot/svla_so100_pickplace.'},
+}
+
+
+def samples():
+    return json.loads((SAMPLES / 'samples.json').read_text())
+
+
+def load_calibration():
+    try:
+        return json.loads(CALIBRATION.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def decode(data_url) -> np.ndarray:
+    from PIL import Image
+    if not isinstance(data_url, str) or not data_url.startswith('data:image/') or len(data_url) > MAX_IMAGE_BYTES * 4 // 3 + 64:
+        raise Refused('BAD_IMAGE', 'Ảnh không hợp lệ hoặc quá lớn.')
+    try:
+        return np.asarray(Image.open(io.BytesIO(base64.b64decode(data_url.split(',', 1)[1], validate=True))).convert('RGB'))
+    except Exception:
+        raise Refused('BAD_IMAGE', 'Không đọc được ảnh.') from None
+
+
+def sample_images(sample) -> dict[str, np.ndarray]:
+    from PIL import Image
+    return {slot: np.asarray(Image.open(SAMPLES / Path(name).name).convert('RGB')) for slot, name in sample['images'].items()}
+
+
+def observation(request) -> tuple[dict, list, dict, dict | None]:
+    """(images by camera slot, state, source, sample). A sample is never mixed with live data."""
+    if request.get('sample'):
+        sample = next((s for s in samples()['samples'] if s['id'] == request['sample']), None)
+        if not sample:
+            raise Refused('UNKNOWN_SAMPLE', 'Không có observation mẫu này.')
+        return sample_images(sample), sample.get('state'), {'image': 'sample', 'state': 'sample'}, sample
+    images = {str(slot): decode(url) for slot, url in (request.get('images') or {}).items()}
+    if not images:
+        raise Refused('NO_IMAGE', 'Chưa có ảnh: bật camera hoặc chọn ảnh mẫu.')
+    source = request.get('imageSource') if request.get('imageSource') in ('camera', 'file') else 'file'
+    state = request.get('state')
+    state_source = 'robot' if request.get('stateSource') == 'robot' and state else 'none'
+    return images, state, {'image': source, 'state': state_source}, None
+
+
+def parse_task(prompt):
+    task = language.parse(prompt)
+    if not task['ok']:
+        raise Refused(task['code'], task['reason'])
+    return task
+
+
+# ---- hybrid: detection -> camera calibration -> IK ----------------------------------------------------------------------------------------
+def place_target(task, target, detections, calibration):
+    """Table XY (m) of the destination, plus what it was taken from."""
+    destination = task['destination']
+    matrix = calibration['matrix']
+    if destination is None:
+        return None, None
+    if destination['type'] == 'side':
+        # "left/right/front/back" are directions in the camera image, the way the operator says them looking at the preview
+        u, v = target['center']
+        du, dv = {'left': (-1, 0), 'right': (1, 0), 'front': (0, 1), 'back': (0, -1)}[destination['side']]
+        here, probe = vision.project(matrix, [[u, v], [u + du * 20, v + dv * 20]])
+        direction = probe - here
+        xy = here + direction / np.linalg.norm(direction) * motion.DEFAULTS['sideOffset']
+        return xy, {'kind': 'side', 'side': destination['side'], 'pixel': None}
+    containers = [d for d in detections if d['kind'] == 'container' and (destination['color'] is None or d['color'] == destination['color'])]
+    if len(containers) > 1:
+        raise Refused('AMBIGUOUS_DESTINATION', f'Có {len(containers)} khay/hộp; hãy nói rõ màu.')
+    if containers:
+        pixel = containers[0]['center']
+    elif destination['color'] is None and calibration.get('trayPixel'):
+        pixel = calibration['trayPixel']
+    else:
+        raise Refused('NO_DESTINATION', 'Không thấy khay/hộp trong ảnh và chưa lưu vị trí khay khi calibration camera.')
+    return vision.project(matrix, pixel)[0], {'kind': destination['type'], 'pixel': pixel}
+
+
+def plan_hybrid(request, task, images, state, source, sample):
+    rgb = images.get('top') if 'top' in images else next(iter(images.values()))
+    calibration = sample.get('calibration') if sample else load_calibration()
+    started = time.monotonic()
+    try:
+        detections = vision.detect(rgb, request.get('detector') or 'color')
+    except (ValueError, ImportError) as error:
+        raise Refused('DETECTOR_UNAVAILABLE', str(error)) from None
+    detect_seconds = time.monotonic() - started
+    height, width = rgb.shape[:2]
+    result = {'detections': detections, 'imageSize': [width, height], 'detectSeconds': round(detect_seconds, 3)}
+    # only what lies on the calibrated table can be picked: background colours outside it are not candidates
+    on_table = detections
+    if calibration and calibration.get('imageSize') == [width, height]:
+        on_table = [d for d in detections if vision.inside_calibrated_area(calibration['points'], d['center'])]
+    target, problem = vision.select(on_table, task['object'])
+    if not target:
+        if vision.select(detections, task['object'])[0]:
+            return {**result, 'refusal': {'code': 'OUTSIDE_CALIBRATION', 'reason': 'Vật nằm ngoài vùng đã calibration.'}}
+        return {**result, 'refusal': {'code': 'OBJECT_NOT_FOUND', 'reason': problem}}
+    if not calibration:
+        return {**result, 'target': target, 'refusal': {'code': 'NOT_CALIBRATED', 'reason': 'Chưa calibration camera với bàn: mở mục Calibration camera và chạm 4 điểm.'}}
+    if calibration['imageSize'] != [width, height]:
+        return {**result, 'target': target, 'refusal': {'code': 'CALIBRATION_MISMATCH', 'reason': 'Độ phân giải ảnh khác lúc calibration; calibration lại.'}}
+    object_xy = vision.project(calibration['matrix'], target['center'])[0]
+    place_xy, place = place_target(task, target, on_table, calibration)
+    start, gripper = (state[:5], state[5]) if state else (None, 10.0)
+    try:
+        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, **(request.get('settings') or {}))
+    except motion.PlanRefused as error:
+        return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
+    return {**result, 'target': target, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
+            'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'trajectory': points}
+
+
+# ---- learned policies: ACT and SmolVLA ----------------------------------------------------------------------------------------------------
+def check_task(repo, task):
+    known = TASKS.get(repo)
+    if not known:
+        raise Refused('UNVERIFIED_MODEL', 'Checkpoint này chưa được khai báo tác vụ; không chạy theo prompt.')
+    destination = task['destination']
+    if task['object']['color'] not in known['objects'] or not destination or destination['type'] not in known['destinations']:
+        raise Refused('TASK_NOT_TRAINED', f"Model chỉ học tác vụ \"{known['task']}\" (không phân biệt màu, đặt vào hộp/khay).")
+    return known
+
+
+def rss_mb():
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+
+
+def infer_policy(record, images, state, prompt, device, repeats=1):
+    """One real forward pass of the pinned checkpoint. Returns (actions, measurements)."""
+    import torch
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.factory import make_pre_post_processors
+
+    if device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    folder = Path(record['path'])
+    if not (folder / 'model.safetensors').is_file():
+        raise Refused('MODEL_FILES_MISSING', 'File checkpoint không còn trên máy; hãy import lại.')
+    started = time.monotonic()
+    overrides = {'device_processor': {'device': device}}
+    if record['architecture'] == 'smolvla':
+        from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy as Policy
+        config = PreTrainedConfig.from_pretrained(folder)
+        config.vlm_model_name, config.load_vlm_weights = record['backbonePath'], False
+        overrides['tokenizer_processor'] = {'tokenizer_name': record['backbonePath']}
+    else:
+        from lerobot.policies.act.modeling_act import ACTPolicy as Policy
+        config = PreTrainedConfig.from_pretrained(folder)
+        config.pretrained_backbone_weights = None       # the ResNet weights are inside the checkpoint: nothing else is downloaded
+    config.device = device
+    policy = Policy.from_pretrained(folder, config=config, strict=True)
+    policy.eval()
+    preprocessor, postprocessor = make_pre_post_processors(policy.config, pretrained_path=str(folder), preprocessor_overrides=overrides)
+    load_seconds = time.monotonic() - started
+    batch = {f'observation.images.{slot}': torch.from_numpy(image.copy()).permute(2, 0, 1).float() / 255 for slot, image in images.items()}
+    batch['observation.state'] = torch.tensor(state, dtype=torch.float32)
+    if record['architecture'] == 'smolvla':
+        batch['task'] = prompt
+    times = []
+    for _ in range(repeats):
+        torch.manual_seed(0)
+        policy.reset()
+        began = time.monotonic()
+        with torch.inference_mode():
+            actions = postprocessor(policy.predict_action_chunk(preprocessor(dict(batch)))).squeeze(0).cpu().float().numpy()
+        times.append(time.monotonic() - began)
+    measured = {'device': device, 'gpu': torch.cuda.get_device_name(0) if device == 'cuda' else None, 'loadSeconds': round(load_seconds, 2),
+                'inferenceSeconds': round(times[0], 3), 'warmInferenceSeconds': round(float(np.median(times[1:])), 3) if len(times) > 1 else None,
+                'peakVramMb': round(torch.cuda.max_memory_allocated() / 1e6) if device == 'cuda' else 0, 'peakRamMb': rss_mb()}
+    return actions, measured
+
+
+def resized(image):
+    from PIL import Image
+    return np.asarray(Image.fromarray(image).resize((640, 480)))
+
+
+def plan_policy(request, task, images, state, source, sample):
+    repo = request.get('model')
+    record = registry().get(repo)
+    if not record or record['architecture'] != request['method']:
+        raise Refused('MODEL_NOT_IMPORTED', 'Chọn model đã import đúng kiến trúc.')
+    known = check_task(repo, task)
+    slots = [f.removeprefix('observation.images.') for f in record['cameras'] if 'empty_camera' not in f]
+    missing = [s for s in slots if s not in images]
+    if missing:
+        raise Refused('MISSING_CAMERA', f"Model cần camera: {', '.join(slots)}. Thiếu: {', '.join(missing)}.")
+    if not state:
+        raise Refused('NO_ROBOT_STATE', 'Model cần tư thế robot (6 giá trị): đọc tư thế robot hoặc dùng observation mẫu.')
+    prompt = ' '.join(str(request.get('prompt', '')).split())
+    emit('progress', stage=f"Nạp {record['architecture'].upper()} và suy luận…")
+    actions, measured = infer_policy(record, {s: resized(images[s]) for s in slots}, state, prompt if request['method'] == 'smolvla' else '', request.get('device') or 'auto',
+                                     repeats=max(1, min(10, int(request.get('repeats') or 1))))
+    result = {'model': {k: record[k] for k in ('repo', 'revision', 'architecture', 'license', 'sha256')}, 'trainedTask': known['task'], 'cameras': slots,
+              'measurements': measured, 'actions': [[round(float(v), 3) for v in row] for row in actions]}
+    try:
+        points, info = motion.from_actions(actions, state)
+    except motion.PlanRefused as error:
+        return {**result, 'refusal': {'code': error.code, 'reason': str(error)}}
+    return {**result, 'chunk': info, 'trajectory': points}
+
+
+def plan(request):
+    started = time.monotonic()
+    method = request.get('method')
+    if method not in ('hybrid', 'act', 'smolvla'):
+        raise Refused('BAD_REQUEST', 'Chọn phương án: hybrid, act hoặc smolvla.')
+    task = parse_task(request.get('prompt', ''))
+    images, state, source, sample = observation(request)
+    if state is not None and (len(state) != 6 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in state)):
+        raise Refused('BAD_STATE', 'Tư thế robot phải có 6 số hữu hạn.')
+    emit('progress', stage='Đang lập kế hoạch…')
+    result = (plan_hybrid if method == 'hybrid' else plan_policy)(request, task, images, state, source, sample)
+    blockers = []
+    if source['image'] != 'camera':
+        blockers.append('Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file).')
+    if source['state'] != 'robot':
+        blockers.append('Chưa đọc tư thế thật của robot.')
+    if result.get('trajectory'):
+        result['summary'] = motion.summary(result['trajectory'])
+        # a learned policy knows nothing about this table: once the station's camera calibration exists, its measured height bounds every method
+        if 'tableZ' not in result and (calibration := load_calibration()):
+            result['tableZ'] = calibration.get('tableZ')
+    emit('result', method=method, prompt=request.get('prompt'), task=task, taskText=language.describe(task), source=source,
+         physicalBlockers=blockers, totalSeconds=round(time.monotonic() - started, 2), execution='NOT_EXECUTED', **result)
+
+
+def calibrate(request):
+    points = []
+    for p in request.get('points') or []:
+        try:
+            pixel = [float(v) for v in p['pixel']]
+            joints = [float(v) for v in p['joints']]
+            tip = motion.fk(joints[:5]).position
+        except (KeyError, TypeError, ValueError):
+            raise Refused('BAD_POINT', 'Mỗi điểm cần pixel trên ảnh và tư thế robot.') from None
+        points.append({'pixel': pixel, 'xy': [float(tip[0]), float(tip[1])], 'z': float(tip[2]), 'joints': joints[:5]})
+    size = request.get('imageSize')
+    if not (isinstance(size, list) and len(size) == 2):
+        raise Refused('BAD_REQUEST', 'Thiếu kích thước ảnh.')
+    try:
+        fit = vision.fit_homography(points)
+    except ValueError as error:
+        raise Refused('CALIBRATION_REFUSED', str(error)) from None
+    heights = [p['z'] for p in points]
+    spread = (max(heights) - min(heights)) * 1000
+    if spread > 25:
+        raise Refused('CALIBRATION_REFUSED', f'Đầu gắp ở các điểm lệch cao {spread:.0f} mm: phải chạm mặt bàn ở mọi điểm.')
+    data = {**fit, 'imageSize': size, 'points': points, 'tableZ': round(float(np.median(heights)) - 0.003, 4), 'trayPixel': request.get('trayPixel'),
+            'createdAt': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
+    HOME.mkdir(parents=True, exist_ok=True)
+    CALIBRATION.write_text(json.dumps(data, indent=1))
+    emit('result', calibration={k: data[k] for k in ('rmsMm', 'tableZ', 'points', 'createdAt', 'imageSize')})
+
+
+def status():
+    calibration = load_calibration()
+    source = samples()
+    for sample in source['samples']:
+        sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
+    emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
+         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points'])},
+         yolo=bool(os.path.isfile(os.environ.get('VISTA_YOLO_WEIGHTS', ''))))
+
+
+def detect_stream():
+    """Live view: stays alive and answers one frame per stdin line, until stdin closes. Detection only: no plan, no model, no robot, nothing is written to disk.
+
+    in:  {"id": "...", "image": "data:image/jpeg;base64,...", "detector": "color" | "yolo"}
+    out: {"type": "detections", "id", "detections", "imageSize", "seconds"} or {"type": "error", "id", "code", "message"}; one frame failing does not end the stream.
+    """
+    emit('ready')
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        frame_id = None
+        try:
+            request = json.loads(line)
+            frame_id = str(request.get('id', ''))[:40]
+            rgb = decode(request.get('image'))
+            started = time.monotonic()
+            detections = vision.detect(rgb, 'yolo' if request.get('detector') == 'yolo' else 'color')
+            emit('detections', id=frame_id, detections=detections, imageSize=[int(rgb.shape[1]), int(rgb.shape[0])], seconds=round(time.monotonic() - started, 3))
+        except Refused as error:
+            emit('error', id=frame_id, code=error.code, message=str(error))
+        except Exception as error:
+            emit('error', id=frame_id, code='WORKER_FAILED', message=f'{type(error).__name__}: {str(error)[:200]}')
+    return 0
+
+
+def main(argv=None):
+    command = (argv or sys.argv[1:] or [''])[0]
+    os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
+    os.environ['HF_HUB_OFFLINE'] = os.environ['TRANSFORMERS_OFFLINE'] = '1'     # planning and inference never go to the network
+    try:
+        if command == 'status':
+            return status()
+        if command == 'detect-stream':
+            return detect_stream()
+        request = json.loads(sys.stdin.read() or '{}')
+        if command == 'plan':
+            return plan(request)
+        if command == 'calibrate':
+            return calibrate(request)
+        if command == 'detect':
+            images, _, source, _ = observation(request)
+            rgb = images.get('top') if 'top' in images else next(iter(images.values()))
+            return emit('result', detections=vision.detect(rgb, request.get('detector') or 'color'), imageSize=[rgb.shape[1], rgb.shape[0]], source=source)
+        raise Refused('BAD_REQUEST', 'Lệnh không hỗ trợ.')
+    except Refused as error:
+        emit('error', code=error.code, message=str(error))
+    except ImportError as error:
+        emit('error', code='RUNTIME_MISSING', message=f'Môi trường VLA thiếu gói {error.name}. Chạy vla/setup-vla.sh.')
+    except Exception as error:
+        text = str(error)
+        if 'out of memory' in text.lower():
+            emit('error', code='OUT_OF_MEMORY', message='GPU không đủ bộ nhớ. Đóng ứng dụng đang dùng GPU rồi chạy lại.')
+        else:
+            emit('error', code='WORKER_FAILED', message=f'{type(error).__name__}: {text[:300]}')
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main() or 0)

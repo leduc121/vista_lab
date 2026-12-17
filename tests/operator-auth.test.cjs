@@ -287,3 +287,33 @@ test('refresh: tokens never appear in status(), logs or serialized state', async
   const dump = JSON.stringify({ s: t.op.status(), logs });
   assert.doesNotMatch(dump, /jwt-|refresh-/);
 });
+
+test('model sync asks the verified organisation for its active models, never accepts another school\'s answer, and fails with stable errors', async () => {
+  const requests = [];
+  const REV = 'a'.repeat(40);
+  const good = { id: 'm1', name: 'ACT', version: 'v', checksumSha256: 'c'.repeat(64), registry: { type: 'act', huggingFaceId: 'team/act', revision: REV, files: ['config.json', 'model.safetensors'], cameras: ['front'], stateDim: 6, actionDim: 6 } };
+  const serve = (answer) => new OperatorAuth({ getConfig: () => cfg, getOrganizationId: () => ORG, fetchImpl: async (url, options = {}) => {
+    requests.push({ url: String(url), options });
+    if (String(url).includes('grant_type=password')) return Response.json({ access_token: 'operator-token', refresh_token: 'r', expires_in: 3600 });
+    if (String(url).endsWith('/me/permissions')) return Response.json(perms(member(['robot.control'])));
+    return typeof answer === 'function' ? answer() : answer;
+  } });
+  const auth = serve(Response.json({ organizationId: ORG, generatedAt: 'now', models: [good, { id: 'bad', registry: { type: 'act', revision: 'main' } }] }));
+  await auth.login({ email: 'operator@example.test', password: 'pw-ok' });
+  const synced = await auth.getModelSync();
+  assert.match(requests.at(-1).url, new RegExp(`/api/v1/education-admin/organizations/${ORG}/ai-models/sync$`));
+  assert.equal(requests.at(-1).options.headers.Authorization, 'Bearer operator-token');
+  assert.deepEqual(synced.models.map((m) => m.repo), ['team/act']);                 // the unpinned row is dropped
+  assert.equal(JSON.stringify(synced).includes('operator-token'), false);
+  auth.logout();
+  for (const [answer, message] of [
+    [() => Response.json({ organizationId: '99999999-9999-4999-8999-999999999999', models: [good] }), 'model_sync_response_invalid'],
+    [() => Response.json({ organizationId: ORG, models: 'x' }), 'model_sync_response_invalid'],
+    [() => new Response('{}', { status: 404 }), 'model_sync_not_authorized'], [() => new Response('{}', { status: 403 }), 'model_sync_not_authorized'],
+    [() => new Response('{}', { status: 503 }), 'model_sync_not_available'], [() => new Response('{}', { status: 500 }), 'model_sync_http_500'],
+    [() => { throw new Error('network'); }, 'model_sync_unavailable'],
+  ]) {
+    const a = serve(answer); await a.login({ email: 'operator@example.test', password: 'pw-ok' });
+    await assert.rejects(() => a.getModelSync(), { message }); a.logout();
+  }
+});

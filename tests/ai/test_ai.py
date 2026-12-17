@@ -1,0 +1,227 @@
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'vla'))
+import ai_execute   # noqa: E402
+import ai_worker    # noqa: E402
+import language     # noqa: E402
+import motion       # noqa: E402
+import vision       # noqa: E402
+
+
+def agent_dir():
+    saved = Path.home() / '.config/vista-lab-station/execution.json'
+    value = os.environ.get('VISTA_EDGE_AGENT_DIR') or (json.loads(saved.read_text()).get('agentDir') if saved.is_file() else None)
+    return value if value and Path(value, 'vista_edge/guard.py').is_file() else None
+
+
+class Language(unittest.TestCase):
+    def test_supported_prompts(self):
+        cases = {'Pick up the red block.': ('pick', 'red', None), 'Move the blue object into the tray.': ('pick_place', 'blue', 'tray'),
+                 'Pick up the object and place it on the right.': ('pick_place', None, 'side'), 'Gắp khối đỏ bỏ vào khay': ('pick_place', 'red', 'tray'),
+                 'đặt khối vàng vào hộp xanh dương': ('pick_place', 'yellow', 'box'), 'Chuyển vật màu xanh lá sang bên trái': ('pick_place', 'green', 'side')}
+        for prompt, (intent, color, destination) in cases.items():
+            task = language.parse(prompt)
+            self.assertTrue(task['ok'], prompt)
+            self.assertEqual((task['intent'], task['object']['color'], task['destination'] and task['destination']['type']), (intent, color, destination), prompt)
+            self.assertTrue(language.describe(task))
+
+    def test_refusals_never_guess(self):
+        for prompt, code in {'': 'EMPTY', 'throw the block': 'UNSUPPORTED_ACTION', 'do not pick up the red block': 'NEGATION', 'put the red block': 'NO_DESTINATION',
+                             'pick up the red and blue blocks': 'MULTI_OBJECT', 'what is the weather': 'NO_INTENT', 'put the red block on the moon': 'UNKNOWN_DESTINATION',
+                             'x' * 301: 'TOO_LONG'}.items():
+            self.assertEqual(language.parse(prompt).get('code'), code, prompt)
+
+
+class Vision(unittest.TestCase):
+    def setUp(self):
+        self.sample = next(s for s in ai_worker.samples()['samples'] if s['id'] == 'table')
+        self.rgb = ai_worker.sample_images(self.sample)['top']
+
+    def test_detects_the_drawn_blocks_and_tray(self):
+        found = {d['label']: d for d in vision.detect(self.rgb)}
+        self.assertEqual(set(found), {'red block', 'green block', 'blue container'})
+        np.testing.assert_allclose(found['red block']['center'], [250, 250], atol=3)
+
+    def test_two_matches_are_ambiguous(self):
+        chosen, problem = vision.select(vision.detect(self.rgb), {'color': None, 'shape': 'object'})
+        self.assertIsNone(chosen)
+        self.assertIn('2', problem)
+
+    def test_homography(self):
+        points = self.sample['calibration']['points']
+        fit = vision.fit_homography(points)
+        self.assertLess(fit['rmsMm'], 1)
+        np.testing.assert_allclose(vision.project(fit['matrix'], [320, 240])[0], [0.235, 0.0], atol=0.004)
+        with self.assertRaises(ValueError):
+            vision.fit_homography([{'pixel': [i, i], 'xy': [i / 100, i / 100]} for i in range(4)])
+        self.assertFalse(vision.inside_calibrated_area(points, [2000, 2000]))
+
+
+class Motion(unittest.TestCase):
+    def test_ik_reaches_the_target_pointing_down(self):
+        for target in ([0.2, 0.0, 0.02], [0.24, 0.1, 0.05], [0.16, -0.1, 0.02]):
+            pose = motion.fk(motion.solve_topdown(target))
+            self.assertLess(np.linalg.norm(pose.position - target), 0.006)
+            self.assertLess(pose.rotation[2, motion.TOOL_AXIS], -0.8)
+
+    def test_unreachable_is_refused(self):
+        with self.assertRaises(motion.PlanRefused) as caught:
+            motion.solve_topdown([0.9, 0.0, 0.02])
+        self.assertEqual(caught.exception.code, 'UNREACHABLE')
+
+    def test_pick_place_is_slow_enough_and_above_the_table(self):
+        summary = motion.summary(motion.pick_place([0.22, 0.04], [0.24, -0.1]))
+        self.assertLessEqual(summary['maxSpeedDegS'], 30.05)
+        self.assertGreaterEqual(summary['minTipZmm'], 5)
+        self.assertEqual(summary['phases'][-1], 'return')
+
+    def test_pick_only_sets_the_object_back_before_the_run_ends(self):
+        points = motion.pick_place([0.22, 0.04], None)
+        self.assertEqual(motion.summary(points)['phases'][-4:], ['lower', 'release', 'retreat', 'return'])
+        self.assertGreater(points[-1]['gripper'], 50)
+
+    def test_policy_chunk(self):
+        state = [0, 0, 0, 0, 0, 10]
+        chunk = [[i * 3.0, 0, 0, 0, 0, -0.4] for i in range(1, 11)]
+        points, info = motion.from_actions(chunk, state)
+        self.assertLessEqual(motion.summary(points)['maxSpeedDegS'], 30.05)
+        self.assertEqual(info['gripperClamped'], 10)
+        self.assertGreater(info['timeStretch'], 1)
+        for bad, code in (([[200, 0, 0, 0, 0, 0]], 'OUT_OF_RANGE'), ([[0, 0, 0, 0, 0, -20]], 'OUT_OF_RANGE'), ([[float('nan')] * 6], 'NOT_FINITE'), ([[0] * 5], 'BAD_SHAPE')):
+            with self.assertRaises(motion.PlanRefused) as caught:
+                motion.from_actions(bad, state)
+            self.assertEqual(caught.exception.code, code)
+
+
+class Tasks(unittest.TestCase):
+    def test_a_policy_only_takes_its_trained_task(self):
+        repo = 'lichtphyz/act_v3_aug_desktop'
+        ai_worker.check_task(repo, language.parse('put the block in the bin'))
+        for prompt in ('put the red block in the bin', 'pick up the block', 'move the block to the left'):
+            with self.assertRaises(ai_worker.Refused):
+                ai_worker.check_task(repo, language.parse(prompt))
+        with self.assertRaises(ai_worker.Refused):
+            ai_worker.check_task('someone/unknown', language.parse('put the block in the bin'))
+
+
+class FakeDriver:
+    """A follower that follows its targets exactly. It is not a robot: results from it are software evidence only."""
+
+    def __init__(self):
+        self.pose = {**{f'{j}.pos': 0.0 for j in ai_execute.ARM}, 'gripper.pos': 10.0}
+        self.connected, self.disconnects, self.sent = False, 0, []
+
+    def connect(self, verify=None):
+        if verify:
+            verify(dict(self.pose))
+        self.connected = True
+
+    def get_observation(self):
+        return dict(self.pose)
+
+    def send_action(self, action):
+        self.sent.append(action)
+        self.pose.update(action)
+        return action
+
+    def disconnect(self):
+        self.connected = False
+        self.disconnects += 1
+
+
+@unittest.skipUnless(agent_dir(), 'station agent (vista_edge) is not installed on this machine')
+class Execution(unittest.TestCase):
+    profile = {'jointLimitsDeg': {j: [-90, 90] for j in ai_execute.ARM}, 'calibrationSpanDeg': {j: [-100, 100] for j in ai_execute.ARM},
+               'maxSpeedDegS': 60, 'approachSpeedDegS': 30, 'maxTrackingErrorDeg': 15}
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, agent_dir())
+
+    def run_it(self, actions, stop=None, driver=None, **kw):
+        driver = driver or FakeDriver()
+        ticks = [0.0]
+        out = ai_execute.run(actions, driver=driver, profile=self.profile, path_check=lambda *a, **k: None, stop=stop or threading.Event(),
+                             clock=lambda: ticks[0], sleep=lambda s: ticks.__setitem__(0, ticks[0] + s), **kw)
+        return out, driver
+
+    def plan(self):
+        return ai_execute.actions_of({'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])})
+
+    def test_completes_returns_to_start_and_turns_torque_off(self):
+        out, driver = self.run_it(self.plan(), table_z=0.0)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertEqual(driver.disconnects, 1)
+        self.assertAlmostEqual(driver.pose['gripper.pos'], 10.0, places=3)
+
+    def test_stop_ends_the_run_with_torque_off(self):
+        stop, driver = threading.Event(), FakeDriver()
+        send = driver.send_action
+        driver.send_action = lambda a: (stop.set() if len(driver.sent) == 20 else None, send(a))[1]
+        out, _ = self.run_it(self.plan(), stop=stop, driver=driver)
+        self.assertEqual(out['state'], 'STOPPED')
+        self.assertLessEqual(out['commands'], 22)
+        self.assertFalse(driver.connected)
+
+    def test_a_joint_that_does_not_follow_stops_the_run(self):
+        driver = FakeDriver()
+        driver.send_action = lambda action: action          # the arm is blocked
+        out, _ = self.run_it(self.plan(), driver=driver)
+        self.assertEqual((out['state'], out['code']), ('FAILED', 'TRACKING_ERROR'))
+        self.assertFalse(driver.connected)
+
+    def test_refused_before_torque(self):
+        base = {f'{j}.pos': 0.0 for j in ai_execute.ARM} | {'gripper.pos': 10.0}
+        for actions, code in (([base, base | {'elbow_flex.pos': 95.0}], 'OUTSIDE_COMMISSIONED_LIMITS'), ([base, base | {'shoulder_pan.pos': 30.0}], 'TOO_FAST')):
+            out, driver = self.run_it(actions)
+            self.assertEqual(out['code'], code)
+            self.assertEqual(driver.disconnects + len(driver.sent), 0)
+
+    def test_malformed_trajectory(self):
+        for bad in ({}, {'waypoints': [{'joints': [0] * 5, 'gripper': float('nan')}] * 3}, {'waypoints': [{'joints': [0] * 4, 'gripper': 1}] * 3}):
+            with self.assertRaises(ai_execute.Rejected):
+                ai_execute.actions_of(bad)
+
+
+class LiveDetection(unittest.TestCase):
+    """`ai_worker.py detect-stream`: the read-only detector behind the live camera view."""
+
+    def run_stream(self, frames):
+        data = lambda path: 'data:image/jpeg;base64,' + base64.b64encode(Path(path).read_bytes()).decode()
+        lines = [json.dumps({'id': 'a', 'image': data(ROOT / 'vla/samples_ai/table-top.jpg')}), json.dumps({'id': 'bad', 'image': 'data:image/png;base64,AAAA'}),
+                 'not json', json.dumps({'id': 'b', 'image': data(ROOT / 'vla/samples_ai/table-top.jpg'), 'detector': 'color'})][:frames]
+        done = subprocess.run([sys.executable, str(ROOT / 'vla/ai_worker.py'), 'detect-stream'], input='\n'.join(lines) + '\n', capture_output=True, text=True, timeout=120)
+        return done.returncode, [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+
+    def test_frames_in_order_with_their_own_boxes_and_errors_do_not_end_the_stream(self):
+        code, out = self.run_stream(4)
+        self.assertEqual(code, 0)
+        self.assertEqual([m['type'] for m in out], ['ready', 'detections', 'error', 'error', 'detections'])
+        self.assertEqual([m.get('id') for m in out[1:]], ['a', 'bad', None, 'b'])
+        red = [d for d in out[1]['detections'] if d['label'].startswith('red')]
+        self.assertEqual(len(red), 1)
+        x0, y0, x1, y1 = red[0]['bbox']
+        self.assertTrue(x0 < 250 < x1 and y0 < 250 < y1)          # the drawn red block is centred at (250, 250) in table-top.jpg
+        self.assertEqual(out[1]['imageSize'], [640, 480])
+        self.assertEqual(out[1]['detections'], out[4]['detections'])
+        self.assertEqual(out[2]['code'], 'BAD_IMAGE')
+
+    def test_the_stream_has_no_robot_or_model_imports(self):
+        source = (ROOT / 'vla/ai_worker.py').read_text()
+        body = source[source.index('def detect_stream'):source.index('def main')]
+        for word in ('serial', 'vista_edge', 'torch', 'infer_policy', 'send_action', 'open('):
+            self.assertNotIn(word, body)
+
+
+if __name__ == '__main__':
+    unittest.main()

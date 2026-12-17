@@ -21,25 +21,25 @@ const cfg = { supabaseUrl: 'https://auth.example.test', supabaseAnonKey: 'anon',
 
 // ---- the classification: a NEW channel fails this test until somebody decides which class it belongs to ------------------------------------------------
 const OPERATOR = ['edge:connect', 'edge:calibration-start', 'edge:calibration-complete-step', 'edge:physical-arm', 'edge:safety-reset', 'edge:teleop-configure', 'edge:teleop-enable',
-  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start', 'program:history', 'program:session', 'operator:models', 'vla:status', 'vla:import', 'vla:run', 'vla:cancel',
+  'edge:teleop-deadman', 'edge:teleop-step', 'edge:teleop-reset', 'lelab:start', 'lelab:prewarm', 'lelab:arm', 'lelab:show', 'program:list', 'program:preflight', 'program:start', 'program:history', 'program:session', 'operator:models', 'vla:status', 'vla:import', 'vla:run', 'vla:cancel', 'ai:status', 'ai:detect', 'ai:models', 'ai:model-download', 'ai:detect-stop', 'ai:plan', 'ai:cancel', 'ai:pose', 'ai:calibration-point', 'ai:calibration-reset', 'ai:calibration-save', 'ai:start',
   'iot:runtime-connect', 'runtime:select-python', 'runtime:select-source', 'runtime:profile', 'iot:select-file', 'onboarding:save-devices', 'onboarding:import-calibration', 'onboarding:finalize'];
 // SEC-1 (F-D): the five edge stop/disconnect channels need NO session at all (before, they asked for a Student/local session, so an Operator-only station could not call them).
 const OPERATOR_STOPS = ['edge:disconnect', 'edge:calibration-stop', 'edge:teleop-disable', 'edge:teleop-estop', 'edge:teleop-disconnect'];
-const EMERGENCY_OPEN = ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'operator:logout', ...OPERATOR_STOPS];
+const EMERGENCY_OPEN = ['edge:safety-estop', 'edge:physical-disarm', 'lelab:disarm', 'lelab:stop', 'lelab:hide', 'program:stop', 'ai:stop', 'operator:logout', ...OPERATOR_STOPS];
 const STOP_LOCAL_SESSION = ['iot:runtime-disconnect'];   // MQTT only, not a robot stop: unchanged
 const OPERATOR_SESSION_CHECK = ['lelab:bounds', 'operator:login', 'operator:restore'];   // own check inside the handler
 // Reading, simulation-only (MuJoCo / fake:// ports), Student LMS, local data, provisioning. None of them reaches a motor; see HARDWARE_CALLS below.
 const NO_MOTOR = ['app:quit', 'cfg:get', 'cfg:set', 'edge:status', 'edge:diagnostics', 'edge:ports', 'edge:joint-state', 'edge:calibration-status', 'edge:calibration-profiles', 'edge:teleop-status',
   'edge:safety-status', 'edge:physical-status', 'edge:simulate', 'edge:cartesian-move', 'edge:cancel-simulation', 'edge:pause-simulation', 'edge:resume-simulation', 'simulation:select-model',
   'policy:list', 'policy:inspect', 'policy:import', 'policy:load', 'policy:unload', 'policy:stop', 'policy:run', 'operator:models', 'program:history', 'recording:list', 'recording:get', 'recording:start', 'recording:stop',
-  'recording:cancel', 'recording:upload', 'onboarding:status', 'lelab:status', 'operator:status', 'program:status', 'program:recording', 'program:telemetry', 'provisioning:status',
+  'recording:cancel', 'recording:upload', 'onboarding:status', 'lelab:status', 'operator:status', 'program:status', 'program:recording', 'ai:run-status', 'program:telemetry', 'provisioning:status',
   'provisioning:create-key', 'provisioning:enroll', 'provisioning:refresh', 'iot:status', 'evidence:open', 'session:restore', 'api', 'draft:load', 'draft:save', 'asset:twin-urdf', 'asset:twin-mesh', 'setup:resume-session', 'setup:open-dashboard'];
 // Robot Setup (robot-setup.js) has its OWN server-verified account (StationApi: staff role + robot.control in an active membership); tested below.
 const SETUP_ACCOUNT = ['setup:status', 'setup:login', 'setup:logout', 'setup:resources', 'setup:enroll', 'setup:acceptance', 'setup:check-sessions', 'setup:suspend-current', 'setup:resume-current',
   'setup:preflight', 'setup:apply', 'setup:restore', 'setup:enable-physical', 'setup:worker-start', 'setup:worker-stop', 'setup:auto-prepare', 'setup:auto-start', 'setup:auto-status', 'setup:auto-cancel', 'setup:auto-diagnostics', 'setup:auto-station', 'setup:auto-unbind', 'setup:auto-resume'];
 // Calls that arm, connect, move or start something that can move. Outside OPERATOR they must not appear in any handler.
 const HARDWARE_CALLS = [/request\('(connect|physical_arm|calibration_start|calibration_complete_step|safety_reset|teleop_configure|teleop_enable|teleop_deadman|teleop_step|teleop_reset|mqtt_connect)'/,
-  /programs\??\.(start|preflight)\(/, /robotStation\.(start|armHardware)\(/, /\.armHardware\(/];
+  /programs\??\.(start|preflight)\(/, /aiTask\.(start|readPose|addCalibrationPoint)\(/, /robotStation\.(start|armHardware)\(/, /\.armHardware\(/];
 
 function registrations(source, fn) {
   const found = new Map(); const re = new RegExp(`\\b${fn}\\('([^']+)'`, 'g'); let m;

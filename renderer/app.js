@@ -1,6 +1,7 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { mountLoginRobot } from './login-robot.js';
 import { mountVlaDemo } from './vla-panel.js';
+import { mountAiTask } from './ai-panel.js';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
@@ -543,10 +544,12 @@ function operatorModelsView() {
     } catch (error) { list.replaceChildren(); notice.textContent = error.message.includes('not_available') ? 'The model registry is not available on this server yet.' : error.message.includes('not_authorized') ? 'This account cannot view the model registry of the configured school. Check the school bound to this station.' : `Model catalogue unavailable: ${error.message}`; }
     finally { loading = false; }
   };
-  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Chạy thử mô hình VLA trên observation mẫu (chỉ hiển thị, không điều khiển robot), và xem danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
+  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Điều khiển SO-101 bằng câu lệnh: xem trước trên Digital Twin rồi Start. Kèm danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
   const demo = h('section', { class: 'op-tile vla-workspace' });
   mountVlaDemo({ h, bridge, host: demo, onDispose: (fn) => timers.push(fn) });
-  page.append(heading, demo, h('h2', {}, 'Danh mục model của trường'), notice, list);
+  const task = h('section', { class: 'op-tile vla-workspace' });
+  mountAiTask({ h, bridge, host: task, onDispose: (fn) => timers.push(fn) });
+  page.append(heading, task, h('details', { 'data-testid': 'vla-demo-details' }, h('summary', {}, 'Import model Hugging Face và demo suy luận SmolVLA'), demo), h('h2', {}, 'Danh mục model của trường'), notice, list);
   void refresh();
 }
 

@@ -1,3 +1,17 @@
+# VISTA Lab Station 1.1.0 (candidate)
+
+## Changes since 1.0.0
+- AI Task in AI Models / VLA: choose Vision + FK/IK, ACT or SmolVLA, type a prompt (English or Vietnamese), see the camera and the Digital Twin side by side, Preview the motion, then Start / STOP on the real follower.
+- Vision + FK/IK is not a VLA model: colour (or the team's YOLO weights) -> table calibration -> IK -> pick-and-place. Live Object Detection with boxes, names and confidence while the camera is open (at most 4 frames a second, read only).
+- ACT and SmolVLA run one predicted chunk per Start, checked against the commissioned limits first; they are not closed-loop and are not expected to complete a pick-and-place on this robot.
+- Start needs a live camera frame, a pose read from the robot, a passing station check and the Operator's support confirmation. STOP is never gated. The station's limits, motor lock, tracking guard and telemetry are the same as for approved programs.
+- Camera calibration (4 points) and a read-only preflight (`vla/ai_preflight.py`) for calibration, joint limits and model compatibility.
+- Source and licence of `edge/checkik_kinematics` recorded (own code; Apache-2.0 URDF with its licence text).
+
+## Scope and limits
+- Physical acceptance of the AI Task is pending. AI runs need an Operator (Instructor or School Admin with robot.control); they do not need per-run approval and are logged on this computer only.
+- Models and YOLO weights are not part of the package: models are imported on the machine, YOLO needs `ultralytics` (AGPL-3.0) and weights of the team.
+
 # VISTA Lab Station 1.0.0
 
 ## Changes since 0.3.16

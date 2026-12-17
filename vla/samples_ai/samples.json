@@ -1,0 +1,232 @@
+{
+ "jointNames": [
+  "shoulder_pan",
+  "shoulder_lift",
+  "elbow_flex",
+  "wrist_flex",
+  "wrist_roll",
+  "gripper"
+ ],
+ "samples": [
+  {
+   "id": "table",
+   "for": "hybrid",
+   "label": "Vision + IK · cảnh mô phỏng (khối đỏ, khối xanh lá, khay xanh dương)",
+   "state": null,
+   "prompt": "Move the red block into the tray.",
+   "images": {
+    "top": "table-top.jpg"
+   },
+   "calibration": {
+    "matrix": [
+     [
+      0.0,
+      -0.00039583336975839415,
+      0.3300500164429347
+     ],
+     [
+      -0.0004999999888241293,
+      0.0,
+      0.1599999964237214
+     ],
+     [
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "imageSize": [
+     640,
+     480
+    ],
+    "tableZ": 0.0,
+    "rmsMm": 0.0,
+    "synthetic": true,
+    "points": [
+     {
+      "pixel": [
+       80,
+       60
+      ],
+      "xy": [
+       0.3063,
+       0.12
+      ]
+     },
+     {
+      "pixel": [
+       560,
+       60
+      ],
+      "xy": [
+       0.3063,
+       -0.12
+      ]
+     },
+     {
+      "pixel": [
+       560,
+       420
+      ],
+      "xy": [
+       0.1638,
+       -0.12
+      ]
+     },
+     {
+      "pixel": [
+       80,
+       420
+      ],
+      "xy": [
+       0.1638,
+       0.12
+      ]
+     }
+    ]
+   },
+   "source": "drawn by scripts/build-ai-samples.py"
+  },
+  {
+   "id": "a1",
+   "for": "act",
+   "label": "ACT · robot của tác giả, frame 0",
+   "state": [
+    -0.527,
+    14.198,
+    -2.418,
+    44.352,
+    -4.264,
+    7.417
+   ],
+   "recordedAction": [
+    1.451,
+    12.748,
+    -4.765,
+    43.289,
+    -3.901,
+    1.99
+   ],
+   "prompt": "Pick up the block and put it in the bin.",
+   "images": {
+    "front": "a1-front.jpg",
+    "wrist": "a1-wrist.jpg",
+    "handeye": "a1-wrist.jpg"
+   },
+   "source": "lichtphyz/rollout_act_v3_aug_desktop@195d250ad1 (apache-2.0)"
+  },
+  {
+   "id": "a2",
+   "for": "act",
+   "label": "ACT · robot của tác giả, frame 120",
+   "state": [
+    -10.374,
+    69.055,
+    -56.484,
+    76.0,
+    -6.198,
+    32.704
+   ],
+   "recordedAction": [
+    -9.989,
+    69.247,
+    -55.749,
+    74.58,
+    -6.504,
+    32.319
+   ],
+   "prompt": "Pick up the block and put it in the bin.",
+   "images": {
+    "front": "a2-front.jpg",
+    "wrist": "a2-wrist.jpg",
+    "handeye": "a2-wrist.jpg"
+   },
+   "source": "lichtphyz/rollout_act_v3_aug_desktop@195d250ad1 (apache-2.0)"
+  },
+  {
+   "id": "a3",
+   "for": "act",
+   "label": "ACT · robot của tác giả, frame 210",
+   "state": [
+    -35.165,
+    72.659,
+    -87.604,
+    68.176,
+    -3.473,
+    14.835
+   ],
+   "recordedAction": [
+    -41.367,
+    73.174,
+    -92.763,
+    67.707,
+    -4.349,
+    6.131
+   ],
+   "prompt": "Pick up the block and put it in the bin.",
+   "images": {
+    "front": "a3-front.jpg",
+    "wrist": "a3-wrist.jpg",
+    "handeye": "a3-wrist.jpg"
+   },
+   "source": "lichtphyz/rollout_act_v3_aug_desktop@195d250ad1 (apache-2.0)"
+  },
+  {
+   "id": "s1",
+   "for": "smolvla",
+   "label": "SmolVLA · dataset huấn luyện, episode 0",
+   "state": [
+    0.2637,
+    -86.8359,
+    75.0586,
+    71.8945,
+    82.0898,
+    0.3453
+   ],
+   "prompt": "Pick up the cube and place it in the box.",
+   "images": {
+    "top": "s1-top.jpg",
+    "wrist": "s1-wrist.jpg"
+   },
+   "source": "lerobot/svla_so100_pickplace@728583b5ea (apache-2.0)"
+  },
+  {
+   "id": "s2",
+   "for": "smolvla",
+   "label": "SmolVLA · dataset huấn luyện, episode 12",
+   "state": [
+    -20.4785,
+    20.6543,
+    10.5469,
+    33.9258,
+    103.7109,
+    14.9171
+   ],
+   "prompt": "Pick up the cube and place it in the box.",
+   "images": {
+    "top": "s2-top.jpg",
+    "wrist": "s2-wrist.jpg"
+   },
+   "source": "lerobot/svla_so100_pickplace@728583b5ea (apache-2.0)"
+  },
+  {
+   "id": "s3",
+   "for": "smolvla",
+   "label": "SmolVLA · dataset huấn luyện, episode 30",
+   "state": [
+    64.9512,
+    -64.8633,
+    47.373,
+    88.5938,
+    84.375,
+    14.0193
+   ],
+   "prompt": "Pick up the cube and place it in the box.",
+   "images": {
+    "top": "s3-top.jpg",
+    "wrist": "s3-wrist.jpg"
+   },
+   "source": "lerobot/svla_so100_pickplace@728583b5ea (apache-2.0)"
+  }
+ ]
+}

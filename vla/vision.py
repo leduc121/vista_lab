@@ -1,0 +1,118 @@
+"""Object detection on one camera frame, and the camera -> table mapping.
+
+Default detector: HSV colour segmentation (no weights, no licence question) for coloured blocks and trays.
+Optional YOLO detector: a .pt file the team trained, named by VISTA_YOLO_WEIGHTS (needs the `ultralytics` package; loading a .pt runs pickle, so trusted files only).
+Camera -> robot: a homography from >= 4 points the operator touched with the gripper on the table. It is only valid while camera and table stay where they were.
+"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+HSV_RANGES = {   # OpenCV hue 0..179
+    'red': (((0, 110, 60), (8, 255, 255)), ((170, 110, 60), (179, 255, 255))),
+    'yellow': (((20, 100, 80), (34, 255, 255)),),
+    'green': (((40, 70, 40), (85, 255, 255)),),
+    'blue': (((95, 100, 40), (130, 255, 255)),),
+}
+MIN_AREA, BLOCK_MAX_AREA = 0.0004, 0.03     # fraction of the image; bigger blobs are containers
+MAX_RMS_MM = 15.0
+
+
+def detect_colors(rgb: np.ndarray) -> list[dict]:
+    import cv2
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    total = rgb.shape[0] * rgb.shape[1]
+    found = []
+    for color, ranges in HSV_RANGES.items():
+        mask = sum(cv2.inRange(hsv, np.array(lo), np.array(hi)) for lo, hi in ranges).clip(0, 255).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = cv2.boundingRect(contour)
+            if w * h / total < MIN_AREA:
+                continue
+            # a tray is a ring or a filled plate: both are sized by their box, a block by how solidly it fills it
+            solidity = cv2.contourArea(contour) / max(1.0, cv2.contourArea(cv2.convexHull(contour)))
+            kind = 'block' if w * h / total <= BLOCK_MAX_AREA else 'container'
+            if kind == 'block' and solidity < 0.75:
+                continue
+            found.append({'label': f'{color} {kind}', 'color': color, 'kind': kind, 'bbox': [x, y, x + w, y + h],
+                          'center': [x + w / 2, y + h / 2], 'confidence': round(float(solidity), 3), 'detector': 'color'})
+    return sorted(found, key=lambda d: (d['bbox'][1], d['bbox'][0]))
+
+
+_YOLO: dict = {}   # one loaded model per weights file: the live view calls this several times a second
+
+
+def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
+    from ultralytics import YOLO
+    if weights not in _YOLO:
+        _YOLO.clear()
+        _YOLO[weights] = YOLO(weights)
+    result = _YOLO[weights](rgb[..., ::-1], verbose=False, conf=0.4)[0]
+    found = []
+    for box in result.boxes or []:
+        x0, y0, x1, y1 = (float(v) for v in box.xyxy[0])
+        label = str(result.names[int(box.cls)])
+        words = label.lower().replace('_', ' ').replace('-', ' ').split()
+        color = next((c for c in HSV_RANGES if c in words), None)
+        kind = 'container' if {'tray', 'box', 'bin', 'hole'} & set(words) else 'block'
+        found.append({'label': label, 'color': color, 'kind': kind, 'bbox': [x0, y0, x1, y1], 'center': [(x0 + x1) / 2, (y0 + y1) / 2],
+                      'confidence': round(float(box.conf), 3), 'detector': 'yolo'})
+    return found
+
+
+def detect(rgb: np.ndarray, detector: str = 'color') -> list[dict]:
+    if detector == 'yolo':
+        weights = os.environ.get('VISTA_YOLO_WEIGHTS', '')
+        if not os.path.isfile(weights):
+            raise ValueError('Chưa cấu hình YOLO: đặt VISTA_YOLO_WEIGHTS trỏ tới file .pt của nhóm.')
+        return detect_yolo(rgb, weights)
+    return detect_colors(rgb)
+
+
+def select(detections: list[dict], target: dict) -> tuple[dict | None, str | None]:
+    """The one object the task names. More than one match is ambiguous: refuse, do not pick at random."""
+    matches = [d for d in detections if d['kind'] == 'block' and (target.get('color') is None or d['color'] == target['color'])]
+    if not matches:
+        return None, f"Không thấy vật {target.get('color') or ''} trong ảnh.".replace('  ', ' ')
+    if len(matches) > 1:
+        return None, f'Có {len(matches)} vật khớp yêu cầu; hãy nói rõ màu hoặc bỏ bớt vật.'
+    return matches[0], None
+
+
+def fit_homography(points: list[dict]) -> dict:
+    """points: [{'pixel': [u, v], 'xy': [x, y] metres in the robot base frame}]"""
+    import cv2
+    if len(points) < 4:
+        raise ValueError('Cần ít nhất 4 điểm.')
+    pixel = np.array([p['pixel'] for p in points], dtype=float)
+    xy = np.array([p['xy'] for p in points], dtype=float)
+    if not (np.isfinite(pixel).all() and np.isfinite(xy).all()):
+        raise ValueError('Điểm calibration không hợp lệ.')
+    if np.linalg.matrix_rank(np.c_[pixel, np.ones(len(pixel))]) < 3 or np.linalg.matrix_rank(np.c_[xy, np.ones(len(xy))]) < 3:
+        raise ValueError('Các điểm đang gần thẳng hàng; chọn 4 góc của vùng làm việc.')
+    matrix, _ = cv2.findHomography(pixel, xy)
+    if matrix is None:
+        raise ValueError('Không tính được phép biến đổi từ các điểm này.')
+    error = np.linalg.norm(project(matrix, pixel) - xy, axis=1)
+    rms = float(np.sqrt(np.mean(error ** 2)) * 1000)
+    if not rms <= MAX_RMS_MM:
+        raise ValueError(f'Sai số {rms:.0f} mm, quá lớn (giới hạn {MAX_RMS_MM:.0f} mm). Ghi lại các điểm.')
+    return {'matrix': matrix.tolist(), 'rmsMm': round(rms, 2), 'points': len(points)}
+
+
+def project(matrix, pixel) -> np.ndarray:
+    pixel = np.atleast_2d(np.asarray(pixel, dtype=float))
+    out = np.c_[pixel, np.ones(len(pixel))] @ np.asarray(matrix, dtype=float).T
+    return out[:, :2] / out[:, 2:3]
+
+
+def inside_calibrated_area(calibration_points: list[dict], pixel, margin: float = 0.15) -> bool:
+    """A homography extrapolates badly: a target far outside the touched points is not trusted."""
+    import cv2
+    hull = cv2.convexHull(np.array([p['pixel'] for p in calibration_points], dtype=np.float32))
+    size = float(np.sqrt(max(cv2.contourArea(hull), 1.0)))
+    return cv2.pointPolygonTest(hull, (float(pixel[0]), float(pixel[1])), True) >= -margin * size
