@@ -22,6 +22,7 @@ const fail = (code, message) => new Error(`ai:${code}:${message}`);
 const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
+const HALOGEN_PROMPT = /halogen|bóng đèn|bulb/i;
 const HEIGHT_LIMITS = { graspHeight: [0.005, 0.12], placeHeight: [0.02, 0.2] };
 function cleanSettings(value) {
   const out = {};
@@ -164,6 +165,7 @@ class AiTask {
         stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
       } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
     }
+    if (!request.sample && HALOGEN_PROMPT.test(prompt) && !(input.settings?.graspHeight && input.settings?.placeHeight)) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
     if (!station) blockers.push('Máy này chưa thiết lập robot.');
     if (!result.trajectory) blockers.push('Không có quỹ đạo để chạy.');
     this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;

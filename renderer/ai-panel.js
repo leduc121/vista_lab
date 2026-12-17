@@ -70,6 +70,16 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const calibrationHud = h('p', { class: 'ai-hud', hidden: true });
   // Head camera exposure: auto exposure blows the bulb's highlights out and YOLO loses it. Measured on the real bulb: 4000 keeps conf 0.88-0.90 with 5% clipped pixels
   // inside the box (auto: 18%). Chosen per camera, remembered, re-applied every time the camera opens. Cameras without manual exposure are left alone.
+  // Cameras are found by USB identity (VID:PID in the device label), never by order and never by the system default. The laptop webcam is never used.
+  const HEAD_CAMERA = '5258:4a55', CAMERA_IDENTITY = { top: HEAD_CAMERA, front: HEAD_CAMERA, wrist: '0bda:5844' }, LAPTOP_CAMERA = /04f2:b72b|HD User Facing/i;
+  async function videoInputs() {
+    let list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    if (list.some((d) => !d.label)) {            // Chromium hides labels until camera permission exists: one short grant, closed at once
+      (await navigator.mediaDevices.getUserMedia({ video: true, audio: false })).getTracks().forEach((t) => t.stop());
+      list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    }
+    return list;
+  }
   const CAMERA_KEY = 'vista.ai.camera.v1', DEFAULT_EXPOSURE = 4000;
   const cameraSettings = (() => { try { return JSON.parse(localStorage.getItem(CAMERA_KEY) || '{}'); } catch { return {}; } })();
   async function applyExposure(track) {
@@ -210,16 +220,25 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       const picker = h('select', { 'aria-label': `Thiết bị cho ${slot}`, onchange: () => { memory.devices[slot] = picker.value; void openSources(); } });
       figure.append(picker);
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: memory.devices[slot] ? { deviceId: { exact: memory.devices[slot] }, width: 640, height: 480 } : { width: 640, height: 480 }, audio: false });
-        if (!alive) { stream.getTracks().forEach((t) => t.stop()); return; }
-        if (slot === 'top') await applyExposure(stream.getVideoTracks()[0]);
+        const inputs = await videoInputs();
+        const want = CAMERA_IDENTITY[slot];
+        const deviceId = memory.devices[slot] || inputs.find((d) => want && d.label.includes(want))?.deviceId;
+        if (!deviceId) throw new Error(want ? `Không thấy camera USB ${want}. Cắm lại camera rồi bấm Tải lại.` : 'Chọn thiết bị camera.');
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: 640, height: 480 }, audio: false });
+        const track = stream.getVideoTracks()[0];
+        if (!alive || LAPTOP_CAMERA.test(track.label) || (want && !memory.devices[slot] && !track.label.includes(want))) {
+          stream.getTracks().forEach((t) => t.stop());
+          if (!alive) return;
+          throw new Error(`Camera mở ra là "${track.label}", không phải ${want || 'thiết bị đã chọn'}. Không dùng camera laptop.`);
+        }
+        if (track.label.includes(HEAD_CAMERA)) await applyExposure(track);   // only after the right camera is open; never on another device
         streams[slot] = stream;
         const video = h('video', { muted: true, playsinline: true }); video.muted = true; video.srcObject = stream; await video.play(); videos[slot] = video;
         const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
-        picker.replaceChildren(...devices.map((d, i) => h('option', { value: d.deviceId }, d.label || `Camera ${i + 1}`)));
+        picker.replaceChildren(...devices.filter((d) => !LAPTOP_CAMERA.test(d.label)).map((d, i) => h('option', { value: d.deviceId }, d.label || `Camera ${i + 1}`)));
         picker.value = stream.getVideoTracks()[0].getSettings().deviceId || '';
         live = true;
-      } catch { failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: không mở được camera. Chọn ảnh mẫu để thử.`; picker.remove(); }
+      } catch (error) { failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Chọn ảnh mẫu để thử.`; picker.remove(); }
     }
     cameras.replaceChildren(...figures);
     cameras.dataset.count = String(figures.length);
@@ -441,7 +460,6 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     clearResult();
     const chosen = sample();
     const halogenPrompt = memory.method === 'hybrid' && !chosen && /halogen|bóng đèn|bulb/i.test(prompt.value);
-    if (halogenPrompt && (!(heightMm(graspInput) > 0) || !(heightMm(placeInput) > 0))) throw new Error('Nhập chiều cao điểm kẹp và điểm thả (mm, đo thật) trước khi Preview. Không dùng giá trị đoán.');
     if (!chosen && data?.robot?.commissioned) { try { const { pose } = await bridge.aiPose(); robotLine.textContent = `Tư thế hiện tại (torque tắt): ${JOINTS.map((n, i) => `${n} ${pose[i]}`).join(' · ')}`; } catch { /* the plan will say the pose is unknown and Start stays blocked */ } }
     const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } };
     if (chosen) request.sample = chosen.id;

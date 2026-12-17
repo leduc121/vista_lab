@@ -148,3 +148,14 @@ test('measured heights reach the planner only as plausible numbers; anything els
   await r.task.makePlan({ ...r.request, settings: { graspHeight: NaN, placeHeight: null } });
   assert.equal(r.calls.filter((c) => c.mode === 'plan').pop().child.input.settings, undefined);
 });
+
+test('a halogen plan without measured heights previews but can never reach the robot', async () => {
+  const r = rig();
+  await r.task.readPose();
+  const plain = await r.task.makePlan({ ...r.request, prompt: 'Pick up the halogen bulb and place it in the egg tray.' });
+  assert.ok(plain.physicalBlockers.some((b) => /Chiều cao/.test(b)));
+  assert.throws(() => r.task.start(plain.planId, { supported: true }), /NOT_READY/);
+  await r.task.readPose();
+  const measured = await r.task.makePlan({ ...r.request, prompt: 'Pick up the halogen bulb.', settings: { graspHeight: 0.03, placeHeight: 0.07 } });
+  assert.ok(!measured.physicalBlockers.some((b) => /Chiều cao/.test(b)));
+});
