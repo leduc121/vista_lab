@@ -338,18 +338,16 @@ class TwoModelScene(unittest.TestCase):
         seen = self.analyse([self.bulb(480, 330, 0.5)], [self.hole(480, 330, 0.3 + 0.1)])
         self.assertFalse([d for d in seen if d['kind'] == 'hole'][0]['valid'])             # now the bulb is the more certain: the hole counts as occupied
 
-    def test_the_plan_places_into_the_chosen_hole_and_falls_back_to_the_touched_t_point(self):
+    def test_the_plan_places_into_the_chosen_hole_and_never_falls_back_to_the_old_t_point(self):
         task = {'destination': {'type': 'tray', 'color': None, 'side': None}}
         target = self.bulb(200, 150)
         seen = self.analyse([target], [self.hole(480, 330), self.hole(470, 250)])
         xy, place = ai_worker.place_target(task, target, seen, self.CAL)
         self.assertEqual(place['kind'], 'hole'); self.assertEqual(place['pixel'], [470, 250]); self.assertTrue(place['polygon'])
         occupied = [dict(d, valid=False, reason='lỗ đã có vật') if d['kind'] == 'hole' else d for d in seen]
-        xy, place = ai_worker.place_target(task, target, occupied, self.CAL)
-        self.assertEqual(place['kind'], 'manual'); self.assertEqual(place['pixel'], [500, 290])      # T, the manual fallback
         with self.assertRaises(ai_worker.Refused) as refused:
-            ai_worker.place_target(task, target, occupied, {**self.CAL, 'trayPixel': None})
-        self.assertEqual(refused.exception.code, 'NO_FREE_HOLE')
+            ai_worker.place_target(task, target, occupied, self.CAL)          # T is saved in CAL, and still not used
+        self.assertEqual(refused.exception.code, 'NO_FREE_HOLE'); self.assertIn('T', str(refused.exception))
 
     def test_the_result_is_confirmed_only_by_a_bulb_seen_in_the_chosen_hole(self):
         place = {'polygon': self.hole(470, 250)['polygon']}
@@ -422,6 +420,45 @@ class Halogen(unittest.TestCase):
                     self.skipTest('ultralytics not installed')
                 vision.detect_yolo(np.zeros((8, 8, 3), np.uint8), path)
             self.assertIn('os.system', str(caught.exception))
+
+
+class GeneralTasks(unittest.TestCase):
+    """Prompts name the object and the destination; nothing is assumed to be a halogen bulb or a tray, and the point T saved at calibration is never a silent destination."""
+    CAL = {'matrix': [[0, 0.001, 0.1], [-0.001, 0, 0.32], [0, 0, 1]], 'imageSize': [640, 480], 'trayPixel': [500, 290]}
+
+    def image(self):
+        rgb = np.full((480, 640, 3), 120, np.uint8)
+        rgb[200:260, 100:160] = (200, 30, 30)          # a red cube
+        rgb[300:420, 380:540] = (12, 12, 12)           # a black box, much larger than a block
+        return rgb
+
+    def test_the_prompts_of_the_acceptance_list_parse_to_object_and_destination(self):
+        for text, obj, dest in (('Pick up the red cube and place it into the black box', ('red', 'block'), ('box', 'black')),
+                                ('Pick up the blue block and place it into the tray', ('blue', 'block'), ('tray', None)),
+                                ('Pick up the halogen bulb and place it into the egg tray', (None, 'halogen'), ('tray', None))):
+            task = language.parse(text)
+            self.assertTrue(task['ok'], text)
+            self.assertEqual((task['object']['color'], task['object']['shape']), obj); self.assertEqual((task['destination']['type'], task['destination']['color']), dest)
+        self.assertIn('đen', language.describe(language.parse('Pick up the black block')))
+
+    def test_the_black_box_is_found_as_a_container_and_the_red_cube_as_a_block(self):
+        found = vision.detect(self.image(), 'color')
+        self.assertTrue(any(d['kind'] == 'container' and d['color'] == 'black' for d in found), [d['label'] for d in found])
+        self.assertTrue(any(d['kind'] == 'block' and d['color'] == 'red' for d in found))
+        task = language.parse('Pick up the red cube and place it into the black box')
+        xy, place = ai_worker.place_target(task, None, found, self.CAL)
+        self.assertEqual(place['kind'], 'box')
+        box = next(d for d in found if d['color'] == 'black')
+        self.assertLess(float(np.linalg.norm(xy - vision.project(self.CAL['matrix'], box['center'])[0])), 1e-9)      # the box where it is NOW
+
+    def test_a_destination_that_is_not_in_the_picture_is_refused_not_guessed_from_the_old_t_point(self):
+        image = np.full((480, 640, 3), 120, np.uint8)
+        image[200:260, 100:160] = (200, 30, 30)
+        found = vision.detect(image, 'color')
+        task = language.parse('Pick up the red cube and place it into the black box')
+        with self.assertRaises(ai_worker.Refused) as refused:
+            ai_worker.place_target(task, None, found, self.CAL)
+        self.assertEqual(refused.exception.code, 'NO_DESTINATION'); self.assertIn('đen', str(refused.exception))
 
 
 class FakeDriver:

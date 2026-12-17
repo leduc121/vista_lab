@@ -242,7 +242,9 @@ def fold_path(state, model_dir, commissioning, Engine):
 # The gripper only closes (grasp) or opens (release) once the arm has REACHED the pose that phase is planned at; the two descents are gated too, to measure the load sag
 # there before the tool gets close to the table.
 GATED_PHASES = ('descend', 'grasp', 'lower', 'release')
-SETTLE_TOLERANCE_DEG = 2.5               # servo dead band plus the sag of a loaded arm
+SETTLE_TOLERANCE_DEG = 2.5               # the most the arm may still be off when the time is up (servo dead band plus the sag of a loaded arm)
+SETTLE_GOAL_DEG = 1.0                    # what the load-sag loop works towards: about 5 mm at the tool, so the gripper acts where the plan says
+SETTLE_MIN_SECONDS = 1.0                 # the loop gets at least this long to pull in before the looser tolerance may be accepted
 SETTLE_SECONDS = 6.0
 # The follower's servos are position-controlled with P=16 (half the factory value, set by LeRobot against shakiness) and I=0, so a joint carrying the arm's weight rests short
 # of its goal by an amount that grows with the load (measured on the real arm: shoulder_lift 6.7 deg short at 60 deg extension, not moving at all while the goal moved 6 deg
@@ -315,7 +317,8 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
         def settle(hold, index):
             """Keep commanding the pose the arm should be at, gripper unchanged, until the encoders agree (three reads in a row). Never closes or opens early."""
             tolerance = min(SETTLE_TOLERANCE_DEG, float(profile.get('maxTrackingErrorDeg', SETTLE_TOLERANCE_DEG)))
-            good, until, worst = 0, clock() + SETTLE_SECONDS, None
+            goal_tolerance = min(SETTLE_GOAL_DEG, tolerance)
+            good, began_settling, until, worst = 0, clock(), clock() + SETTLE_SECONDS, None
             while clock() < until:
                 if stop.is_set():
                     return finish('STOPPED', 'STOP_REQUESTED')
@@ -330,9 +333,17 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
                     gap = hold[f'{joint}.pos'] - measured.get(f'{joint}.pos', hold[f'{joint}.pos'])
                     if abs(gap) > 0.3 and abs(measured.get(f'{joint}.pos', 0.0) - (follower.expected or {}).get(f'{joint}.pos', 0.0)) < 0.6 * float(profile.get('maxTrackingErrorDeg', 15.0)):
                         sag[joint] = min(SAG_MAX_DEG, max(-SAG_MAX_DEG, sag[joint] + min(SAG_STEP_DEG, max(-SAG_STEP_DEG, SAG_GAIN * gap))))
+                if any(abs(v) > 0 for v in sag.values()):
+                    try:       # the commands AFTER the sag offset get the same checks as the plan: range, table, self-collision, in steps small enough to stay inside the speed limit
+                        offset = goal(hold)
+                        steps = max(1, math.ceil(max(abs(offset[f'{j}.pos'] - hold[f'{j}.pos']) for j in ARM) / SAG_STEP_DEG))
+                        ramp = [{k: hold[k] + (offset[k] - hold[k]) * i / steps for k in hold} for i in range(steps + 1)]
+                        check(ramp, profile, path_check, table_z, table_plane)
+                    except Rejected as error:
+                        return finish('FAILED', error.code, f'lệnh sau khi bù sai số servo không đạt: {error}')
                 worst = max(errors, key=errors.get)
-                good = good + 1 if errors[worst] <= tolerance else 0
-                if good >= 3:
+                good = good + 1 if errors[worst] <= (goal_tolerance if clock() - began_settling < SETTLE_SECONDS - 1.5 else tolerance) else 0
+                if good >= 3 and (clock() - began_settling >= SETTLE_MIN_SECONDS or errors[worst] <= goal_tolerance):
                     return None
             return finish('FAILED', 'NOT_AT_TARGET', f'waypoint {index}: {worst} chưa tới vị trí ({errors[worst]:.1f}° > {tolerance:g}°); kẹp không đóng/mở')
 

@@ -19,6 +19,7 @@ HSV_RANGES = {   # OpenCV hue 0..179
     'yellow': (((20, 100, 80), (34, 255, 255)),),
     'green': (((40, 70, 40), (85, 255, 255)),),
     'blue': (((95, 100, 40), (130, 255, 255)),),
+    'black': (((0, 0, 0), (179, 255, 38)),),       # very dark in any hue: a black box or block (a dark table mat is a risk, so it only counts when it is a compact solid shape)
 }
 MIN_AREA, BLOCK_MAX_AREA = 0.0004, 0.03     # fraction of the image; bigger blobs are containers
 

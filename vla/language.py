@@ -8,7 +8,7 @@ import re
 import unicodedata
 
 COLORS = {'red': ('red', 'đỏ'), 'blue': ('blue', 'xanh dương', 'xanh lam', 'xanh nước biển'), 'green': ('green', 'xanh lá', 'xanh lục'),
-          'yellow': ('yellow', 'vàng')}
+          'yellow': ('yellow', 'vàng'), 'black': ('black', 'đen')}
 SHAPES = {'block': ('block', 'cube', 'khối', 'khối gỗ', 'hộp nhỏ'), 'object': ('object', 'thing', 'item', 'it', 'vật', 'đồ vật', 'vật thể'),
           'halogen': ('halogen', 'halogen bulb', 'lamp', 'bulb', 'bóng đèn halogen', 'đèn halogen', 'bóng halogen', 'bóng đèn', 'đèn')}
 CONTAINERS = {'tray': ('tray', 'khay'), 'box': ('box', 'hộp'), 'bin': ('bin', 'bowl', 'cup', 'thùng', 'bát', 'cốc')}
@@ -90,7 +90,7 @@ def parse(prompt: str) -> dict:
 
 
 def describe(task: dict) -> str:
-    colors = {'red': 'đỏ', 'blue': 'xanh dương', 'green': 'xanh lá', 'yellow': 'vàng', None: ''}
+    colors = {'red': 'đỏ', 'blue': 'xanh dương', 'green': 'xanh lá', 'yellow': 'vàng', 'black': 'đen', None: ''}
     name = {'block': 'khối', 'halogen': 'bóng đèn halogen'}.get(task['object']['shape'], 'vật') + f" {colors[task['object']['color']]}".rstrip()
     dest = task.get('destination')
     if not dest:

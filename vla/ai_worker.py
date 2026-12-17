@@ -154,20 +154,16 @@ def place_target(task, target, detections, calibration):
         if free:     # the first free cup in reading order, at the point farthest from its rim
             hole = next((h for h in free if h.get('role') == 'place'), free[0])
             return vision.project(matrix, hole['slot'])[0], {'kind': 'hole', 'pixel': hole['slot'], 'polygon': hole['polygon'], 'confidence': hole['confidence']}
-        if not calibration.get('trayPixel'):
-            raise Refused('NO_FREE_HOLE', 'Không còn ô trống hợp lệ trong khay: ' + '; '.join(sorted({h.get('reason') or '?' for h in holes})) + '.')
-        # no free cup is found: the tray point the operator touched during calibration (T) is the fallback
-        pixel = calibration['trayPixel']
-        return vision.project(matrix, pixel)[0], {'kind': 'manual', 'pixel': pixel, 'polygon': None}
+        # No free cup: the point T saved at calibration time is NOT used. It is where the tray was then, and the tray (or the bulbs in it) may have moved since.
+        raise Refused('NO_FREE_HOLE', 'Không còn ô trống hợp lệ trong khay: ' + '; '.join(sorted({h.get('reason') or '?' for h in holes})) + '. (Điểm T đã lưu không được dùng thay thế vì khay có thể đã dịch chuyển.)')
     containers = [d for d in detections if d['kind'] == 'container' and (destination['color'] is None or d['color'] == destination['color'])]
     if len(containers) > 1:
         raise Refused('AMBIGUOUS_DESTINATION', f'Có {len(containers)} khay/hộp; hãy nói rõ màu.')
     if containers:
         pixel = containers[0]['center']
-    elif destination['color'] is None and calibration.get('trayPixel'):
-        pixel = calibration['trayPixel']
     else:
-        raise Refused('NO_DESTINATION', 'Không thấy khay/hộp trong ảnh và chưa lưu vị trí khay khi calibration camera.')
+        what = {'tray': 'khay', 'box': 'hộp', 'bin': 'thùng'}.get(destination['type'], 'nơi đặt') + (' ' + {'red': 'đỏ', 'blue': 'xanh dương', 'green': 'xanh lá', 'yellow': 'vàng', 'black': 'đen'}.get(destination['color'], destination['color']) if destination['color'] else '')
+        raise Refused('NO_DESTINATION', f'Không thấy {what} trong ảnh hiện tại nên không biết đặt ở đâu (điểm T cũ không được dùng thay thế, vì khay/hộp có thể đã dịch chuyển).')
     return vision.project(matrix, pixel)[0], {'kind': destination['type'], 'pixel': pixel}
 
 
