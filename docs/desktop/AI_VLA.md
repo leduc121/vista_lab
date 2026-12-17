@@ -79,7 +79,7 @@ License dưới đây theo model/dataset card trên Hugging Face ngày 2026-12-1
 | Thành phần | Nguồn | License | Trong repo / bộ cài |
 |---|---|---|---|
 | Code AI Task | Viết mới trong nhánh này; không sao chép repo của bạn | Theo dự án | Có |
-| `edge/checkik_kinematics` | Sao chép từ thư mục `checkIk` do chủ dự án cung cấp | **Không có file license** | Đã có trong repo; 1.0.0 chỉ đóng gói URDF trong edge runtime, **nhánh này đóng gói thêm các file `.py`** |
+| `edge/checkik_kinematics` | Code do chủ dự án viết (`leduc121/checkIkForVR`, commit `1170f68`; 3 file giống hệt byte); URDF từ TheRobotStudio/SO-ARM100 (Apache-2.0, kèm bản license) | Dự án / Apache-2.0 | Có, kèm `NOTICE.md` và `LICENSE-SO-ARM100-APACHE-2.0.txt` |
 | Ảnh mẫu `vla/samples*` | 2 dataset, xem `vla/samples_ai/NOTICE.md` | Apache-2.0 | Có |
 | 3 checkpoint ở mục 2 và 5 dataset huấn luyện/ghi của chúng | Hugging Face | Apache-2.0 | Không |
 | `lerobot/smolvla_base`, `SmolVLM2-500M-Video-Instruct` | Hugging Face | Apache-2.0 | Không |
@@ -87,7 +87,7 @@ License dưới đây theo model/dataset card trên Hugging Face ngày 2026-12-1
 | `ultralytics` (YOLO) | Cài tay, tuỳ chọn | **AGPL-3.0** | Không |
 | Weights YOLO của bạn | Repo không có LICENSE | **Chưa rõ** | Không |
 
-**Chặn phân phối:** chủ dự án cần xác nhận quyền dùng `edge/checkik_kinematics` trước khi phát hành bộ cài 1.1.0.
+**Đã giải quyết 2026-12-17:** nguồn và quyền dùng `edge/checkik_kinematics` được ghi trong `NOTICE.md` cùng thư mục. Chủ dự án xác nhận bằng cách chấp nhận commit đó.
 
 ## 8. Rà soát calibration (chỉ đọc, không sửa gì)
 
