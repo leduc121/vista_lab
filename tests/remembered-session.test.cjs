@@ -43,7 +43,7 @@ test('ticked: only the refresh token and email are kept, and reopening restores 
   const w = world();
   const first = await w.signIn(true); first.auth._revoke('app_closed');
   assert.deepEqual(JSON.parse(saved(w)), { refreshToken: 'r1', email: 'i@vista.test' });
-  assert.equal(fs.statSync(w.file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(w.file).mode & 0o777, 0o600);   // Windows has no POSIX modes; DPAPI protects the content
   const next = w.app(); const session = await next.store.restore();
   assert.equal(JSON.parse(saved(w)).refreshToken, 'r2');
   assert.equal((await next.auth.adopt(session)).authorized, true);
