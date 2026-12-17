@@ -103,7 +103,7 @@ test('live detection: one read-only child, the answer belongs to its own frame, 
   const r = detectorRig();
   const first = r.task.detect(frame('f1'));
   assert.equal(r.spawned.length, 1);
-  assert.deepEqual(r.spawned[0].args, ['/app/vla/ai_worker.py', 'detect-stream']);      // the VLA python, never the station python or ai_execute.py
+  assert.deepEqual(r.spawned[0].args, [path.join('/app/vla', 'ai_worker.py'), 'detect-stream']);      // the VLA python, never the station python or ai_execute.py
   assert.equal(r.spawned[0].python, '/vla/python');
   await assert.rejects(r.task.detect(frame('f2')), /BUSY/);
   r.reply(0, { type: 'detections', id: 'other', detections: [] });                       // an answer for another frame is ignored
