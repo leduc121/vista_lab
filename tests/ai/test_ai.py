@@ -461,6 +461,130 @@ class GeneralTasks(unittest.TestCase):
         self.assertEqual(refused.exception.code, 'NO_DESTINATION'); self.assertIn('đen', str(refused.exception))
 
 
+class GeneralPipeline(unittest.TestCase):
+    """The same task engine, detector record and planner for every colour and destination: nothing below is a special case of one prompt. Synthetic scenes, no robot, no camera."""
+    CAL = {'matrix': [[0, 0.001, 0.1], [-0.001, 0, 0.32], [0, 0, 1]], 'imageSize': [640, 480], 'tableZ': -0.03, 'rmsMm': 0.0,
+           'points': [{'pixel': p, 'xy': [0.001 * p[1] + 0.1, -0.001 * p[0] + 0.32]} for p in ([5, 5], [635, 5], [635, 475], [5, 475])]}
+    RGB = {'red': (200, 30, 30), 'orange': (255, 140, 0), 'yellow': (230, 220, 0), 'green': (20, 160, 40), 'blue': (20, 40, 200), 'black': (12, 12, 12), 'white': (245, 245, 245)}
+
+    def scene(self, cube=None, cube_at=(280, 230), box=None, box_at=(450, 200), extra=()):
+        rgb = np.full((480, 640, 3), 120, np.uint8)
+        if cube:
+            u, v = cube_at; rgb[v - 25:v + 25, u - 25:u + 25] = self.RGB[cube]
+        if box:
+            u, v = box_at; rgb[v - 60:v + 60, u - 75:u + 75] = self.RGB[box]
+        for colour, (u, v) in extra:
+            rgb[v - 25:v + 25, u - 25:u + 25] = self.RGB[colour]
+        return rgb
+
+    def plan(self, prompt, rgb):
+        task = language.parse(prompt)
+        self.assertTrue(task['ok'], prompt)
+        return ai_worker.plan_hybrid({'settings': {}}, task, {'top': rgb}, None, {'image': 'file', 'state': 'none'}, {'calibration': self.CAL})
+
+    def test_every_colour_goes_to_every_box_with_one_engine(self):
+        for cube in ('red', 'orange', 'yellow', 'green', 'blue'):
+            for box in ('black', 'white'):
+                result = self.plan(f'Pick up the {cube} cube and place it into the {box} box.', self.scene(cube, box=box))
+                self.assertIsNone(result.get('refusal'), (cube, box, result.get('refusal')))
+                self.assertEqual((result['target']['color'], result['place']['kind']), (cube, 'box'))
+                self.assertTrue(result['trajectory'])
+                roles = {d['label']: d['role'] for d in result['detections']}
+                self.assertEqual(sorted(r for r in roles.values() if r), ['pick', 'place'])
+                self.assertTrue(all('robot' in d and 'pixel' in d and 'class' in d and 'confidence' in d for d in result['detections']))
+
+    def test_yellow_block_into_a_tray_and_the_vietnamese_prompts_are_the_same_task(self):
+        scene = self.scene('yellow', box='blue')            # a tray of any colour: the one container in view
+        english = self.plan('Pick up the yellow block and put it in the tray.', scene)
+        vietnamese = self.plan('Gắp khối vàng và đặt vào khay.', scene)
+        self.assertIsNone(english.get('refusal'), english.get('refusal'))
+        self.assertEqual(english['objectXY'], vietnamese['objectXY']); self.assertEqual(english['placeXY'], vietnamese['placeXY'])
+        green = self.plan('Gắp khối xanh lá và đặt vào hộp đen.', self.scene('green', box='black'))
+        self.assertEqual((green['target']['color'], green['place']['kind']), ('green', 'box'))
+
+    def test_moving_the_cube_and_the_box_moves_the_plan(self):
+        a = self.plan('Pick up the red cube and place it into the black box.', self.scene('red', cube_at=(280, 230), box='black', box_at=(450, 200)))
+        b = self.plan('Pick up the red cube and place it into the black box.', self.scene('red', cube_at=(300, 150), box='black', box_at=(440, 240)))
+        self.assertNotEqual(a['objectXY'], b['objectXY']); self.assertNotEqual(a['placeXY'], b['placeXY'])
+        self.assertAlmostEqual(b['objectXY'][0], 0.001 * 150 + 0.1, places=3); self.assertAlmostEqual(b['placeXY'][1], -0.001 * 440 + 0.32, places=3)
+
+    def test_what_is_not_in_the_picture_is_refused_and_never_guessed(self):
+        self.assertEqual(self.plan('Pick up the red cube and place it into the black box.', self.scene('blue', box='black'))['refusal']['code'], 'OBJECT_NOT_FOUND')
+        with self.assertRaises(ai_worker.Refused) as no_box:
+            self.plan('Pick up the red cube and place it into the white box.', self.scene('red', box='black'))
+        self.assertEqual(no_box.exception.code, 'NO_DESTINATION')
+        self.assertIn('trắng', str(no_box.exception))
+        two = self.plan('Pick up the red cube and place it into the black box.', self.scene('red', box='black', extra=[('red', (120, 120))]))
+        self.assertEqual(two['refusal']['code'], 'OBJECT_NOT_FOUND'); self.assertIn('2', two['refusal']['reason'])
+
+    def test_a_backdrop_or_a_mat_is_neither_an_object_nor_a_container(self):
+        rgb = np.full((480, 640, 3), 8, np.uint8)             # a black mat filling the picture
+        self.assertEqual(vision.detect(rgb, 'color'), [])
+        white_strip = np.full((480, 640, 3), 120, np.uint8); white_strip[:, :40] = 250        # a white wall along the edge
+        self.assertEqual([d for d in vision.detect(white_strip, 'color') if d['color'] == 'white'], [])
+
+    def test_a_new_colour_is_a_config_entry_not_a_code_change(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            old = os.environ.get('VISTA_VLA_HOME'); os.environ['VISTA_VLA_HOME'] = folder
+            try:
+                Path(folder, 'detector-colors.json').write_text(json.dumps({'purple': {'words': ['purple', 'tím'], 'hsv': [[[131, 60, 40], [160, 255, 255]]]},
+                                                                           'red': {'words': ['x'], 'hsv': [[[0, 0, 0], [1, 1, 1]]]}}))
+                import colors
+                self.assertIn('purple', colors.table()); self.assertEqual(colors.table()['red']['words'], ('red', 'đỏ'))      # a built-in cannot be redefined
+                rgb = np.full((480, 640, 3), 120, np.uint8); rgb[225:275, 225:275] = (128, 0, 170)
+                self.assertTrue(any(d['color'] == 'purple' for d in vision.detect(rgb, 'color')))
+            finally:
+                if old is None: os.environ.pop('VISTA_VLA_HOME')
+                else: os.environ['VISTA_VLA_HOME'] = old
+
+    def test_count_order_and_several_tasks_are_understood_and_refused_for_one_run(self):
+        self.assertEqual(language.parse('pick up two red blocks and put them in the tray')['code'], 'MULTI_OBJECT')
+        two = language.parse('pick up the red block and put it in the tray, then pick up the blue block and put it in the box')
+        self.assertEqual(two['code'], 'MULTI_TASK'); self.assertEqual(len(two['steps']), 2)
+        one = language.parse('pick up the red block then place it in the tray')
+        self.assertTrue(one['ok']); self.assertEqual([s['action'] for s in one['steps']], ['PICK', 'PLACE'])
+
+    def test_grasp_profiles_follow_the_geometry_and_the_destination_not_the_colour(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            old = ai_worker.HOME; ai_worker.HOME = Path(folder)
+            try:
+                Path(folder, 'grasp-profiles.json').write_text(json.dumps({'block': {'graspHeight': 0.03, 'gripperOpen': 55.0}, 'place:box': {'placeHeight': 0.09}, 'place:tray': {'placeHeight': 0.05}}))
+                red = ai_worker.grasp_profile(language.parse('Pick up the red cube and place it into the black box.'))
+                blue = ai_worker.grasp_profile(language.parse('Pick up the blue cube and place it into the tray.'))
+                self.assertEqual((red['graspHeight'], red['placeHeight'], red['gripperOpen']), (0.03, 0.09, 55.0))
+                self.assertEqual((blue['graspHeight'], blue['placeHeight']), (0.03, 0.05))
+                self.assertEqual(ai_worker.grasp_profile(language.parse('Pick up the halogen bulb and place it into the egg tray.')), {'placeHeight': 0.05})      # no halogen measurements lent by a block
+            finally:
+                ai_worker.HOME = old
+
+
+class ModelTasks(unittest.TestCase):
+    """A checkpoint's tasks are declared, never inferred from the import; a policy never receives detector output."""
+
+    def test_an_undeclared_checkpoint_is_refused_and_a_declared_one_only_for_its_own_task(self):
+        import tempfile
+        task = language.parse('Pick up the red cube and place it into the black box.')
+        with tempfile.TemporaryDirectory() as folder:
+            old = ai_worker.HOME; ai_worker.HOME = Path(folder)
+            try:
+                with self.assertRaises(ai_worker.Refused) as unknown:
+                    ai_worker.check_task('someone/act_red_cube', task)
+                self.assertEqual(unknown.exception.code, 'UNVERIFIED_MODEL')
+                Path(folder, 'model-tasks.json').write_text(json.dumps({'someone/act_red_cube': {'task': 'Pick the red cube into the box', 'objects': ['red'], 'destinations': ['box']},
+                                                                        'bad/entry': {'task': 'x', 'objects': ['not-a-colour'], 'destinations': ['box']}}))
+                self.assertEqual(ai_worker.check_task('someone/act_red_cube', task)['task'], 'Pick the red cube into the box')
+                self.assertNotIn('bad/entry', ai_worker.known_tasks())
+                with self.assertRaises(ai_worker.Refused) as other:
+                    ai_worker.check_task('someone/act_red_cube', language.parse('Pick up the blue cube and place it into the black box.'))
+                self.assertEqual(other.exception.code, 'TASK_NOT_TRAINED'); self.assertIn('đỏ', str(other.exception))
+                with self.assertRaises(ai_worker.Refused):
+                    ai_worker.check_task('someone/act_red_cube', language.parse('Pick up the red cube and place it into the tray.'))
+            finally:
+                ai_worker.HOME = old
+
+
 class FakeDriver:
     """A follower that follows its targets exactly. It is not a robot: results from it are software evidence only."""
 

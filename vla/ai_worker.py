@@ -102,11 +102,17 @@ def grasp_profile(task):
         data = json.loads((HOME / 'grasp-profiles.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
-    obj = task['object']
+    obj, found = task['object'], {}
+    # Looked up by the most specific key first: 'red block' (this colour), 'block' (every block of this geometry, whatever the colour), 'default'. A key that is not there is
+    # simply absent: the measurements of one object are never lent to another whose geometry was not verified.
     for key in (f"{obj.get('color')} {obj.get('shape')}", str(obj.get('shape')), 'default'):
         if isinstance(data.get(key), dict):
-            return data[key]
-    return {}
+            found = dict(data[key])
+            break
+    dest = (task.get('destination') or {}).get('type')
+    if isinstance(data.get(f'place:{dest}'), dict):       # the destination's own height and offset ('place:box', 'place:tray'): a deep box is not a flat tray
+        found.update({k: v for k, v in data[f'place:{dest}'].items() if k in ('placeHeight', 'dropImageMm')})
+    return found
 
 
 GRIP_CLEARANCE_MM = 3.0
@@ -162,7 +168,7 @@ def place_target(task, target, detections, calibration):
     if containers:
         pixel = containers[0]['center']
     else:
-        what = {'tray': 'khay', 'box': 'hộp', 'bin': 'thùng'}.get(destination['type'], 'nơi đặt') + (' ' + {'red': 'đỏ', 'blue': 'xanh dương', 'green': 'xanh lá', 'yellow': 'vàng', 'black': 'đen'}.get(destination['color'], destination['color']) if destination['color'] else '')
+        what = {'tray': 'khay', 'box': 'hộp', 'bin': 'thùng'}.get(destination['type'], 'nơi đặt') + (' ' + language.COLOR_NAMES.get(destination['color'], destination['color']) if destination['color'] else '')
         raise Refused('NO_DESTINATION', f'Không thấy {what} trong ảnh hiện tại nên không biết đặt ở đâu (điểm T cũ không được dùng thay thế, vì khay/hộp có thể đã dịch chuyển).')
     return vision.project(matrix, pixel)[0], {'kind': destination['type'], 'pixel': pixel}
 
@@ -176,6 +182,12 @@ def plan_hybrid(request, task, images, state, source, sample):
         detections = scene.analyse(rgb, calibration) if detector == 'yolo' and task['object']['shape'] == 'halogen' else vision.detect(rgb, detector)
     except (ValueError, ImportError) as error:
         raise Refused('DETECTOR_UNAVAILABLE', str(error)) from None
+    destination = task.get('destination') or {}
+    if task['object']['shape'] != 'halogen' and destination.get('type') == 'tray' and not destination.get('color') and scene.holes_available():
+        try:    # a tray of cups: the segmentation model finds the EMPTY ones whatever the object is (no hole model per colour)
+            detections = detections + scene.validate(scene.detect_holes(rgb), rgb.shape, calibration)
+        except (ValueError, ImportError):
+            pass
     detect_seconds = time.monotonic() - started
     height, width = rgb.shape[:2]
     result = {'detections': detections, 'imageSize': [width, height], 'detectSeconds': round(detect_seconds, 3)}
@@ -196,6 +208,8 @@ def plan_hybrid(request, task, images, state, source, sample):
     place_xy, place = place_target(task, target, on_table, calibration)
     profile = grasp_profile(task)
     grip = grip_tool_mm(target, calibration['matrix'], profile)
+    place_det = next((d for d in detections if place and place.get('pixel') is not None and (d.get('slot') == place['pixel'] or d.get('center') == place['pixel'])), None)
+    vision.annotate(detections, calibration['matrix'], pick=target, place=place_det)       # every detector's output as one record: class, colour, bbox, polygon, pixel, robot x/y, role
     if profile.get('pickImageMm'):
         object_xy = image_offset(calibration['matrix'], target['center'], profile['pickImageMm'])
     if profile.get('dropImageMm') and place_xy is not None and place and place.get('pixel'):
@@ -204,7 +218,7 @@ def plan_hybrid(request, task, images, state, source, sample):
     try:
         settings = dict(request.get('settings') or {})
         settings.setdefault('tableZ', calibration.get('tableZ', 0.0))
-        for key in ('graspHeight', 'placeHeight'):
+        for key in ('graspHeight', 'placeHeight', 'gripperOpen', 'approachHeight'):
             if key in profile and settings.get(key) is None:
                 settings[key] = profile[key]
         points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), grip_tool=[v / 1000.0 for v in grip], fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
@@ -215,13 +229,38 @@ def plan_hybrid(request, task, images, state, source, sample):
 
 
 # ---- learned policies: ACT and SmolVLA ----------------------------------------------------------------------------------------------------
+def known_tasks():
+    """What each checkpoint is KNOWN to have been trained for. The built-in entries, plus <VISTA_VLA_HOME>/model-tasks.json where the operator declares a checkpoint's tasks
+    after reading its dataset and model card: {repo: {task, objects: [colours] or [null] for "any, colour not distinguished", destinations: [tray|box|bin]}}.
+    Importing a checkpoint declares nothing: without an entry it is refused, because nothing says what it can do."""
+    known = dict(TASKS)
+    try:
+        declared = json.loads((HOME / 'model-tasks.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return known
+    for repo, entry in (declared.items() if isinstance(declared, dict) else ()):
+        try:
+            objects = tuple(entry['objects'])
+            destinations = tuple(entry['destinations'])
+            if (isinstance(repo, str) and isinstance(entry['task'], str) and objects and destinations and all(o is None or o in language.COLORS for o in objects)
+                    and all(d in language.CONTAINERS for d in destinations)):
+                known[repo] = {'task': entry['task'][:200], 'objects': objects, 'destinations': destinations, 'note': str(entry.get('note', ''))[:300], 'declared': True}
+        except (KeyError, TypeError):
+            continue
+    return known
+
+
 def check_task(repo, task):
-    known = TASKS.get(repo)
+    """Does the checkpoint's declared task cover THIS prompt? A policy trained on one task is not asked for another, and the prompt's colour/destination are never turned into
+    coordinates for it: an ACT/SmolVLA policy takes cameras (and for SmolVLA the prompt) and answers with joint actions, it does not take detector output."""
+    known = known_tasks().get(repo)
     if not known:
         raise Refused('UNVERIFIED_MODEL', 'Checkpoint này chưa được khai báo tác vụ; không chạy theo prompt.')
     destination = task['destination']
+    colours = [c for c in known['objects'] if c]
     if task['object']['color'] not in known['objects'] or not destination or destination['type'] not in known['destinations']:
-        raise Refused('TASK_NOT_TRAINED', f"Model chỉ học tác vụ \"{known['task']}\" (không phân biệt màu, đặt vào hộp/khay).")
+        trained = f"khối {', '.join(language.COLOR_NAMES.get(c, c) for c in colours)}" if colours else 'một loại khối (không phân biệt màu)'
+        raise Refused('TASK_NOT_TRAINED', f"Model chỉ học tác vụ \"{known['task']}\" ({trained}, đặt vào {', '.join(known['destinations'])}).")
     return known
 
 
@@ -399,7 +438,7 @@ def status():
     source = samples()
     for sample in source['samples']:
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
-    emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
+    emit('result', runtime=runtime(), models=list(registry().values()), tasks=known_tasks(), samples=source['samples'],
          calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableTiltDeg', 'tablePlaneMaxResidualMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
          yolo=vision.yolo_available(), holes=scene.holes_available())
 

@@ -14,37 +14,54 @@ from pathlib import Path
 
 import numpy as np
 
-HSV_RANGES = {   # OpenCV hue 0..179
-    'red': (((0, 110, 60), (8, 255, 255)), ((170, 110, 60), (179, 255, 255))),
-    'yellow': (((20, 100, 80), (34, 255, 255)),),
-    'green': (((40, 70, 40), (85, 255, 255)),),
-    'blue': (((95, 100, 40), (130, 255, 255)),),
-    'black': (((0, 0, 0), (179, 255, 38)),),       # very dark in any hue: a black box or block (a dark table mat is a risk, so it only counts when it is a compact solid shape)
-}
-MIN_AREA, BLOCK_MAX_AREA = 0.0004, 0.03     # fraction of the image; bigger blobs are containers
+import colors as palette
+
+MIN_AREA, BLOCK_MAX_AREA, BACKDROP_AREA = 0.0004, 0.03, 0.35     # fractions of the image: smaller blobs are noise, bigger than BLOCK_MAX are containers, bigger than BACKDROP are the scene itself
+MAX_BLOCK_ASPECT = 3.5
+ACHROMATIC_SOLIDITY = 0.8      # black and white are also what mats, walls and shadows are: a container in them must be a compact solid shape
 
 
 def detect_colors(rgb: np.ndarray) -> list[dict]:
+    """Every colour of the shared table (colors.py) is searched the same way. A region is a PICKABLE object (kind 'block') when it is small, solid and not stretched; a CONTAINER
+    when it is large; anything that fills the scene, touches the picture's edge while being achromatic, or is a thin ring of a plain colour is neither. Output is the shared
+    detector record: class, colour, bbox, polygon, pixel centre, confidence."""
     import cv2
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    total = rgb.shape[0] * rgb.shape[1]
+    height, width = rgb.shape[:2]
+    total = height * width
+    plain = palette.achromatic()
     found = []
-    for color, ranges in HSV_RANGES.items():
+    for color, ranges in palette.hsv_ranges().items():
         mask = sum(cv2.inRange(hsv, np.array(lo), np.array(hi)) for lo, hi in ranges).clip(0, 255).astype(np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, w, h = cv2.boundingRect(contour)
-            if w * h / total < MIN_AREA:
+            fraction = w * h / total
+            if fraction < MIN_AREA or fraction > BACKDROP_AREA:
                 continue
-            # a tray is a ring or a filled plate: both are sized by their box, a block by how solidly it fills it
             solidity = cv2.contourArea(contour) / max(1.0, cv2.contourArea(cv2.convexHull(contour)))
-            kind = 'block' if w * h / total <= BLOCK_MAX_AREA else 'container'
-            if kind == 'block' and solidity < 0.75:
+            edge = x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1
+            kind = 'block' if fraction <= BLOCK_MAX_AREA else 'container'
+            if kind == 'block' and (solidity < 0.75 or max(w, h) / max(1, min(w, h)) > MAX_BLOCK_ASPECT):
                 continue
-            found.append({'label': f'{color} {kind}', 'color': color, 'kind': kind, 'bbox': [x, y, x + w, y + h],
-                          'center': [x + w / 2, y + h / 2], 'confidence': round(float(solidity), 3), 'detector': 'color'})
+            if color in plain and (solidity < ACHROMATIC_SOLIDITY or edge):
+                continue
+            polygon = cv2.approxPolyDP(contour, 0.01 * cv2.arcLength(contour, True), True).reshape(-1, 2).astype(float).tolist()
+            found.append({'label': f'{color} {kind}', 'class': kind, 'color': color, 'kind': kind, 'bbox': [x, y, x + w, y + h], 'polygon': polygon,
+                          'center': [x + w / 2, y + h / 2], 'pixel': [x + w / 2, y + h / 2], 'confidence': round(float(solidity), 3), 'detector': 'color', 'role': None})
     return sorted(found, key=lambda d: (d['bbox'][1], d['bbox'][0]))
+
+
+def annotate(detections: list[dict], matrix=None, *, pick: dict | None = None, place: dict | None = None) -> list[dict]:
+    """Make every detector's output the same record: `pixel`, `robot` (table x, y in metres, when the camera is calibrated) and `role` ('pick' / 'place' / None)."""
+    for d in detections:
+        d.setdefault('class', d.get('kind') or d.get('label'))
+        d['pixel'] = list(d.get('pixel') or d['center'])
+        if matrix is not None:
+            d['robot'] = [round(float(v), 4) for v in project(matrix, d['pixel'])[0]]
+        d['role'] = 'pick' if d is pick else 'place' if d is place else d.get('role')
+    return detections
 
 
 YOLO_ALLOWED_EXACT = frozenset({
@@ -113,7 +130,7 @@ def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
         x0, y0, x1, y1 = (float(v) for v in box.xyxy[0])
         label = str(result.names[int(box.cls)])
         words = label.lower().replace('_', ' ').replace('-', ' ').split()
-        color = next((c for c in HSV_RANGES if c in words), None)
+        color = next((c for c in palette.hsv_ranges() if c in words), None)
         kind = 'container' if {'tray', 'box', 'bin', 'hole'} & set(words) else 'block'
         found.append({'label': label, 'color': color, 'kind': kind, 'bbox': [x0, y0, x1, y1], 'center': [(x0 + x1) / 2, (y0 + y1) / 2],
                       'confidence': round(float(box.conf), 3), 'detector': 'yolo'})

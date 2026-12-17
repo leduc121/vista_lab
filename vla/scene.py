@@ -57,13 +57,11 @@ def _inside(polygon, pixel, margin=0.0) -> bool:
     return cv2.pointPolygonTest(np.asarray(polygon, dtype=np.float32), (float(pixel[0]), float(pixel[1])), True) >= -margin
 
 
-def analyse(rgb: np.ndarray, calibration: dict | None = None) -> list[dict]:
-    """Bulbs and holes, each marked valid or not (with the reason), and the one to PICK and the one to PLACE marked with `role`."""
-    bulbs = [d for d in vision.detect(rgb, 'yolo') if str(d['label']).lower() == 'halogen']
-    holes = detect_holes(rgb) if holes_available() else []
-    height, width = rgb.shape[:2]
+def validate(items: list[dict], shape, calibration: dict | None = None) -> list[dict]:
+    """Mark each detection valid or not, with the reason: it must lie on the calibrated table and not on the robot's own base."""
+    height, width = shape[:2]
     usable = bool(calibration and calibration.get('matrix') is not None and calibration.get('imageSize') == [width, height])
-    for d in bulbs + holes:
+    for d in items:
         d['valid'], d['reason'] = True, None
         if usable:
             if not vision.inside_calibrated_area(calibration['points'], d['center']):
@@ -72,6 +70,14 @@ def analyse(rgb: np.ndarray, calibration: dict | None = None) -> list[dict]:
                 x, y = vision.project(calibration['matrix'], d['center'])[0]
                 if float(np.hypot(x, y)) < ROBOT_BASE_RADIUS_M:
                     d['valid'], d['reason'] = False, 'nằm trên thân robot'
+    return items
+
+
+def analyse(rgb: np.ndarray, calibration: dict | None = None) -> list[dict]:
+    """Bulbs and holes, each marked valid or not (with the reason), and the one to PICK and the one to PLACE marked with `role`."""
+    bulbs = [d for d in vision.detect(rgb, 'yolo') if str(d['label']).lower() == 'halogen']
+    holes = detect_holes(rgb) if holes_available() else []
+    validate(bulbs + holes, rgb.shape, calibration)
     # one thing cannot be both: a bulb inside an "empty" hole means one of the two detections is wrong; the more certain one stands
     for bulb in bulbs:
         for hole in holes:
