@@ -239,7 +239,23 @@ def fold_path(state, model_dir, commissioning, Engine):
     raise Rejected('NO_UNFOLD_PATH', f'không tìm được đường mở tay máy khỏi tư thế hiện tại mà không va chạm ({state_box["error"]}); đưa tay máy về tư thế thoáng hơn rồi lập lại kế hoạch')
 
 
-def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None):
+GATED_PHASES = ('grasp', 'release')      # the gripper only closes or opens once the arm has REACHED the pose that phase is planned at
+SETTLE_TOLERANCE_DEG = 2.5               # servo dead band plus the sag of a loaded arm
+SETTLE_SECONDS = 6.0
+
+
+def gates_of(trajectory):
+    """Indices of the first waypoint of each gripper phase: the runner waits for the measured arm there instead of trusting its own clock."""
+    out, previous = set(), None
+    for index, point in enumerate(trajectory.get('waypoints') or []):
+        phase = point.get('phase') if isinstance(point, dict) else None
+        if phase in GATED_PHASES and phase != previous:
+            out.add(index)
+        previous = phase
+    return out
+
+
+def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None, gates=()):
     """Approach the first waypoint slowly, follow the trajectory, return to where the arm started. STOP or any refusal: torque off where the arm is."""
     from vista_edge import commissioning as C
     from vista_edge import executor as X
@@ -277,12 +293,34 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
         budget = len(actions) * DT + X.transit_seconds(start, actions[0], speed) + X.transit_seconds(actions[-1], start, speed) + 15.0
         began = clock()
 
+        def settle(hold, index):
+            """Keep commanding the pose the arm should be at, gripper unchanged, until the encoders agree (three reads in a row). Never closes or opens early."""
+            tolerance = min(SETTLE_TOLERANCE_DEG, float(profile.get('maxTrackingErrorDeg', SETTLE_TOLERANCE_DEG)))
+            good, until, worst = 0, clock() + SETTLE_SECONDS, None
+            while clock() < until:
+                if stop.is_set():
+                    return finish('STOPPED', 'STOP_REQUESTED')
+                follower.send_action(hold, dt=DT, transit=False)
+                result['commands'] += 1
+                sleep(DT)
+                measured = follower.measured or {}
+                errors = {joint: abs(measured.get(f'{joint}.pos', 1e9) - hold[f'{joint}.pos']) for joint in ARM}
+                worst = max(errors, key=errors.get)
+                good = good + 1 if errors[worst] <= tolerance else 0
+                if good >= 3:
+                    return None
+            return finish('FAILED', 'NOT_AT_TARGET', f'waypoint {index}: {worst} chưa tới vị trí ({errors[worst]:.1f}° > {tolerance:g}°); kẹp không đóng/mở')
+
         def follow(sequence, phase, transit):
-            for action in sequence:
+            for index, action in enumerate(sequence):
                 if stop.is_set():
                     return finish('STOPPED', 'STOP_REQUESTED')
                 if not clock() - began < budget:
                     return finish('TIMED_OUT', 'RUN_TIMEOUT')
+                if phase == 'program' and index in gates and index > 0:
+                    ended = settle(sequence[index - 1] | {'gripper.pos': sequence[index - 1]['gripper.pos']}, index)
+                    if ended:
+                        return ended
                 follower.send_action(action, dt=DT, transit=transit)
                 result['commands'] += 1
                 if on_sample:
@@ -374,10 +412,22 @@ def main(argv=None):
                 print(json.dumps(message), flush=True)
 
         telemetry = TelemetryEmitter(write)
+        trace = []
+
+        def sample(item):
+            telemetry.offer(item)
+            if len(trace) < 4000 and (not trace or item['t'] - trace[-1]['t'] >= 0.1):     # commanded against encoder feedback, 10 per second, for checking FK afterwards
+                trace.append({'t': round(item['t'], 2), 'measured': {k: round(v, 2) for k, v in (item.get('measured') or {}).items()}, 'commanded': {k: round(v, 2) for k, v in (item.get('commanded') or {}).items()}})
+
         try:
-            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=telemetry.offer, table_z=table_z, table_plane=table_plane)
+            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=sample, table_z=table_z, table_plane=table_plane, gates=gates_of(trajectory))
         finally:
             telemetry.close()
+            try:
+                keep = Path(a.trajectory).with_name('last-run-trace.json')       # next to the plan, in the app's own data folder
+                keep.write_text(json.dumps({'phases': [p.get('phase') for p in trajectory['waypoints']], 'trace': trace}))
+            except OSError:
+                pass
         return emit('result', **outcome)
     except Exception as error:
         emit('error', code=getattr(error, 'code', None) or type(error).__name__, message=str(error)[:300])

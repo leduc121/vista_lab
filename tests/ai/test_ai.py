@@ -248,6 +248,24 @@ class JointRange(unittest.TestCase):
             finally:
                 ai_worker.HOME = old
 
+    def test_the_jaws_close_on_the_object_not_the_tool_origin(self):
+        grip = [-0.0105, 0.0, 0.0]
+        obj, drop = np.array([0.30, 0.03]), np.array([0.29, -0.10])
+        points = motion.pick_place(obj, drop, grip_tool=grip, graspHeight=0.04, placeHeight=0.065)
+        for phase, want in (('grasp', obj), ('release', drop)):
+            point = next(p for p in points if p['phase'] == phase)
+            frame = motion.fk(point['joints'])
+            closing_point = frame.position[:2] + (frame.rotation @ np.array(grip))[:2]
+            self.assertLess(float(np.linalg.norm(closing_point - want)), 0.0015, phase)
+        tcp = motion.fk(next(p for p in points if p['phase'] == 'grasp')['joints']).position
+        self.assertLess(float(tcp[0]), 0.30 - 0.008)        # the TCP stands short of the object, towards the base
+
+    def test_the_grip_point_comes_from_the_detection_box_and_a_verified_profile_wins(self):
+        matrix = np.array([[0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 1.0]])           # 1 pixel = 1 mm
+        bulb = {'bbox': [100, 100, 114, 160]}
+        self.assertEqual(ai_worker.grip_tool_mm(bulb, matrix, {}), [-(7.0 + 3.0), 0.0, 0.0])
+        self.assertEqual(ai_worker.grip_tool_mm(bulb, matrix, {'gripToolMm': [-12.0, 1.0, 0.0]}), [-12.0, 1.0, 0.0])
+
     def test_a_plan_leaves_a_folded_start_by_the_found_path_and_comes_home_by_the_same_path_reversed(self):
         start = [-11.82, -101.76, 94.95, 78.68, 84.22]
         q_up = motion.solve_topdown(np.array([0.135, 0.012, 0.081]))
@@ -455,6 +473,47 @@ class Execution(unittest.TestCase):
         self.assertEqual(out['state'], 'COMPLETED', out)
         self.assertEqual(driver.disconnects, 1)
         self.assertAlmostEqual(driver.pose['gripper.pos'], 10.0, places=3)
+
+    def test_the_gripper_waits_for_the_arm_to_arrive_before_closing_or_opening(self):
+        class Lagging(FakeDriver):
+            def send_action(self, action):                  # a loaded servo: it covers a third of the remaining distance per command
+                self.sent.append(action)
+                for key, value in action.items():
+                    self.pose[key] = value if key == 'gripper.pos' else self.pose[key] + (value - self.pose[key]) / 3.0
+                return action
+        trajectory = {'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])}
+        actions, driver = ai_execute.actions_of(trajectory), Lagging()
+        errors, send = [], driver.send_action
+
+        def watch(action):
+            before = dict(driver.pose)
+            if action['gripper.pos'] != before['gripper.pos']:     # a gripper command: the arm must already be where this pose says
+                errors.append(max(abs(before[f'{j}.pos'] - action[f'{j}.pos']) for j in ai_execute.ARM))
+            return send(action)
+        driver.send_action = watch
+        out, _ = self.run_it(actions, driver=driver, gates=ai_execute.gates_of(trajectory), table_z=0.0)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertTrue(errors)
+        grasp_release = [e for e in errors[:]]
+        self.assertLessEqual(sorted(grasp_release)[len(grasp_release) // 2], ai_execute.SETTLE_TOLERANCE_DEG)
+
+    def test_a_gripper_phase_never_starts_when_the_arm_does_not_get_there(self):
+        class Stuck(FakeDriver):
+            def send_action(self, action):                  # the arm freezes once the descent has begun (the gripper still takes commands)
+                self.sent.append(action)
+                if not getattr(self, 'frozen', False):
+                    self.pose.update(action)
+                return action
+        trajectory = {'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])}
+        gates = ai_execute.gates_of(trajectory)
+        first = min(gates)
+        driver = Stuck()
+        send = driver.send_action
+        driver.send_action = lambda a: (setattr(driver, 'frozen', True) if len(driver.sent) > 60 else None, send(a))[1]
+        out, _ = self.run_it(ai_execute.actions_of(trajectory), driver=driver, gates=gates, table_z=0.0)
+        self.assertEqual(out['state'], 'FAILED')
+        self.assertIn(out['code'], ('NOT_AT_TARGET', 'TRACKING_ERROR'))
+        self.assertTrue(all(a['gripper.pos'] >= 10.0 for a in driver.sent))     # it never closed (a close would go below the opened value)
 
     def test_stop_ends_the_run_with_torque_off(self):
         stop, driver = threading.Event(), FakeDriver()

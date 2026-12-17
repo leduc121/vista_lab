@@ -144,13 +144,34 @@ class _Builder:
         return self.points
 
 
-def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, table_plane=None, fold=None, **settings) -> list[dict]:
+def tcp_xy_for(point_xy, height, table, grip_tool):
+    """The TCP (gripper_frame_link origin, on the fixed jaw's inner face) is NOT where the object ends up: the jaws close on a point `grip_tool` (metres, in the tool frame;
+    -x is towards the moving jaw). Return the TCP xy that puts that grasp point on `point_xy`, by a few fixed-point steps on the arm's own orientation there."""
+    g = np.asarray(grip_tool, dtype=float)
+    xy = np.asarray(point_xy, dtype=float)
+    if not np.any(g):
+        return xy
+    tcp = xy.copy()
+    for _ in range(4):
+        try:
+            q = solve_topdown(np.array([tcp[0], tcp[1], table(*tcp) + height]))
+        except PlanRefused:
+            break
+        tcp = xy - (fk(q).rotation @ g)[:2]
+    return tcp
+
+
+def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, table_plane=None, fold=None, grip_tool=None, **settings) -> list[dict]:
     """home -> above object -> open -> down -> close -> up -> above destination -> down -> open -> up -> home. place_xy None = lift, hold 2 s, set it back."""
     s = {**DEFAULTS, **{k: float(v) for k, v in settings.items() if k in DEFAULTS and v is not None}}
     # The table is a plane in the robot's own frame (fitted from the calibration touches); without one it is the single height `tableZ`.
     table = (lambda x, y: table_plane[0] * x + table_plane[1] * y + table_plane[2]) if table_plane else (lambda x, y: s['tableZ'])
     at = lambda xy, height: np.array([xy[0], xy[1], table(xy[0], xy[1]) + height])
     approach = max(s['approachHeight'], s['graspHeight'] + 0.03)
+    grip_tool = np.zeros(3) if grip_tool is None else np.asarray(grip_tool, dtype=float)
+    object_xy = tcp_xy_for(object_xy, s['graspHeight'], table, grip_tool)       # where the TCP goes so that the jaws close ON the object
+    if place_xy is not None:
+        place_xy = tcp_xy_for(place_xy, s['placeHeight'], table, grip_tool)     # and the object it carries lands on the destination point
     grasp, over = at(object_xy, s['graspHeight']), at(object_xy, approach)
     plan = _Builder(HOME if start_joints is None else start_joints, start_gripper, lambda x, y: table(x, y) + 0.005)
     if start_joints is None:

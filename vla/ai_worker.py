@@ -109,6 +109,21 @@ def grasp_profile(task):
     return {}
 
 
+GRIP_CLEARANCE_MM = 3.0
+
+
+def grip_tool_mm(target, matrix, profile):
+    """Where the jaws close, in the tool frame (mm). The URDF's tool frame sits on the fixed jaw's inner face (the jaw body is at +x, the moving jaw opens towards -x), so an
+    object of width w ends up w/2 on the -x side of the TCP: the TCP must stand w/2 + clearance short of its centre. w is measured from the detection box on the calibrated
+    table; the profile can override the whole vector (verified on this robot)."""
+    if profile.get('gripToolMm'):
+        return [float(v) for v in profile['gripToolMm']][:3] + [0.0] * (3 - len(profile['gripToolMm']))
+    x0, y0, x1, y1 = target['bbox']
+    corners = vision.project(matrix, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) * 1000.0
+    width = float(np.clip(min(np.ptp(corners[:, 0]), np.ptp(corners[:, 1])), 8.0, 30.0))
+    return [-(width / 2.0 + float(profile.get('clearanceMm', GRIP_CLEARANCE_MM))), 0.0, 0.0]
+
+
 def image_offset(matrix, pixel, right_up_mm):
     """Move a table point by [right, up] millimetres as seen in the Head camera image around `pixel`."""
     u, v = pixel
@@ -184,6 +199,7 @@ def plan_hybrid(request, task, images, state, source, sample):
     object_xy = vision.project(calibration['matrix'], target['center'])[0]
     place_xy, place = place_target(task, target, on_table, calibration)
     profile = grasp_profile(task)
+    grip = grip_tool_mm(target, calibration['matrix'], profile)
     if profile.get('pickImageMm'):
         object_xy = image_offset(calibration['matrix'], target['center'], profile['pickImageMm'])
     if profile.get('dropImageMm') and place_xy is not None and place and place.get('pixel'):
@@ -195,11 +211,11 @@ def plan_hybrid(request, task, images, state, source, sample):
         for key in ('graspHeight', 'placeHeight'):
             if key in profile and settings.get(key) is None:
                 settings[key] = profile[key]
-        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
+        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), grip_tool=[v / 1000.0 for v in grip], fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
     except motion.PlanRefused as error:
         return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
     return {**result, 'target': target, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
-            'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'tablePlane': calibration.get('tablePlane'), 'trajectory': points}
+            'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'gripToolMm': [round(v, 1) for v in grip], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'tablePlane': calibration.get('tablePlane'), 'trajectory': points}
 
 
 # ---- learned policies: ACT and SmolVLA ----------------------------------------------------------------------------------------------------
