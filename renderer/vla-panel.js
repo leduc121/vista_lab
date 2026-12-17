@@ -2,6 +2,8 @@
  * "VLA Model Demo": pick an imported Hugging Face VLA checkpoint, type a prompt, run one real inference on a recorded sample observation, read the predicted
  * actions. Display only: this panel has no control that could send anything to a robot.
  */
+import { swirl } from './loader.js';
+
 const CAMERA_LABEL = { top: 'Camera trên', wrist: 'Camera cổ tay' };
 const memory = { model: '', sample: '', prompt: '', result: null, error: '' };   // survives switching tabs while the app is open
 
@@ -18,6 +20,8 @@ const short = (sha) => String(sha || '').slice(0, 10);
 export function mountVlaDemo({ h, bridge, host, onDispose }) {
   const status = h('p', { class: 'faint', role: 'status', 'data-testid': 'vla-runtime' }, 'Đang kiểm tra môi trường VLA…');
   const progress = h('div', { class: 'faint', role: 'status', 'data-testid': 'vla-progress' });
+  const spinner = h('div', { class: 'vista-loading', 'aria-hidden': 'true' }, swirl(40));
+  spinner.hidden = true;
   const errorBox = h('div', { class: 'err', role: 'alert', 'data-testid': 'vla-error' }, memory.error);
   const modelSelect = h('select', { 'data-testid': 'vla-model', onchange: () => { memory.model = modelSelect.value; drawModel(); } });
   const modelInfo = h('p', { class: 'faint' });
@@ -33,6 +37,7 @@ export function mountVlaDemo({ h, bridge, host, onDispose }) {
   let data = null, busy = false, alive = true;
 
   const sync = () => {
+    spinner.hidden = !busy;
     runButton.disabled = busy || !data?.runtime?.ready || !modelSelect.value || !prompt.value.trim();
     importButton.disabled = busy || !data?.runtime?.ready;
     cancelButton.hidden = !busy;
@@ -108,6 +113,7 @@ export function mountVlaDemo({ h, bridge, host, onDispose }) {
   host.replaceChildren(
     h('div', { class: 'program-card-head' }, h('h2', {}, 'VLA Model Demo'), h('button', { class: 'ghost', onclick: () => { void refresh(); } }, 'Tải lại')),
     status,
+    spinner,
     h('div', { class: 'vla-fields' },
       h('label', {}, 'Model', modelSelect), h('label', {}, 'Observation mẫu', sampleSelect)),
     modelInfo,

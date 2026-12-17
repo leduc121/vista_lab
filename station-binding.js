@@ -109,6 +109,20 @@ class StationBinding {
     return this._profileNames().find((profile) => ACTIVE.every((name, i) => readBytes(this._path('profiles', profile, name))?.equals(current[i]))) || null;
   }
 
+  /** Everything approved in the open Lab Session of the bound robot, from the server. Needs the device key and the Operator's token; read only. */
+  async labSession(operatorToken) {
+    const now = this._configuration(this.configDir);
+    if (!now.identity || !operatorToken) return { available: false, reason: 'edge_identity_missing' };
+    try {
+      const session = await this.api.deviceSession(now.identity);
+      if (session.state !== 'active') return { available: false, reason: session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected' };
+      const data = await session.labSession(operatorToken);
+      return { available: true, sessions: data.sessions || [], executions: data.executions || [], truncated: data.truncated === true };
+    } catch (error) {
+      return { available: false, reason: error.status === 404 ? 'server_not_updated' : [401, 403].includes(error.status) ? 'not_authorized' : 'server_unreachable' };
+    }
+  }
+
   // ---- read only ----------------------------------------------------------------------------------------------------------------------------
   current() {
     const now = this._configuration(this.configDir);
@@ -164,9 +178,17 @@ class StationBinding {
     return { ok: true, organizationId: now.organizationId, robotId: session.device.robotId };
   }
 
-  async acceptance() {
+  async acceptance({ robots = null } = {}) {
     const now = this._configuration(this.configDir), view = this.current(), calibration = calibrationState(now.pair, now.record);
     const serial = now.followerSerial, present = view.follower.present;
+    // proving the device key and reading the school's robots are independent: ask both at once
+    const signedInSchool = this.api.status().organizations.some((o) => o.organizationId === now.organizationId);
+    const listed = robots || (signedInSchool ? this.api.resources(now.organizationId) : null);
+    listed?.catch(() => {});   // reported below
+    const startedAt = Date.now(), timing = this.timing = {};
+    const timed = (name, work) => Promise.resolve(work).finally(() => { timing[name] = Date.now() - startedAt; });
+    listed && timed('robotsMs', listed).catch(() => {});
+    const busyCheck = timed('busyMs', this.busyReason()); busyCheck.catch(() => {});
     const session = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'missing' };
     const sessionState = { active: ['PASS', 'Máy chủ chấp nhận Edge Device'], inactive: ['FAIL', 'Máy chủ từ chối Edge Device (tạm ngưng, thu hồi hoặc sai khóa)'],
       unreachable: ['BLOCKED', 'Không liên lạc được máy chủ'], missing: ['FAIL', 'Chưa có danh tính Edge Device'] }[session.state];
@@ -178,20 +200,21 @@ class StationBinding {
       check('joint_limits', 'Joint limits', calibration.ok && calibration.jointsOk ? 'PASS' : 'FAIL', calibration.ok ? (calibration.jointsError || (now.record?.jointLimitsDeg ? 'Giới hạn commissioning và calibration hợp lệ' : 'Giới hạn lấy từ calibration 6 khớp')) : 'Cần calibration hợp lệ'),
       check('station_auth', 'Station authentication', ...sessionState),
     ];
+    timing.deviceMs = Date.now() - startedAt;
     const device = session.device;
     checks.push(check('resource_match', 'Resource matching', !device ? 'BLOCKED' : now.robotId && device.organizationId === now.organizationId && device.robotId === now.robotId ? 'PASS' : 'FAIL',
       !device ? 'Cần xác thực Station' : !device.robotId ? 'Edge Device chưa gắn Resource nên không nhận được chương trình' : device.robotId === now.robotId ? 'Edge Device thuộc đúng Resource' : 'Edge Device gắn Resource khác'));
     let school = ['BLOCKED', 'Đăng nhập Setup bằng tài khoản của trường này để kiểm tra'];
     if (this.api.status().organizations.some((o) => o.organizationId === now.organizationId)) {
       try {
-        const robot = (await this.api.resources(now.organizationId)).find((r) => r.robotId === now.robotId);
+        const robot = (await listed).find((r) => r.robotId === now.robotId);
         school = robot?.entitled ? ['PASS', `${robot.name} được cấp cho trường`] : ['FAIL', 'Resource không được cấp cho trường này'];
       } catch (error) { school = ['BLOCKED', error.message]; }
     }
     checks.push(check('school_authorization', 'School authorization', ...school));
     checks.push(check('edge_device', 'Edge Device status', session.state === 'active' ? 'PASS' : session.state === 'unreachable' ? 'BLOCKED' : 'FAIL', session.state === 'active' ? `active · ${device.name}` : session.state));
     const failed = checks.some((c) => c.state === 'FAIL'), blocked = checks.some((c) => c.state === 'BLOCKED');
-    const busy = await this.busyReason();
+    const busy = await busyCheck;
     const runnable = view.runtime.available && !view.interrupted && !busy;
     checks.push(check('execution_readiness', 'Execution readiness', failed || view.interrupted || !view.runtime.available ? 'FAIL' : blocked || !runnable ? 'BLOCKED' : 'PASS',
       !view.runtime.available ? 'Không thấy Edge runtime' : failed || blocked ? 'Còn mục chưa đạt ở trên' : runnable ? 'Chạy được Approved Programs (Follower giả). Chạy thật được xét riêng.' : `Đang bận: ${busy || 'chuyển dở'}`));
@@ -346,9 +369,12 @@ class StationBinding {
     // Simulation Edge of this computer also uses, which must keep running.
     const old = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'inactive' };
     const oldUnbound = old.state === 'active' && Boolean(old.device) && !old.device.robotId;
-    const repair = oldUnbound && want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
+    // Same Resource, new Edge identity: allowed when the old one cannot receive anything any more, because it is bound to no Resource or because
+    // the server refuses it (withdrawn or suspended, e.g. after "Change robot" issued a new code). Nothing moves to another Resource.
+    const sameResource = want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
+    const repair = sameResource && (oldUnbound || (Boolean(now.identity) && old.state === 'inactive'));
     add('target_differs', 'Đích khác binding hiện tại', repair || (Boolean(want.robotId) && want.robotId !== now.robotId && want.deviceId !== now.deviceId),
-      repair ? 'Cùng Resource: chỉ thay Edge identity chưa gắn Resource' : 'Resource và Edge Device đều phải mới');
+      repair ? 'Cùng Resource: chỉ thay Edge identity cũ không còn nhận lệnh' : 'Resource và Edge Device đều phải mới');
 
     let robot = null, authorized = ['FAIL', 'school_not_authorized'];
     try { this.api.requireSchool(want.organizationId); authorized = ['PASS', 'Tài khoản Setup có quyền robot.control']; } catch (error) { authorized = ['FAIL', error.message]; }

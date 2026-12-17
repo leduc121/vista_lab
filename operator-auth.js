@@ -47,8 +47,8 @@ function normalizeSchoolModel(row) {
 }
 
 class OperatorAuth {
-  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, log = () => {} }) {
-    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, log });
+  constructor({ getConfig, getOrganizationId = () => null, getAllowedRoles = () => DEFAULT_OPERATOR_ROLES, fetchImpl = (...a) => fetch(...a), now = () => Date.now(), recheckMs = 15000, refreshSkewMs = 120000, onRevoked = () => {}, onSession = () => {}, onRefreshRejected = () => {}, log = () => {} }) {
+    Object.assign(this, { getConfig, getOrganizationId, getAllowedRoles, fetchImpl, now, recheckMs, refreshSkewMs, onRevoked, onSession, onRefreshRejected, log });
     this.session = null;       // { token, refreshToken, expiresAt } — memory only; the refresh token is never logged, persisted or returned by status()
     this._refreshing = null;
     this.verified = null;      // { at, ok, reason, organizationId, scope }
@@ -75,7 +75,19 @@ class OperatorAuth {
     } catch { throw new Error('operator_login_denied'); }
     this._revoke('relogin'); // drop any previous operator before adopting the new token
     const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
-    this.session = { token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt };
+    return this._accept({ token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt, email });
+  }
+
+  /** Continue a session signed in by Robot Setup (main process only). It passes exactly the same Operator check as a password sign-in. */
+  async adopt({ token, refreshToken = null, expiresAt, email = null } = {}) {
+    if (typeof token !== 'string' || !token || !(expiresAt > this.now())) throw new Error('operator_login_denied');
+    this._revoke('relogin');
+    return this._accept({ token, refreshToken, expiresAt, email });
+  }
+
+  async _accept(session) {
+    this.session = session;
+    this.onSession({ ...session });
     await this.verify(true);
     if (!this.verified?.ok) { const reason = this.verified?.reason || 'denied'; this._revoke(reason); throw new Error(`operator_access_denied:${reason}`); }
     this.timer = setInterval(() => { this.verify(true).catch(() => {}); }, this.recheckMs); this.timer.unref?.();
@@ -94,11 +106,13 @@ class OperatorAuth {
         const url = `${trustedBase(cfg.supabaseUrl, '', 'VISTA_SUPABASE_URL')}/auth/v1/token?grant_type=refresh_token`;
         const r = await this.fetchImpl(url, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', apikey: cfg.supabaseAnonKey }, body: JSON.stringify({ refresh_token: sess.refreshToken }), signal: AbortSignal.timeout(8000) });
         const data = await r.json().catch(() => ({}));
+        if ([400, 401, 403].includes(r.status)) this.onRefreshRejected();
         if (!r.ok || typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string') throw new Error('refresh_denied');
         if (this.session !== sess) return false; // logged out / re-logged in while refreshing: drop the result
         const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
         if (!(expiresAt > this.now())) throw new Error('refresh_invalid_expiry');
-        this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt };
+        this.session = { token: data.access_token, refreshToken: data.refresh_token, expiresAt, email: sess.email };
+        this.onSession({ ...this.session });
         this.log({ event: 'operator_token_refreshed' });
         return true;
       } catch {
@@ -125,7 +139,8 @@ class OperatorAuth {
       const r = await this.fetchImpl(`${base}/me/permissions`, { headers: { Authorization: `Bearer ${this.session.token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
       if (r.status === 401 || r.status === 403) { this._revoke('token_rejected'); return this.verified; }
       if (!r.ok) throw new Error('backend');
-      result = evaluatePermissions(await r.json(), this.getOrganizationId(), this.getAllowedRoles());
+      this.permissions = await r.json();   // the answer for this token, so the main process need not ask the same question twice in a row
+      result = evaluatePermissions(this.permissions, this.getOrganizationId(), this.getAllowedRoles());
     } catch { result = { ok: false, reason: 'verification_unavailable' }; }
     if (!result.ok) { this._revoke(result.reason); return this.verified; }
     this.verified = { at: this.now(), ...result };
@@ -162,6 +177,9 @@ class OperatorAuth {
     if (!Array.isArray(data)) throw new Error('model_catalogue_response_invalid');
     return { organizationId, items: data.map(normalizeSchoolModel).filter(Boolean) };
   }
+
+  /** For the main process only: lets Robot Setup continue this verified session. */
+  handover() { return this.isAuthorized() ? { ...this.session } : null; }
 
   logout() { this._revoke('logout'); this.verified = null; return this.status(); }
   status() { return { signedIn: Boolean(this.session), authorized: this.isAuthorized(), reason: this.verified?.ok ? null : (this.verified?.reason || 'not_signed_in'), scope: this.verified?.scope || null, expiresAt: this.session?.expiresAt || null }; }

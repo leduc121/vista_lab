@@ -5,6 +5,7 @@ import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
 import { robotSetupView } from './robot-setup-wizard.js';
+import { loading as loadingView } from './loader.js';
 
 const root = document.getElementById('root');
 const TERMINAL = ['succeeded', 'failed', 'cancelled', 'stopped', 'timed_out', 'preflight_failed'];
@@ -455,6 +456,30 @@ function loginRobotArt() {
   return holder;
 }
 
+/** Where a valid sign-in (typed or restored) lands: dashboard with a good Binding, Robot Setup otherwise. */
+async function enterStation(signedIn) {
+  const station = signedIn?.setupRequired ? null : await bridge.setup.autoStation().catch(() => null);
+  if (signedIn?.setupRequired || ['invalid', 'not_bound'].includes(station?.state)) openRobotSetup(() => operatorLoginView());
+  else operatorShell();
+}
+
+async function operatorBoot() {
+  const screen = (...kids) => root.replaceChildren(h('div', { class: 'restore-screen' }, h('div', { class: 'restore-mark' }, 'VISTA'), h('div', { class: 'restore-sub' }, 'Lab Station'), ...kids));
+  // one element for the whole wait; the indicator only appears if the wait is noticeable, so a start without a saved session does not flash
+  const waiting = h('div', { class: 'restore-wait', role: 'status' }, loadingView('Đang khôi phục phiên đăng nhập...', 40));
+  screen(waiting);
+  const restored = await bridge.operatorRestore?.().catch(() => null);
+  if (restored?.restored) return enterStation(restored);
+  if (/session_restore_unavailable|verification_unavailable|server_unreachable/.test(restored?.error || '')) {
+    return screen(h('div', { class: 'restore-error', role: 'alert' },
+      h('strong', {}, 'Không kết nối được máy chủ'),
+      h('p', {}, 'Phiên đã lưu vẫn còn. Kiểm tra mạng rồi thử lại.'),
+      h('button', { 'data-id': 'restore-retry', onclick: () => operatorBoot() }, 'Thử lại'),
+      h('button', { class: 'ghost', 'data-id': 'restore-password', onclick: () => operatorLoginView() }, 'Đăng nhập bằng mật khẩu')));
+  }
+  operatorLoginView(restored?.error ? 'Phiên đã lưu không còn quyền truy cập. Đăng nhập lại.' : undefined);
+}
+
 function operatorLoginView(message) {
   clearTimers(); disposeLoginTwin();
   user = null;
@@ -462,6 +487,9 @@ function operatorLoginView(message) {
   const fPass = h('input', { type: 'password', placeholder: '••••••••', autocomplete: 'current-password' });
   const err = h('div', { class: 'err', role: 'alert' }, message || '');
   const btn = h('button', { style: 'width: 100%; margin-top: 16px;' }, 'Đăng nhập Operator');
+  const remember = h('input', { type: 'checkbox', 'data-id': 'remember' });
+  const keyringNote = h('div', { class: 'faint', style: 'display:none;' }, 'Máy này chưa có keyring an toàn nên không thể lưu phiên.');
+  bridge.getCfg?.().then((c) => { if (c?.persistentSession === false) { remember.disabled = true; keyringNote.style.display = ''; } }).catch(() => {});
   const REASONS = {
     operator_login_denied: 'Email hoặc mật khẩu không đúng.',
     operator_auth_not_configured: 'Desktop chưa cấu hình Supabase (VISTA_SUPABASE_URL / VISTA_SUPABASE_ANON_KEY).',
@@ -474,9 +502,9 @@ function operatorLoginView(message) {
   const go = async () => {
     err.textContent = ''; btn.disabled = true; btn.textContent = 'Đang xác thực…';
     try {
-      await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value });
+      const signedIn = await bridge.operatorLogin({ email: fEmail.value.trim(), password: fPass.value, remember: remember.checked });
       fPass.value = '';
-      operatorShell();
+      await enterStation(signedIn);
     } catch (e) {
       const raw = String(e?.message || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
       err.textContent = REASONS[raw] || `Truy cập bị từ chối (${raw || 'lỗi không xác định'}).`;
@@ -495,8 +523,8 @@ function operatorLoginView(message) {
       h('div', { class: 'subtitle' }, 'Tài khoản nhân sự (Supabase Auth). Không cần đăng nhập học sinh.'),
       h('label', { class: 'f-label' }, 'Email'), fEmail,
       h('label', { class: 'f-label' }, 'Mật khẩu'), fPass,
+      h('label', { class: 'check-label', style: 'margin-top: 10px;' }, remember, 'Duy trì đăng nhập'), keyringNote,
       err, btn,
-      h('div', { style: 'margin-top: 12px;' }, h('button', { type: 'button', class: 'link-btn', 'data-id': 'open-robot-setup', onclick: () => openRobotSetup(() => operatorLoginView()) }, 'Thiết lập robot (đổi trường hoặc Resource)')),
       ))));
   fEmail.focus();
 }
@@ -549,13 +577,16 @@ function operatorDevicesView() {
     grid.replaceChildren(tile('Station identity', binding.deviceId || 'Not enrolled', `Robot: ${binding.robotId || 'not bound'} · School: ${binding.organizationId || 'not pinned'}`, binding.deviceId ? 'ok' : 'warn'), tile('Desktop Edge Runtime', edge?.health?.version || edge?.state || 'Unknown', edge?.error || `${edge?.runtimeProfile || 'profile unknown'} · MuJoCo ${edge?.simulationReady ? 'ready' : 'not ready'} · LeRobot drivers ${edge?.driversReady ? 'ready' : 'not ready'}`, edge?.state === 'READY' ? 'ok' : 'warn'), tile('SO-101 USB visibility', binding.follower?.present ? 'Follower detected' : 'Not detected', binding.follower?.serial || binding.followerSerial || 'No configured follower serial', binding.follower?.present ? 'ok' : 'warn'), tile('Robot binding', binding.robotName || binding.robotId || 'Not bound', binding.robotId ? `Robot ${binding.robotId}` : 'Use Robot Setup to assign a station Resource.', binding.robotId ? 'ok' : 'warn'), tile('Robot Control Station', lab?.service?.state || 'Unknown', `Owner: ${lab?.hardware?.owner || 'NONE'} · Program: ${program?.running ? 'running' : program?.last?.state || 'idle'}`), tile('Installed Edge Agent', 'Not monitored by Desktop', 'External service/API polling and heartbeat are not exposed in this Desktop contract. Process presence does not prove registration or connectivity.', 'warn'));
     notice.textContent = acceptance?.overall ? `Station readiness: ${acceptance.overall}. ${checks.map((c) => `${c.label || c.name}: ${c.state}`).join(' · ')}` : acceptance?.error || 'Readiness checks are unavailable.';
   };
-  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Devices & Station'), h('p', { class: 'view-subline' }, 'Station identity, robot binding, Edge health, USB visibility, and readiness.')), h('div', {}, h('button', { class: 'ghost', onclick: refresh }, 'Refresh'), h('button', { class: 'primary', onclick: () => { void bridge.programStatus().then((p) => p?.running ? alert('A program is running. Setup is unavailable until it stops.') : openRobotSetup(() => operatorLoginView())); } }, 'Robot Setup'))), notice, grid, h('button', { class: 'ghost', onclick: () => robotControlStationView() }, 'Open Robot Control Station'), h('details', { class: 'op-tile' }, h('summary', {}, 'Readiness limits'), h('p', {}, 'USB presence and a simulation engine do not prove API authentication, device registration, or a real SO-101 connection. No physical test was run.'))); void refresh();
+  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Devices & Station'), h('p', { class: 'view-subline' }, 'Station identity, robot binding, Edge health, USB visibility, and readiness.')), h('div', {}, h('button', { class: 'ghost', onclick: refresh }, 'Refresh'), h('button', { class: 'primary', onclick: () => { void bridge.programStatus().then((p) => p?.running ? alert('A program is running. Setup is unavailable until it stops.') : openRobotSetup(() => operatorLoginView())); } }, 'Thiết lập robot (đổi trường hoặc Resource)'))), notice, grid, h('button', { class: 'ghost', onclick: () => robotControlStationView() }, 'Open Robot Control Station'), h('details', { class: 'op-tile' }, h('summary', {}, 'Readiness limits'), h('p', {}, 'USB presence and a simulation engine do not prove API authentication, device registration, or a real SO-101 connection. No physical test was run.'))); void refresh();
 }
 
 function openRobotSetup(back) {
   clearTimers();
   user = null;
-  robotSetupView({ h, bridge, root, onClose: back });
+  robotSetupView({ h, bridge, root, onClose: async () => {
+    const operator = await bridge.operatorStatus().catch(() => null);
+    if (operator?.authorized) operatorShell(); else back();   // sign in again only when there is no valid Operator session
+  } });
 }
 
 function operatorShell() {
@@ -575,7 +606,8 @@ function operatorShell() {
       stop.el,
       h('div', { class: 'sidebar-profile' },
         h('div', { class: 'profile-info' }, h('div', { class: 'profile-name' }, 'Người vận hành'), state),
-        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Thoát'))),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: async () => { try { await bridge.operatorLogout(); } catch { /* already out */ } operatorLoginView(); } }, 'Đăng xuất'),
+        h('button', { class: 'ghost', style: 'padding: 4px 8px; min-height: 28px; font-size: 11px;', onclick: () => { bridge.quitApp?.(); } }, 'Thoát'))),
     sheetEl));
   function go(key) {
     clearTimers();
@@ -707,7 +739,7 @@ async function dashboardView() {
   if (!sheetEl) return;
   sheetEl.replaceChildren(h('div', { class: 'sheet-container' },
     h('div', { class: 'view-title-row' }, h('div', {}, h('h1', {}, 'Tổng quan trạm'), h('p', { class: 'view-subline' }, 'Trạng thái được đọc từ runtime cục bộ và phiên Education API hiện tại.'))),
-    h('div', { class: 'loading-bar', role: 'status', 'aria-label': 'Đang kiểm tra trạng thái trạm' })));
+    loadingView('Đang kiểm tra trạng thái trạm…')));
   let cloud = { state: 'UNKNOWN', detail: 'Đang kiểm tra phiên Education API…' };
   let runtime = null;
   let runtimeError = '';
@@ -808,7 +840,7 @@ function so101OnboardingPanel(onChanged) {
       }
       kids.push(h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' },
         h('button', { class: 'primary', onclick: () => run(async () => { if (!pick.leader.value || !pick.follower.value) throw new Error('Chọn file hiệu chuẩn cho cả hai tay.'); if (!window.confirm('Ghim hiệu chuẩn đã chọn (SHA-256) cho cặp SO-101 này? Tên file không chứng minh nó thuộc đúng tay — hãy chắc chắn.')) return; await bridge.onboardingFinalize({ confirmed: true, leaderConfig: pick.leader.value, followerConfig: pick.follower.value }); }) }, 'Hoàn tất cấu hình'),
-        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → "Cho phép điều khiển motor" → dùng LeLab Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
+        h('span', { class: 'faint' }, 'Chưa có hiệu chuẩn? Khởi động trạm → xác thực Operator → nút bánh răng của robot → Start Calibration (MOTOR SẼ DI CHUYỂN: cần người giám sát và công tắc nguồn trong tầm tay). Không có giá trị nào được tự tạo.')));
     }
     if (ob.state === 'PAIR_READY') kids.push(h('div', { class: 'faint' }, 'Cặp SO-101 đã cấu hình và hiệu chuẩn đã được ghim; được nạp lại sau khi khởi động lại ứng dụng.'));
     if (msg) kids.push(h('div', { role: 'alert', style: 'color:#e57373' }, `Lỗi: ${msg}`));
@@ -845,21 +877,14 @@ async function robotControlStationView() {
     try { status = await bridge.lelabStop(); shown = false; mount.replaceChildren('Đã dừng.'); notice = 'Đã dừng LeLab và giải phóng cổng serial. Nếu teleoperation đang chạy, torque Follower đã tắt (arm có thể sụp xuống).'; } catch (error) { notice = `Lỗi khi dừng: ${error.message}`; }
     busy = false; await refresh();
   } }, 'Dừng & ngắt kết nối');
-  const armBtn = h('button', { class: 'danger-action', onclick: async () => {
-    if (busy) return;
-    if (!window.confirm('Cho phép BẮT ĐẦU điều khiển?\n\nBạn có 60 giây để bấm Start; phiên đang chạy không bị giới hạn thời gian và kết thúc khi bấm Stop hoặc có sự kiện dừng an toàn.\n\nFollower đi ngay tới tư thế Leader khi Start: đặt hai tay cùng tư thế, có người giám sát và sẵn sàng cắt nguồn motor Follower.')) return;
-    busy = true; render();
-    try { status = await bridge.lelabArm(true); notice = 'Đã cho phép bắt đầu một lần: bấm Start trong 60 giây. Phiên đang chạy không bị hết hạn.'; } catch (error) { notice = `Lỗi: ${error.message}`; }
-    busy = false; await refresh();
-  } }, 'Cho phép bắt đầu điều khiển');
   function render() {
     const svc = status?.service;
-    const armed = Boolean(status?.armed), owner = status?.hardware?.owner || 'NONE';
+    const owner = status?.hardware?.owner || 'NONE';
     panel.replaceChildren(
       chip('Service', svc ? svc.state : 'STOPPED', svc?.state === 'RUNNING' ? 'ok' : svc?.state === 'ERROR' ? 'bad' : ''),
       chip('Chế độ', modeLabel(), owner === 'NONE' ? '' : 'warn'),
       chip('SO-101', status?.pair ? `Leader ${status.pair.leaderSerial} · Follower ${status.pair.followerSerial}` : `THIẾU (${status?.pairError || 'chưa tải'})`, status?.pair ? 'ok' : 'bad'),
-      chip('Quyền Start', owner !== 'NONE' ? 'ĐANG CHẠY — Stop để kết thúc' : armed ? 'ĐÃ CHO PHÉP (bấm Start trong 60 giây)' : 'CHƯA', armed || owner !== 'NONE' ? 'warn' : ''),
+      status?.lastCalibration ? chip('Calibration', status.lastCalibration.ok ? `đã lưu ${status.lastCalibration.name}` : `LỖI: ${status.lastCalibration.reason} · bản sao lưu: ${status.lastCalibration.backupDir || 'không có'}`, status.lastCalibration.ok ? 'ok' : 'bad') : '',
       chip('Action guard', svc?.guard ? (svc.guard.installed ? `ĐANG BẬT · đã từ chối ${svc.guard.refusals} lệnh${svc.guard.lastRefusal ? ` (gần nhất: ${svc.guard.lastRefusal})` : ''}` : 'CHƯA CÀI — không điều khiển') : 'chưa chạy', svc?.guard?.installed ? (svc.guard.refusals ? 'warn' : 'ok') : svc?.state === 'RUNNING' ? 'bad' : ''),
       chip('Operator', status?.operator?.authorized ? (status.operator.expiresAt ? `đã xác thực · phiên làm mới tự động (token còn ${Math.max(0, Math.round((status.operator.expiresAt - Date.now()) / 60000))} phút)` : 'đã xác thực') : `CHƯA XÁC THỰC (${status?.operator?.reason || 'đăng nhập Operator'})`, status?.operator?.authorized ? 'ok' : 'bad'),
       chip('Quyền robot', owner),
@@ -869,7 +894,6 @@ async function robotControlStationView() {
     const view = stationView(status, shown);
     startBtn.disabled = busy || view.startDisabled;  // while STARTING (background prewarm) a click simply waits for the same start
     stopBtn.disabled = busy || !svc || svc.state === 'STOPPED';
-    armBtn.disabled = busy || svc?.state !== 'RUNNING' || Boolean(status?.armed) || owner !== 'NONE';
     noticeEl.textContent = view.recovery || notice;
     if (!shown && !view.detach && status?.service?.state === 'STARTING') mount.replaceChildren(view.placeholder);
     titleMode.textContent = modeLabel();
@@ -894,7 +918,7 @@ async function robotControlStationView() {
   sheetEl.style.overflow = 'hidden'; // one surface: the embedded view fills the content area, no nested scrolling
   sheetEl.replaceChildren(h('div', { class: 'station-page' },
     h('div', { class: 'station-bar' },
-      h('div', { class: 'station-actions' }, startBtn, armBtn, stopBtn),
+      h('div', { class: 'station-actions' }, startBtn, stopBtn),
       panel),
     noticeEl, onboardingEl, mount));
   const relayout = () => { if (shown && status?.service?.state === 'RUNNING') bridge.lelabBounds(rect()).catch(() => {}); };
@@ -1353,7 +1377,7 @@ async function robotStationView() {
 }
 
 async function setupWizardView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Thiết lập Edge & SO-101'), h('p', {}, 'Đang kiểm tra runtime cục bộ…')));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Thiết lập Edge & SO-101'), loadingView('Đang kiểm tra runtime cục bộ…')));
   const rows = h('div', { class: 'setup-grid', 'aria-live': 'polite' });
   let diagnostics = null;
   let ports = [];
@@ -1446,7 +1470,7 @@ async function setupWizardView() {
 }
 
 async function settingsView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Cài đặt'), h('p', { class: 'faint' }, 'Đang đọc cấu hình Desktop…')));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Cài đặt'), loadingView('Đang đọc cấu hình Desktop…')));
   try {
     const cfg = await bridge.getCfg();
     let iot = await bridge.iotProvisioningStatus();
@@ -1634,8 +1658,7 @@ async function labsView(silent) {
     sheetEl.replaceChildren(
       h('div', { class: 'sheet-container' },
         h('h1', {}, `Xin chào, ${user.name || 'Học sinh'}`),
-        h('div', { class: 'loading-bar', style: 'margin-top: 20px;' }),
-        h('div', { class: 'loading-bar' })
+        loadingView('Đang tải dữ liệu…')
       )
     );
   }
@@ -2068,7 +2091,7 @@ async function twinWorkspaceView() {
 }
 
 async function recordsView() {
-  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Recordings & Evidence'), h('div', { class: 'loading-bar' })));
+  sheetEl.replaceChildren(h('div', { class: 'sheet-container' }, h('h1', {}, 'Recordings & Evidence'), loadingView('Đang tải bản ghi…')));
   let episodes = [], experiments = [], selectedEpisode = null, frames = [], replayViewer = null, replayHost = h('div', { class: 'twin-canvas replay-canvas' });
   try { [episodes, experiments] = await Promise.all([bridge.recordingList(), call('history')]); }
   catch (error) { episodes = await bridge.recordingList().catch(() => []); }
@@ -2122,7 +2145,7 @@ async function historyView() {
   sheetEl.replaceChildren(
     h('div', { class: 'sheet-container' },
       h('h1', {}, 'Lịch sử thực nghiệm'),
-      h('div', { class: 'loading-bar', style: 'margin-top: 20px;' })
+      loadingView('Đang tải lịch sử…')
     )
   );
   try {
@@ -2295,4 +2318,4 @@ window.addEventListener('vista:temporary-password-expired', async () => {
 window.addEventListener('vista:session-expired', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
 window.addEventListener('vista:session-rotated', () => operatorLoginView('Student sessions are disabled in Operator Desktop.'));
 window.addEventListener('vista:password-change-required', () => operatorLoginView('Student workflows are disabled in Operator Desktop.'));
-operatorLoginView();
+operatorBoot();

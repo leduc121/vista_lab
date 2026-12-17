@@ -10,7 +10,7 @@ const pkg = require('../package.json');
 
 test('the package version differs from every earlier build (0.3.3 was shipped twice with different code)', () => {
   assert.notEqual(pkg.version, '0.3.3');
-  assert.match(pkg.version, /^0\.3\.\d+$/);
+  assert.match(pkg.version, /^[1-9]\d*\.\d+\.\d+$/);   // from 1.0.0 on
 });
 
 test('build-info: a packaged build names its version, commit and build date; a development checkout says so', () => {

@@ -1,10 +1,12 @@
 // Operator screens: station overview, Approved Programs, and the Physical Execution view with the SO-101 Digital Twin.
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
+import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { listProblem, preflightText, programFacts, resultText, simulationText, startBlocker } from './program-panel-model.mjs';
-import { dataSource, executionState, jointRows, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
+import { EXECUTION_STATES, listProblem, preflightText, programFacts, resultText, sessionRun, simulationText, startBlocker } from './program-panel-model.mjs';
+import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
+const SESSION_POLL_MS = 15000;
 let dismissed = null;   // the finished run the Operator has closed
 
 const when = (value) => (value ? new Date(value).toLocaleString('vi-VN') : '—');
@@ -56,11 +58,34 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   const page = h('div', { class: 'sheet-container op-page approved-programs' });
   sheet.replaceChildren(page);
 
+  const spinner = h('div', { class: 'op-empty', 'data-testid': 'program-state-loading' }, loadingView('Đang tải danh sách…'));
   const load = async () => {
     loading = true; problem = null; note = ''; renderList();
     try { programs = await bridge.programList(); loadedAt = Date.now(); }
     catch (error) { programs = []; loadedAt = 0; problem = listProblem(error); }
+    await loadRuns();
     loading = false; renderList();
+  };
+  /** The open Lab Session as the server has it. The log of THIS computer is only the fallback when the server cannot be asked, and adds local error detail. */
+  let runs = [], session = null, sessionAt = 0, sessionBusy = false, paintedKey = '', tab = 'all';
+  const asked = new Set();   // differences the queue has already been re-read for
+  const loadRuns = async () => {
+    if (sessionBusy) return;
+    sessionBusy = true;
+    try {
+      const [local, server] = await Promise.all([bridge.programHistory?.().catch(() => null), bridge.programSession?.().catch(() => null)]);
+      if (local) runs = local;
+      // a failed refresh keeps the last server answer on screen (the note says it could not be updated)
+      if (server?.available) session = server; else if (server) session = session?.available ? { ...session, stale: server.reason } : server;
+      sessionAt = Date.now();
+    } finally { sessionBusy = false; }
+    // The queue decides what may be started. When the Lab Session disagrees with it (newly approved, or finished / ended elsewhere), read the queue again, once.
+    if (!session?.available || session.truncated || !loadedAt || loading || state.running) return;
+    const approved = new Set(session.executions.filter((e) => e.state === 'APPROVED').map((e) => e.id));
+    const listed = new Set(programs.map((p) => p.id));
+    const changed = [...[...approved].filter((id) => !listed.has(id)).map((id) => `new:${id}`), ...[...listed].filter((id) => !approved.has(id)).map((id) => `gone:${id}`)].filter((key) => !asked.has(key));
+    changed.forEach((key) => asked.add(key));
+    if (changed.length) load();
   };
 
   const start = async (program) => {
@@ -120,15 +145,75 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const q = query.trim().toLowerCase();
     return !q || [c.studentName, c.studentCode, c.assignmentTitle, c.courseTitle, c.classroomName].some((v) => String(v || '').toLowerCase().includes(q));
   };
+  const ranCard = (run) => {
+    const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+    const [label, tone] = EXECUTION_STATES[run.state] || [run.state, 'bad'];
+    const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
+    return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '' },
+      h('div', { class: 'program-card-head' }, h('h3', {}, run.assignmentTitle || 'Chương trình'), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
+      h('dl', { class: 'program-summary' },
+        ...fact('Học sinh', run.studentName ? `${run.studentName}${run.studentCode ? ` · ${run.studentCode}` : ''}` : '—'),
+        ...fact('Lớp', run.className || '—'),
+        ...fact('Điểm lúc chạy', score),
+        ...fact('Robot', run.robotName || '—'),
+        ...fact('Duyệt lúc', when(run.approvedAt)),
+        ...fact('Kết thúc lúc', when(run.at)),
+        ...fact('Kết quả', `${label}${run.stepsDone !== null && run.stepsDone !== undefined && run.steps ? ` · ${run.stepsDone}/${run.steps.length} bước` : ''}${run.code ? ` · ${resultText(run.code)}` : ''}`)),
+      h('details', {}, h('summary', {}, run.steps ? `Xem code đã duyệt và kết quả (${run.steps.length} bước)` : 'Xem kết quả'),
+        run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
+        run.source ? [h('h4', {}, 'Mã Python đã nộp'), h('pre', { class: 'program-source' }, run.source)] : '',
+        run.detail ? h('pre', {}, run.detail) : ''),
+      run.state === 'APPROVED' || run.state === 'RUNNING' || run.state === 'CLAIMED' ? '' : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.'));
+  };
+  const SERVER_PROBLEM = { server_not_updated: 'Máy chủ chưa có dữ liệu Lab Session (chưa cập nhật)', not_authorized: 'Máy chủ không cho phép đọc Lab Session', edge_identity_rejected: 'Máy chủ không chấp nhận Edge Device', edge_identity_missing: 'Trạm chưa có Edge Device', server_unreachable: 'Không liên lạc được máy chủ' };
+  /** Everything that is not waiting to be started here: from the server's Lab Session, or else from this computer's log. */
+  function otherRuns(waitingIds) {
+    const local = new Map(runs.filter((r) => r.id).map((r) => [r.id, r]));
+    if (session?.available) return session.executions.filter((e) => !waitingIds.has(e.id)).map((e) => ({ ...sessionRun(e), detail: local.get(e.id)?.detail || null }));
+    return [...local.values()].filter((r) => !waitingIds.has(r.id)).reverse();
+  }
+  function sessionText() {
+    if (!bridge.programSession || !session) return 'Đang đọc Lab Session…';
+    if (!session.available) return `${SERVER_PROBLEM[session.reason] || session.reason}. "Đã chạy" đang lấy từ nhật ký của máy này.`;
+    const open = session.sessions.map((s) => `${s.classroomName} (đến ${new Date(s.expiresAt).toLocaleTimeString('vi-VN')})`).join(', ');
+    const note = session.stale ? ` · chưa cập nhật được: ${SERVER_PROBLEM[session.stale] || session.stale}` : '';
+    return open ? `Lab Session đang mở: ${open}${session.truncated ? ' · chỉ hiện 200 lượt mới nhất' : ''}${note}` : `Không có Lab Session đang mở. Lịch sử xem ở Execution History.${note}`;
+  }
   function paintPrograms() {
     if (disposed || execution) return;
-    const classrooms = [...new Set(programs.map((p) => p.context?.classroomName).filter(Boolean))].sort();
+    const waitingIds = new Set(programs.map((p) => p.id));
+    const others = otherRuns(waitingIds);
+    const isRan = (r) => r.state !== 'APPROVED';
+    const ran = others.filter(isRan);
+    const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...others.map((r) => r.className)].filter(Boolean))].sort();
     if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
-    classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
     const shown = programs.filter(matches);
-    countLine.textContent = programs.length ? `${shown.length}/${programs.length} chương trình đã duyệt` : '';
-    programHost.replaceChildren(listState(shown));
+    const shownOthers = (tab === 'ran' ? ran : others).filter((r) => matches({ context: { ...r, classroomName: r.className } }));
+    // repaint only when something on screen changes, and keep what the Operator had opened
+    const key = JSON.stringify([tab, query, classroomFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), shownOthers, supported, preflight, posed()]);
+    if (key === paintedKey && programHost.childElementCount) return;
+    paintedKey = key;
+    classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
+    for (const b of tabs.children) {
+      b.textContent = `${b.dataset.label} (${b.dataset.tab === 'waiting' ? programs.length : b.dataset.tab === 'ran' ? ran.length : programs.length + others.length})`;
+      b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+    }
+    runNote.textContent = sessionText();
+    countLine.textContent = programs.length && tab !== 'ran' ? `${shown.length}/${programs.length} chương trình chờ chạy` : '';
+    const waiting = tab === 'ran' ? null : listState(shown);
+    const done = tab === 'waiting' || !shownOthers.length ? null : h('div', { class: 'program-list' }, ...shownOthers.map(ranCard));
+    const nothingRan = tab === 'ran' && !shownOthers.length ? h('div', { class: 'op-empty', 'data-testid': 'program-state-none-ran' }, ran.length ? 'Không có lượt chạy khớp bộ lọc.' : 'Chưa có lượt chạy nào.') : null;
+    // "no program is waiting" is not said above a list of runs on the All tab; loading and errors still are
+    const quiet = tab === 'all' && done && waiting && !shown.length && waiting !== spinner && waiting.getAttribute('data-testid') !== 'program-state-error';
+    const next = [quiet ? null : waiting, done, nothingRan].filter(Boolean);
+    if (next.length === 1 && next[0] === spinner && spinner.parentNode === programHost) return;
+    const open = new Set([...programHost.querySelectorAll('details[open]')].map((d) => d.closest('article')?.dataset.runId || d.closest('article')?.dataset.executionId));
+    programHost.replaceChildren(...next);
+    for (const card of programHost.querySelectorAll('article')) if (open.has(card.dataset.runId || card.dataset.executionId)) card.querySelector('details').open = true;
   }
+  const tabs = h('div', { class: 'op-tabs', role: 'tablist' }, ...[['all', 'Tất cả'], ['waiting', 'Chờ chạy'], ['ran', 'Đã chạy']].map(([key, label]) =>
+    h('button', { type: 'button', role: 'tab', 'data-tab': key, 'data-label': label, onclick: () => { tab = key; paintPrograms(); } }, label)));
+  const runNote = h('div', { class: 'faint', 'data-testid': 'lab-session-note' });
   function listState(shown) {
     const empty = (key, ...kids) => h('div', { class: 'op-empty', 'data-testid': `program-state-${key}` }, ...kids);
     if (shown.length) return h('div', { class: 'program-list' }, ...shown.map(card));
@@ -136,16 +221,18 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     if (statusKnown && !state.enabled) return empty('not-configured', 'Máy này chưa được cấu hình để chạy chương trình đã duyệt. Mở Robot Setup để cấu hình.');
     if (problem) return h('div', { class: 'op-empty', role: 'alert', 'data-testid': 'program-state-error' }, h('strong', {}, problem.kind), h('p', {}, problem.text), h('p', { class: 'faint' }, `Mã: ${problem.code}`),
       h('button', { class: 'primary', disabled: loading || !state.enabled, onclick: load }, 'Thử lại'));
-    if (loading || !loadedAt) return empty('loading', 'Đang tải danh sách…');
+    if (loading || !loadedAt) return spinner;
     return empty('empty', `Chưa có chương trình nào chờ chạy (kiểm tra lúc ${new Date(loadedAt).toLocaleTimeString('vi-VN')}). Sau khi Instructor duyệt một bài nộp, bấm Tải lại danh sách.`);
   }
   function renderList() {
     if (disposed || execution) return;
+    // re-attaching the list would restart its spinner: while loading keeps showing, only the list itself is repainted
+    if (spinner.isConnected && loading) return paintPrograms();
     page.replaceChildren(
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), countLine, programHost);
+      tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), runNote, countLine, programHost);
     paintPrograms();
   }
 
@@ -169,7 +256,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
           h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
           h('h3', {}, 'Chương trình đã duyệt'), steps)),
       h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, replayButton, back, stop))));
-    mountTwinViewer(holder).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
+    mountTwinViewer(holder, undefined, { hideUntilPose: true }).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
       .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
 
     view.update = () => {
@@ -180,17 +267,20 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       replayButton.hidden = state.running === id;
       if (view.replay && state.running === id) { clearInterval(view.replayTimer); view.replay = null; replayButton.textContent = 'Phát lại'; }   // a run starting ends any playback
       if (view.replay) return finishUpdate(current);      // a playback owns the pose, the table and the source line until it is stopped
-      source.textContent = data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
+      const known = !t.sample && program.physical ? view.telemetry.lastPose : null;
+      source.textContent = known ? lastPoseLabel(known) : data.label; source.className = `twin-source ${data.live ? 'live' : ''}`;
       holder.classList.toggle('frozen', Boolean(t.sample) && !data.live);
       joints.replaceChildren(...jointRows(t.sample).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
       const running = state.running === id;
       progress.textContent = running ? progressText(t.sample, program.steps) : '';
       const step = t.sample?.phase === 'program' ? t.sample.step : null;
       [...steps.children].forEach((li, i) => li.classList.toggle('current', running && i === step));
-      if (t.sample && view.viewer) {
+      const shown = t.sample || known;
+      if (shown && view.viewer) {
         // The last reading is drawn once more after the run ends; nothing moves the model after that.
-        const pose = poseFromReadings(t.sample.measured);
-        view.viewer.setPose(pose.radians);
+        const pose = poseFromReadings(shown.measured);
+        view.viewer.setPose(pose.radians, { snap: Boolean(t.sample) && !view.live });
+        view.live = Boolean(t.sample);
         outside.textContent = pose.outside.length ? `Ngoài dải của mô hình 3D (hình vẽ bị giữ ở giới hạn): ${pose.outside.map((n) => JOINT_LABELS[n]).join(', ')}` : '';
       }
       finishUpdate(current);
@@ -237,10 +327,11 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       const next = await bridge.programTelemetry().catch(() => null);   // a telemetry problem never affects Stop
       if (next?.running === id) view.telemetry = next;
       else if (next && view.telemetry.sample) view.telemetry = { ...view.telemetry, sample: next.sample || view.telemetry.sample };
+      else if (next) view.telemetry = { ...view.telemetry, lastPose: next.lastPose };
       view.update();
     };
     view.timer = setInterval(poll, TELEMETRY_POLL_MS);
-    if (state.running !== id && bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
+    if (bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample && state.running !== id || last?.lastPose && !view.telemetry.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
     execution = view;
     view.update();
   }
@@ -274,11 +365,15 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       programs = programs.filter((p) => p.id !== state.running);   // an execution is used once: never offer Start again
       if (execution) { const last = await bridge.programTelemetry?.().catch(() => null); if (execution && last?.sample) execution.telemetry = last; }
     }
+    const ended = state.running && !next.running;
     state = next; draw();
+    if (ended) loadRuns().then(paintPrograms);
+    else if (!next.running && Date.now() - sessionAt > SESSION_POLL_MS) loadRuns().then(paintPrograms);
     if (first && !next.running) load();
   };
 
   onDispose(() => { disposed = true; closeExecution(); });
   renderList();
+  loadRuns().then(paintPrograms);
   every(refresh, 500);
 }

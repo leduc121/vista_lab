@@ -8,6 +8,7 @@ const { promisify } = require('node:util');
 const { Readable } = require('node:stream');
 const { createClient } = require('./api');
 const { secureStorageAvailable: storageAvailable } = require('./session-security');
+const { RememberedSession } = require('./remembered-session');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { VlaDemo } = require('./vla-demo');
@@ -19,9 +20,10 @@ const { assertMayConnect, connectivityFacts } = require('./iot-policy');
 const { PolicyActionRecorder } = require('./policy-action-recorder');
 const { LeLabService } = require('./lelab-service');
 const { RobotControlStation } = require('./lelab-station');
-const { loadPairConfig } = require('./lelab-policy');
+const { loadPairConfig, pinCalibration } = require('./lelab-policy');
 const onboarding = require('./so101-onboarding');
 const { OperatorAuth } = require('./operator-auth');
+const { poseStore } = require('./pose-store');
 const { StationApi } = require('./station-api');
 const { StationBinding } = require('./station-binding');
 const { registerRobotSetup, stationBusyReason } = require('./robot-setup');
@@ -87,6 +89,9 @@ const loadConfig = () => {
 let config;
 let client;
 let mainWindow;
+// Chromium only picks a keyring on desktops it recognises (not Hyprland, Sway, …): ask for the Secret Service there. Without one it stays
+// "basic_text", which this app refuses to use. KDE keeps its own detection (kwallet).
+if (process.platform === 'linux' && !app.commandLine.hasSwitch('password-store') && !/kde/i.test(process.env.XDG_CURRENT_DESKTOP || '')) app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 const assignmentDeepLinks = createAssignmentDeepLinkQueue((assignmentId) => {
@@ -499,17 +504,29 @@ app.whenReady().then(() => {
   registerHandle('vla:cancel', async () => { await requireOperator(); return vla.cancel(); });
   app.on('before-quit', () => vla.cancel());
   // Operator mode (independent of the Student session): `robot.control` verified by the Education API; see operator-auth.js.
+  const remembered = new RememberedSession({ file: path.join(app.getPath('userData'), 'operator-session.enc'), safeStorage, available: secureStorageAvailable, getConfig: () => config });
   const operatorAuth = new OperatorAuth({
     getConfig: () => config,
+    onSession: (session) => remembered.update(session),
+    onRefreshRejected: () => remembered.clear(),
     getOrganizationId: () => { try { return loadStationPair().operatorOrganizationId; } catch { return null; } },
     getAllowedRoles: () => { try { return loadStationPair().operatorRoleCodes || undefined; } catch { return undefined; } },
     log: stationLog,
-    onRevoked: () => { try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {}); }
+    onRevoked: (reason) => {
+      if (['token_rejected', 'missing_robot_control', 'role_not_operator'].includes(reason)) remembered.clear();   // access was withdrawn
+      try { robotStation.disarmHardware(); } catch { /* not started */ } void robotStation._stopMotion?.().catch(() => {});
+    }
   });
   robotStation = new RobotControlStation({
     operatorValid: () => operatorAuth.isAuthorized(), operatorStatus: () => operatorAuth.status(),
     staticDir: path.join(__dirname, 'third_party', 'lelab-frontend', 'dist'),
     calibrationBackupDir: path.join(app.getPath('userData'), 'calibration-backups'),
+    // The LeLab buttons are the operator's explicit start (nothing starts by opening a page): a signed-in Operator needs no second permission step.
+    requireArming: false,
+    calibrationProfile: {
+      files: () => [pairConfigPath, path.join(app.getPath('userData'), 'commissioning.json')],
+      pin: ({ role, name }) => pinCalibration({ pairFile: pairConfigPath, executionFile: path.join(app.getPath('userData'), 'execution.json'), role, name })
+    },
     service: new LeLabService({ python: lelabPython, guardDir: guardDirRun, // an external Python cannot read inside app.asar: guardDirRun points at app.asar.unpacked
       logPath: path.join(app.getPath('userData'), 'logs', 'lelab-service.log') }),
     loadPair: loadStationPair, log: stationLog,
@@ -576,12 +593,49 @@ app.whenReady().then(() => {
   registerHandle('operator:login', async (credentials) => {
     // an Operator never inherits (or leaves behind) a Student session
     try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
-    const result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+    setupApi?.logout();
+    remembered.clear(); remembered.enabled = credentials?.remember === true;
+    let result;
+    try {
+      result = await operatorAuth.login({ email: credentials?.email, password: credentials?.password });
+      // the same verified session also serves Robot Setup, so nobody types a password twice
+      try { await setupApi.adopt({ ...operatorAuth.handover(), permissions: operatorAuth.permissions }); } catch { /* Robot Setup asks the server again when it is opened */ }
+    } catch (error) {
+      // A station that is not bound, or is bound to another school, is not a reason to refuse the sign-in: staff with robot.control continue to
+      // Robot Setup (students and other roles were already refused above). Operator functions stay locked until the station matches the account.
+      if (!/operator_access_denied:(organization_not_configured|wrong_organization_or_inactive)/.test(error.message)) { remembered.clear(); throw error; }
+      try { await setupApi.login({ email: credentials?.email, password: credentials?.password }); } catch (refused) { remembered.clear(); throw refused; }
+      remembered.update(setupApi.handover());
+      return { ...operatorAuth.status(), setupRequired: true };
+    }
     // Import torch/LeLab while the Operator is still walking to the Station page. Starting the service opens no serial port and grants no motor permission.
     if (operatorAuth.isAuthorized()) robotStation.start().catch(() => { /* the Station page shows the state and Start retries */ });
     return result;
   });
-  registerHandle('operator:logout', async () => { const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  // Start-up with "Duy trì đăng nhập": fresh tokens, then the same school, role, robot.control and (in the renderer) Binding checks as a sign-in.
+  registerHandle('operator:restore', async () => {
+    if (operatorAuth.isAuthorized()) return { restored: true };
+    const startedAt = Date.now(); let authorizedFrom = null;
+    const timed = (outcome, result) => { stationLog({ event: 'session_restore_timing', outcome, keyringMs: remembered.timing?.keyringMs ?? null, refreshMs: remembered.timing?.refreshMs ?? null, authorizationMs: authorizedFrom ? Date.now() - authorizedFrom : null, totalMs: Date.now() - startedAt }); return result; };
+    let session;
+    try { session = await remembered.restore(); } catch (error) { return timed(error.message, { restored: false, error: error.message }); }
+    if (!session) return { restored: false };
+    authorizedFrom = Date.now();
+    try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;
+    try {
+      await operatorAuth.adopt(session);
+    } catch (error) {
+      if (/organization_not_configured|wrong_organization_or_inactive/.test(error.message)) {
+        try { await setupApi.adopt({ ...session, permissions: operatorAuth.permissions }); return timed('setup_required', { restored: true, setupRequired: true }); }
+        catch (refused) { if (refused.message === 'setup_access_denied') remembered.clear(); return timed(refused.message, { restored: false, error: refused.message }); }
+      }
+      return timed(error.message, { restored: false, error: error.message });
+    }
+    try { await setupApi.adopt({ ...operatorAuth.handover(), permissions: operatorAuth.permissions }); } catch { /* Robot Setup asks the server again when it is opened */ }
+    return timed('restored', { restored: true });
+  });
+  registerHandle('app:quit', () => app.quit());   // closing is not signing out: a remembered session stays
+  registerHandle('operator:logout', async () => { remembered.clear(); setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('operator:models', async () => { await operatorAuth.assertAuthorized(); return operatorAuth.getModelCatalogue(); });
   registerHandle('lelab:start', async (confirmed) => {
@@ -621,13 +675,30 @@ app.whenReady().then(() => {
     busyReason: stationBusyReason({ programStatus: () => programs?.status(), arbiterOwner: () => robotStation.arbiter.owner, edgeBusy: () => robotStation.edgeBusy() }) });
   const recovery = binding.recover();
   if (recovery.error) stationLog({ event: 'setup_recovery_failed', reason: recovery.error });
-  const loadPrograms = () => programExecutionFromEnvironment(process.env, { arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
+  const poses = poseStore({ file: path.join(app.getPath('userData'), 'last-pose.json'),
+    commissioningFile: () => { try { const e = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); return e.commissioning || null; } catch { return null; } } });
+  const loadPrograms = () => programExecutionFromEnvironment(process.env, { poses, arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
     allows: (robotId) => binding.allows(robotId),
     log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
   programs = loadPrograms();
   const edgeHome = (process.env.NODE_ENV === 'test' && process.env.VISTA_SETUP_TEST_EDGE_HOME) || app.getPath('home');
   simWorker = new SimWorker({ ...installedPaths(edgeHome), log: stationLog,
     identity: () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')).identity; } catch { return null; } } });
+  // One sign-in for Robot Setup and the dashboard. Tokens stay in the main process; each side re-checks school, role and robot.control itself.
+  registerHandle('setup:resume-session', async () => {
+    const session = operatorAuth.handover();
+    if (!session) return setupApi.status();
+    try { return await setupApi.adopt(session); } catch { return setupApi.status(); }
+  });
+  registerHandle('setup:open-dashboard', async () => {
+    const session = operatorAuth.isAuthorized() ? null : setupApi.handover();   // an Operator session that is still valid is left running
+    if (session) {
+      try { await client.logout?.(); } catch { /* none */ } clearPersistedSession(); activeDraftOwner = null;   // same rule as an Operator sign-in
+      try { await operatorAuth.adopt(session); } catch (error) { stationLog({ event: 'operator_handover_refused', reason: error.message }); }
+    }
+    if (!operatorAuth.isAuthorized()) setupApi.logout();   // no access to this station: nothing stays signed in behind the sign-in screen
+    return operatorAuth.status();
+  });
   registerRobotSetup({ register: registerHandle, binding, api: setupApi, worker: simWorker,
     beforeSwitch: async () => { simWorker.stop(); detachLeLabView(); robotStation.disarmHardware(); await robotStation.stop().catch(() => {}); },
     // the station reads the new files at once; an Operator authorised for the previous school does not carry over
@@ -638,10 +709,11 @@ app.whenReady().then(() => {
     await operatorAuth.assertAuthorized();
     const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
     try {
-      const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-1000);
-      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"'));   // other events never push runs out
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
+  registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return binding.labSession(operatorAuth.handover()?.token); });
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   // SEC-1 (F-A): Operator school == pinned Station school == Edge Identity school (asked of the backend) == bound Robot Resource; else nothing is listed, checked or started
   // (called right AFTER the Operator gate, which has just re-verified the Operator against the Education API)
@@ -835,6 +907,7 @@ app.whenReady().then(() => {
   mainWindow = new BrowserWindow({
     width: 1320, height: 860, minWidth: 980, minHeight: 680,
     title: windowTitle(buildInfo),
+    backgroundColor: '#0c1011',   // same as the page: no white flash while it loads
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true

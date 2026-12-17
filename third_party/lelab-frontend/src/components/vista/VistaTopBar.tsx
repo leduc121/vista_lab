@@ -20,7 +20,7 @@ const VistaTopBar: React.FC = () => {
         <div className="flex items-center gap-4 text-xs text-gray-300">
           <span className="flex items-center gap-1.5"><i className={`h-2 w-2 rounded-full ${dot(!!s?.leader?.present)}`} />Leader {s?.leader ? `${s.leader.serial} · ${s.leader.device ?? "not connected"}` : "—"}</span>
           <span className="flex items-center gap-1.5"><i className={`h-2 w-2 rounded-full ${dot(!!s?.follower?.present)}`} />Follower {s?.follower ? `${s.follower.serial} · ${s.follower.device ?? "not connected"}` : "—"}</span>
-          <span className="flex items-center gap-1.5"><i className={`h-2 w-2 rounded-full ${dot(!!s?.armed)}`} />{s?.armed ? "Motor permission: GRANTED (one-time)" : "Motor permission: not granted"}</span>
+          <span className="flex items-center gap-1.5"><i className={`h-2 w-2 rounded-full ${dot(!!s?.armed)}`} />{s?.armed ? "Operator: signed in" : "Operator: not signed in"}</span>
           <Link to="/licenses" className="text-gray-400 hover:text-white underline">About</Link>
         </div>
       </div>

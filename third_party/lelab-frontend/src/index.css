@@ -101,3 +101,6 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* VISTA: calmer spinners, same pace as the Desktop loader */
+.animate-spin { animation-duration: 2s; }

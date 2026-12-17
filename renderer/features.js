@@ -1,3 +1,4 @@
+import { loading } from './loader.js';
 import * as Blockly from 'blockly';
 import { canSubmitPythonJob, jobToRestore, pythonJobRequest, restorePythonSource, withClassContext, robotRunLines } from './python-assignment-model.mjs';
 import { mountCodeEditor } from './python-highlight.mjs';
@@ -147,7 +148,8 @@ window.addEventListener('vista:student-authenticated', () => {
 function showLoading(title, detail = 'Đang tải dữ liệu được giao…') {
   const sheet = document.querySelector('.work-sheet');
   if (!sheet) return null;
-  sheet.innerHTML = `<div class="sheet-container"><h1>${escapeHtml(title)}</h1><p class="faint feature-loading">${escapeHtml(detail)}</p></div>`;
+  sheet.innerHTML = `<div class="sheet-container"><h1>${escapeHtml(title)}</h1></div>`;
+  sheet.firstElementChild.append(loading(detail));
   return sheet;
 }
 

@@ -141,15 +141,14 @@ function validateTeleopRequest(body, pair, deps = {}) {
   return { leader: { serial: pair.leader.usbSerial, device: leaderDev, calibration: leaderCal }, follower: { serial: pair.follower.usbSerial, device: followerDev, calibration: followerCal } };
 }
 
-/** Calibration may only target a side whose port matches the configured serial; configs are NOT pinned (a calibration produces a new file) but the
- *  baseline names are refused so the working calibration can never be overwritten from the embedded UI. */
+/** Calibration may only target a side whose port matches the configured serial. Pressing Start Calibration is the operator's decision to replace
+ *  that arm's calibration: an existing file is not a reason to refuse (it is backed up first, see backupCalibrationFiles). */
 function validateCalibrationRequest(body, pair, deps = {}) {
   const realpath = deps.realpath || fs.realpathSync;
   const holders = deps.portHolders || (() => []);
   if (!body || typeof body !== 'object' || !['robot', 'teleop'].includes(body.device_type) || typeof body.port !== 'string' || typeof body.config_file !== 'string') throw new Error('body_invalid');
   const side = body.device_type === 'teleop' ? pair.leader : pair.follower;
   const name = body.config_file.endsWith('.json') ? body.config_file : `${body.config_file}.json`;
-  if (side.acceptedConfigNames.includes(name)) throw new Error('refusing_to_overwrite_working_calibration');
   if (!/^[A-Za-z0-9_.-]{3,96}$/.test(name)) throw new Error('config_name_invalid');
   let expected, actual;
   try { expected = realpath(byIdPath(side.usbSerial, deps)); actual = realpath(body.port); } catch { throw new Error('port_or_device_not_present'); }
@@ -164,7 +163,7 @@ function validateCalibrationRequest(body, pair, deps = {}) {
  * (flag 'wx', never overwrites a prior backup or any source file), records SHA-256, timestamp, role and USB serial in manifest.json, and verifies
  * every copy by re-hashing. Any failure throws -> the caller refuses Start Calibration. Never restores anything; never touches EEPROM.
  */
-function backupCalibrationFiles({ role, side, newConfig, backupRoot, now = () => new Date(), fsImpl = fs }) {
+function backupCalibrationFiles({ role, side, newConfig, backupRoot, extraFiles = [], now = () => new Date(), fsImpl = fs }) {
   if (!backupRoot || !path.isAbsolute(backupRoot)) throw new Error('calibration_backup_dir_missing');
   const stamp = now().toISOString().replace(/[:.]/g, '-');
   const dir = path.join(backupRoot, `${stamp}_${role}_${side.usbSerial}`);
@@ -175,7 +174,7 @@ function backupCalibrationFiles({ role, side, newConfig, backupRoot, now = () =>
     for (const name of names) {
       const src = path.join(side.calibrationDir, name);
       let data;
-      try { data = fsImpl.readFileSync(src); } catch (e) { if (e.code === 'ENOENT' && name === newConfig) continue; throw e; } // a new name has nothing to back up
+      try { data = fsImpl.readFileSync(src); } catch (e) { if (e.code === 'ENOENT') continue; throw e; } // nothing there yet: nothing to back up
       const sha = crypto.createHash('sha256').update(data).digest('hex');
       const dest = path.join(dir, name);
       fsImpl.writeFileSync(dest, data, { flag: 'wx', mode: 0o600 });
@@ -183,10 +182,43 @@ function backupCalibrationFiles({ role, side, newConfig, backupRoot, now = () =>
       if (back !== sha) throw new Error('backup_verify_failed');
       files.push({ name, source: src, sha256: sha, workingBaseline: side.acceptedConfigNames.includes(name) });
     }
-    if (!files.some((f) => f.workingBaseline)) throw new Error('no_working_calibration_to_back_up');
+    for (const src of extraFiles) {                       // the profile files a successful calibration rewrites
+      let data;
+      try { data = fsImpl.readFileSync(src); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      fsImpl.writeFileSync(path.join(dir, `profile_${path.basename(src)}`), data, { flag: 'wx', mode: 0o600 });
+    }
     fsImpl.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ schema: 'vista.calibration.backup.v1', createdAt: now().toISOString(), role, usbSerial: side.usbSerial, newConfig, files }, null, 2), { flag: 'wx', mode: 0o600 });
     return { dir, files };
   } catch (e) { throw new Error(`calibration_backup_failed:${e.message}`); }
+}
+
+/**
+ * After a successful calibration, point the station profile at the new file: the pair's accepted name and SHA-256, the commissioning record of the
+ * follower (what Robot Setup and physical execution check), and the saved binding profile that was identical to the active pair.
+ */
+function pinCalibration({ pairFile, executionFile, role, name }) {
+  const read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+  const write = (file, data) => { const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`; fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: 'wx' }); fs.renameSync(tmp, file); };
+  const before = read(pairFile);
+  if (before === null) return { pinned: false, reason: 'pair_not_configured' };   // first run: onboarding finalizes the pair
+  const pair = JSON.parse(before), side = pair[role];
+  const file = path.join(side.calibrationDir, name);
+  const check = require('./so101-onboarding').readCalibrationFile(file);
+  if (!check.ok) throw new Error(`calibration_${check.error}`);
+  side.acceptedConfigNames = [name.replace(/\.json$/, '')];
+  side.calibrationSha256 = check.sha256;
+  parsePairConfig(pair);
+  write(pairFile, pair);
+  const profiles = path.join(path.dirname(pairFile), 'profiles');
+  let names = []; try { names = fs.readdirSync(profiles); } catch { /* none saved */ }
+  for (const profile of names) { const copy = path.join(profiles, profile, path.basename(pairFile)); if (read(copy) === before) write(copy, pair); }
+  if (role === 'follower' && executionFile) {
+    const execution = JSON.parse(read(executionFile) || 'null');
+    const recordFile = execution?.commissioning || execution?.commissioningRecord;
+    const record = recordFile ? JSON.parse(read(recordFile) || 'null') : null;
+    if (record && record.followerSerial === side.usbSerial) write(recordFile, { ...record, calibrationFile: file, calibrationSha256: check.sha256 });
+  }
+  return { pinned: true, file, sha256: check.sha256 };
 }
 
 // ---- exclusive hardware ownership ---------------------------------------------------------------------------------------------------------------
@@ -221,4 +253,4 @@ function procPortHolders(device, procRoot = '/proc') {
   return holders;
 }
 
-module.exports = { classifyRequest, parsePairConfig, loadPairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath, backupCalibrationFiles };
+module.exports = { classifyRequest, parsePairConfig, loadPairConfig, validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath, backupCalibrationFiles, pinCalibration };

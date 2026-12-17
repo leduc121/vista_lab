@@ -342,6 +342,25 @@ test('a failed apply after a withdrawn device is retried safely: the station is 
   assert.equal((await run(r, quiet)).outcome.state, 'success');
 });
 
+test('re-enrolment of the SAME robot after its Edge Device was withdrawn: the new identity replaces it, calibration and every other file of the pair stay', async (t) => {
+  const r = rig(t);
+  const robotId = r.binding.current().binding.robotId, organizationId = r.binding.current().binding.organizationId;
+  r.backend.devices.get(f.DEVICE_OLD).status = 'revoked';
+  await login(r, 'admin-both@example.test');
+  const made = await r.api.registerDevice(organizationId, { name: 'Re-enrol', robotId });
+  const pinned = () => { const c = r.binding.current().calibration; return [c.ok, c.sha256 || null]; };
+  const before = pinned();
+  r.auto.start({ organizationId, robotId, enrollmentCode: made.enrollmentCode });
+  const done = await finish(r.auto);
+  assert.equal(done.outcome.state, 'success', JSON.stringify(done.outcome));
+  const now = r.binding.current().binding;
+  assert.deepEqual([now.robotId, now.organizationId, now.deviceId === f.DEVICE_OLD], [robotId, organizationId, false]);
+  assert.deepEqual(pinned(), before);
+  assert.equal(r.backend.devices.get(f.DEVICE_OLD).status, 'revoked');
+  assert.equal((await r.auto.station()).state, 'valid');
+  assert.equal((await r.auto.prepare()).resources.find((x) => x.robotId === robotId).registered, true);
+});
+
 test('the new station operations have no motor, serial-port, shell or file-delete access', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'robot-setup-auto.js'), 'utf8');
   assert.match(source, /async unbind/);

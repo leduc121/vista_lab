@@ -63,12 +63,34 @@ class StationApi {
     if (typeof data?.access_token !== 'string') throw new Error('setup_login_denied');
     const expiresAt = Number.isFinite(data.expires_at) ? data.expires_at * 1000 : this.now() + (Number(data.expires_in) || 0) * 1000;
     const permissions = await this._request(`${this.base()}/me/permissions`, { token: data.access_token });
-    const organizations = (Array.isArray(permissions?.memberships) ? permissions.memberships : [])
+    const organizations = this._organizations(permissions);
+    if (!organizations.length) throw new Error('setup_access_denied');
+    this.session = { token: data.access_token, refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null, expiresAt, email, organizations };
+    return this.status();
+  }
+
+  /** Continue an Operator session that is already verified: same school and permission filter as a password sign-in, asked from the server again. Memory only. */
+  async adopt({ token, refreshToken = null, expiresAt, email = null, permissions: justAsked = null } = {}) {
+    if (!token || !(expiresAt > this.now())) throw new Error('setup_sign_in_required');
+    // `justAsked`: the server's answer for this very token a moment ago (main process only, never from the renderer)
+    const permissions = justAsked || await this._request(`${this.base()}/me/permissions`, { token });
+    const organizations = this._organizations(permissions);
+    if (!organizations.length) throw new Error('setup_access_denied');
+    this.session = { token, refreshToken, expiresAt, email, organizations };
+    return this.status();
+  }
+
+  /** The signed-in session, for the main process only (never sent over IPC): it becomes the Operator session when the dashboard opens. */
+  handover() {
+    if (!this.status().signedIn) return null;
+    const { token, refreshToken, expiresAt, email } = this.session;
+    return { token, refreshToken, expiresAt, email };
+  }
+
+  _organizations(permissions) {
+    return (Array.isArray(permissions?.memberships) ? permissions.memberships : [])
       .filter((m) => m?.status === 'active' && STAFF_ROLES.includes(m.roleCode) && m.permissionCodes?.includes('robot.control'))
       .map((m) => ({ organizationId: m.organizationId, roleCode: m.roleCode, canManageDevices: m.permissionCodes.includes(MANAGE) }));
-    if (!organizations.length) throw new Error('setup_access_denied');
-    this.session = { token: data.access_token, expiresAt, email, organizations };
-    return this.status();
   }
 
   logout() { this.session = null; return this.status(); }
@@ -99,15 +121,19 @@ class StationApi {
   async resources(organizationId) {
     this.requireSchool(organizationId);
     const id = encodeURIComponent(organizationId);
-    try {
+    // The school list is a School Administrator route: asking it as an Instructor is always refused, so it is not asked. The server decides either way.
+    if (this.session.organizations.some((o) => o.organizationId === organizationId && o.roleCode === 'school_admin')) try {
       const robots = await this._user(`/education-admin/organizations/${id}/robots`);
       return robots.map((r) => ({ robotId: r.id, name: r.name, serialNo: r.serialNo, schoolName: r.school?.name || null, ownership: r.ownership,
         entitled: USABLE_OWNERSHIP.includes(r.ownership), adminState: r.adminState, usage: r.usage }));
     } catch (error) { if (![403, 404].includes(error.status)) throw error; }
     const classrooms = (await this._user('/me/teaching-classrooms')).filter((c) => c.organization_id === organizationId);
     const found = new Map();
-    for (const classroom of classrooms) {
-      for (const r of await this._user(`/classrooms/${encodeURIComponent(classroom.id)}/lab-robots`)) {
+    // the classrooms are independent reads: a few at a time instead of one after another, merged in the classroom order
+    const listed = [];
+    for (let i = 0; i < classrooms.length; i += 6) listed.push(...await Promise.all(classrooms.slice(i, i + 6).map((c) => this._user(`/classrooms/${encodeURIComponent(c.id)}/lab-robots`))));
+    for (const [index, classroom] of classrooms.entries()) {
+      for (const r of listed[index]) {
         const previous = found.get(r.robotId);
         found.set(r.robotId, { robotId: r.robotId, name: r.name, serialNo: r.serialNo, schoolName: classroom.organization_name || null, ownership: null,
           entitled: Boolean(r.entitled), adminState: r.operationalStatus === 'available' || !r.operationalStatus ? 'available' : r.operationalStatus,
@@ -171,7 +197,9 @@ class StationApi {
         cache.set(cacheKey, { token: accessToken, expiresAt: this.now() + Math.max(0, (Number(issued.expiresIn) || 0) - 60) * 1000 });
         device = await this._request(`${base}/devices/me`, { token: accessToken });
       }
-      return { state: 'active', device, pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
+      return { state: 'active', device,
+        labSession: (operatorToken) => this._request(`${base}/devices/me/robot-executions/lab-session`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
+        pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
     } catch (error) {
       this.deviceTokens?.delete(cacheKey);
       if (error.status === 401) return { state: 'inactive' };

@@ -4,6 +4,8 @@
  * Opening this screen never touches a motor: the service only serves the UI. Motors move only after the operator presses LeLab's own Start
  * button AND the request passes pair validation (serials, calibration hashes, no other process on the ports) AND the arbiter grants the lease.
  */
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('node:http');
 const { LeLabGateway } = require('./lelab-gateway');
 const { validateTeleopRequest, validateCalibrationRequest, HardwareArbiter, OWNERS, procPortHolders, byIdPath, backupCalibrationFiles } = require('./lelab-policy');
@@ -19,10 +21,13 @@ function backendJson(target, method, path, timeoutMs = 2000) {
   });
 }
 
+const fileStamp = (file) => { try { const s = fs.statSync(file); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return null; } };
+
 class RobotControlStation {
-  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null, calibrationBackupDir = null, backupCalibration = backupCalibrationFiles, operatorValid = () => false, operatorStatus = () => null }) {
+  constructor({ service, loadPair, edgeBusy = async () => null, arbiter = new HardwareArbiter(), portHolders = procPortHolders, call = backendJson, pollMs = 1000, guardMs = 500, log = () => {}, deviceDeps = {}, requireArming = true, armMs = 60000, now = () => Date.now(), staticDir = null, calibrationBackupDir = null, backupCalibration = backupCalibrationFiles, calibrationProfile = null, operatorValid = () => false, operatorStatus = () => null }) {
     this.operatorValid = operatorValid; this.operatorStatus = operatorStatus;
     this.calibrationBackupDir = calibrationBackupDir; this.backupCalibration = backupCalibration;
+    this.calibrationProfile = calibrationProfile; this.pendingCalibration = null; this.lastCalibration = null;
     this.staticDir = staticDir;
     this.requireArming = requireArming; this.armMs = armMs; this.now = now; this.armedUntil = 0;
     this.deviceDeps = deviceDeps; this.guardMs = guardMs; this.guardTimer = null; this.alarms = [];
@@ -37,12 +42,12 @@ class RobotControlStation {
     const owner = this.arbiter.snapshot();
     return { integration: 'EMBEDDED_LOCAL_SERVICE', source: 'Hugging Face LeLab v0.1.0 (Apache-2.0, commit 9b5afae), unmodified', service: this.service.status(), alarms: this.alarms.slice(-5), gatewayReady: Boolean(this.gateway?.port),
       pair, pairError: this.pairError, armed: this.isArmed(), operator: this.operatorStatus(), armedUntil: this.armedUntil || null, hardware: owner, mode: owner.owner === OWNERS.NONE ? (this.service.state === 'RUNNING' ? 'IDLE (no motor owner)' : 'DISCONNECTED') : owner.owner,
-      lastRefusal: this.lastRefusal, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
+      lastRefusal: this.lastRefusal, lastCalibration: this.lastCalibration, cameras: 'NOT CONNECTED unless a camera is listed by LeLab' };
   }
 
   /** Read-only facts for the forked UI (served at /__vista/state). Role -> USB serial -> current ttyACM is resolved through /dev/serial/by-id; nothing opens a port. */
   vistaState() {
-    const st = this.status(); const realpath = this.deviceDeps.realpath || require('node:fs').realpathSync;
+    const st = this.status(); const realpath = this.deviceDeps.realpath || fs.realpathSync;
     const side = (s) => { if (!s) return null; let device = null; try { device = realpath(byIdPath(s.usbSerial, this.deviceDeps)); } catch { /* unplugged */ } return { serial: s.usbSerial, device, present: Boolean(device), acceptedConfigNames: s.acceptedConfigNames }; };
     return { armed: st.armed, armedUntil: st.armedUntil, mode: st.mode, hardware: st.hardware, deleteAllowed: false, lastRefusal: st.lastRefusal,
       leader: side(this.pair?.leader), follower: side(this.pair?.follower), pairError: st.pairError };
@@ -128,13 +133,19 @@ class RobotControlStation {
     if (!this.isArmed()) return refuse('operator_arming_required');
     let pair;
     try { pair = this.pair || this.loadPair(); this.pair = pair; } catch (e) { return refuse(e.message); }
+    if (gate === 'calibration' && this.arbiter.owner === OWNERS.LELAB_CALIBRATION) return refuse('calibration_already_active');
     const reason = await this.edgeBusy();
     if (reason) return refuse(`edge_runtime_busy:${reason}`);
     try {
       const facts = gate === 'teleoperation' ? validateTeleopRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders }) : validateCalibrationRequest(body, pair, { ...this.deviceDeps, portHolders: this.portHolders });
       if (gate === 'calibration') {
         const side = body.device_type === 'teleop' ? pair.leader : pair.follower;
-        facts.backup = this.backupCalibration({ role: body.device_type === 'teleop' ? 'leader' : 'follower', side, newConfig: facts.newConfig, backupRoot: this.calibrationBackupDir });
+        const role = body.device_type === 'teleop' ? 'leader' : 'follower';
+        const profile = this.calibrationProfile;
+        facts.backup = this.backupCalibration({ role, side, newConfig: facts.newConfig, backupRoot: this.calibrationBackupDir, extraFiles: profile ? profile.files() : [] });
+        const file = path.join(side.calibrationDir, facts.newConfig);
+        this.pendingCalibration = { role, name: facts.newConfig, file, before: fileStamp(file), backupDir: facts.backup?.dir || null };
+        this.lastCalibration = null;
       }
       this.arbiter.acquire(gate === 'teleoperation' ? OWNERS.LELAB_TELEOP : OWNERS.LELAB_CALIBRATION, gate);
       this.armedUntil = 0; // one-shot
@@ -143,8 +154,24 @@ class RobotControlStation {
       this._startMonitor();
     } catch (e) { return refuse(e.message); }
   }
-  _settled(gate, ok) { if (!ok) this._releaseLeLab(); }
-  _releaseLeLab() { if (this.arbiter.owner === OWNERS.LELAB_TELEOP || this.arbiter.owner === OWNERS.LELAB_CALIBRATION) this.armedUntil = 0; /* a session that ends revokes any permission */ this.arbiter.release(OWNERS.LELAB_TELEOP); this.arbiter.release(OWNERS.LELAB_CALIBRATION); if (this.timer) { clearInterval(this.timer); this.timer = null; } }
+  _settled(gate, ok) { if (!ok) { if (gate === 'calibration') this.pendingCalibration = null; this._releaseLeLab(); } }
+
+  /** LeLab writes the file only when a calibration succeeds (a cancel also reports "completed"), so a changed file is the proof of success. */
+  _finishCalibration(error = null) {
+    const pending = this.pendingCalibration;
+    if (!pending) return;
+    this.pendingCalibration = null;
+    const result = { at: new Date().toISOString(), role: pending.role, name: pending.name, backupDir: pending.backupDir };
+    const after = fileStamp(pending.file);
+    if (!after || after === pending.before) Object.assign(result, { ok: false, reason: error || 'calibration_not_saved' });
+    else {
+      try { Object.assign(result, { ok: true }, this.calibrationProfile ? this.calibrationProfile.pin(pending) : {}); this.pair = null; }
+      catch (e) { Object.assign(result, { ok: false, reason: `profile_update_failed:${e.message}` }); }
+    }
+    this.lastCalibration = result;
+    this.log({ event: result.ok ? 'calibration_saved' : 'calibration_failed', ...result });
+  }
+  _releaseLeLab(error = null) { if (this.arbiter.owner === OWNERS.LELAB_CALIBRATION) this._finishCalibration(error); if (this.arbiter.owner === OWNERS.LELAB_TELEOP || this.arbiter.owner === OWNERS.LELAB_CALIBRATION) this.armedUntil = 0; /* a session that ends revokes any permission */ this.arbiter.release(OWNERS.LELAB_TELEOP); this.arbiter.release(OWNERS.LELAB_CALIBRATION); if (this.timer) { clearInterval(this.timer); this.timer = null; } }
   _startMonitor() {
     if (this.timer) return;
     let grace = 3; // the start request may still be in flight; give LeLab a few polls to report "active"
@@ -156,7 +183,7 @@ class RobotControlStation {
       if (!path) return this._releaseLeLab();
       const r = await this.call(port, 'GET', path);
       const active = owner === OWNERS.LELAB_TELEOP ? r?.json?.teleoperation_active : r?.json?.calibration_active;
-      if (r && active === false) { if (grace > 0) { grace -= 1; return; } this._releaseLeLab(); this.log({ event: 'lease_released', owner }); }
+      if (r && active === false) { if (grace > 0) { grace -= 1; return; } this._releaseLeLab(r.json.error || null); this.log({ event: 'lease_released', owner }); }
       else if (active === true) grace = 0;
     }, this.pollMs);
     this.timer.unref?.();
