@@ -192,3 +192,20 @@ test('calibration: 4 points can already be saved, a 28 mm height spread is shown
   assert.equal(ui.calls.point, 4);
   ui.dispose();
 });
+
+test('Run in simulation plays the whole trajectory on the Digital Twin by itself, phase by phase, to the last waypoint', async () => {
+  globalThis.__twinPoses = [];
+  const phases = ['start', 'approach', 'descend', 'grasp', 'lift', 'transfer', 'lower', 'release', 'retreat', 'return'];
+  const trajectory = phases.flatMap((phase, i) => [0, 1].map((k) => ({ t: (i * 2 + k) * 0.05, joints: [i, i * 2, -i, k, 0], gripper: 10 + i, phase })));
+  const ui = await mount({ plan: { planId: 'plan-sim', trajectory, physicalBlockers: [], detections: [], summary: { durationSeconds: 1 } } });
+  typeOf(ui.window, ui.$('ai-prompt'), 'Pick up the halogen bulb and place it in the egg tray.');
+  click(ui.window, ui.$('ai-run-button'));
+  const note = () => [...ui.host.querySelectorAll('.ai-twin-note')].map((n) => n.textContent).join(' ');
+  for (let i = 0; i < 60 && !/hết/.test(note()); i += 1) await wait(100);
+  assert.match(note(), /hết/, 'the Twin must reach the end of the trajectory without any further click');
+  assert.equal(ui.calls.start.length, 0, 'a simulation never starts the robot');
+  const shown = globalThis.__twinPoses.filter((p) => p.length);
+  assert.deepEqual(shown.at(-1).slice(0, 4), [9, 18, -9, 1], 'the last pose shown is the last waypoint');
+  assert.ok(shown.length >= 5, 'the Twin is shown moving through the plan, not just its end');
+  ui.dispose();
+});

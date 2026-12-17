@@ -106,6 +106,10 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('[data-testid="ai-task-preview"] h3') || document.querySelector('[data-testid="ai-error"]').textContent, { timeout: 10 * 60000 });
       const result = { ms: Date.now() - began, error: await text('ai-error'), preview: await page.$eval(q('ai-task-preview'), (el) => el.innerText.split('\n').slice(0, 24).join(' | ')) };
       await sleep(3500);   // let the twin play into the motion before the picture
+      if (!result.error && /CÓ KẾ HOẠCH/.test(result.preview)) {   // a plan with a trajectory (a refused plan has nothing to play): the real Digital Twin must play the plan to its end on its own, with no further click
+        await page.waitForFunction(() => [...document.querySelectorAll('.ai-twin-note')].some((n) => /hết/.test(n.textContent)), { timeout: 120000 });
+        result.twinPlayedToEnd = true;
+      }
       if (shot) { await page.$eval(q('ai-task-preview'), (el) => el.closest('.op-tile').scrollIntoView()); await page.screenshot({ path: path.join(out, shot) }); }
       if (!result.error) {
         // Run in real mode on a sample observation must plan, explain why it cannot run the robot, and start nothing
@@ -122,7 +126,7 @@ async function main() {
 
     await choose('hybrid', 'table', 'Move the red block into the tray.');
     let r = await plan('ai-hybrid.png');
-    assert.equal(r.error, ''); assert.match(r.preview, /CÓ KẾ HOẠCH/); assert.ok(await page.$(`${q('ai-twin')} canvas`), 'no twin');
+    assert.equal(r.error, ''); assert.equal(r.twinPlayedToEnd, true, 'the Twin must play the plan to its end'); assert.match(r.preview, /CÓ KẾ HOẠCH/); assert.ok(await page.$(`${q('ai-twin')} canvas`), 'no twin');
     console.log(`PASS hybrid ${r.ms} ms: ${r.preview.slice(0, 220)}`);
 
     await choose('hybrid', 'table', 'Throw the red block.');

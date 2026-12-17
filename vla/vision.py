@@ -94,16 +94,19 @@ def yolo_available() -> bool:
     return os.path.isfile(yolo_weights_path())
 
 
-_YOLO: dict = {}   # one loaded model per weights file: the live view calls this several times a second
+_YOLO: dict = {}   # loaded models by weights file (the bulb model and the empty-hole model): the live view calls them several times a second, so never reload per frame
 
 
-def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
+def load_yolo(weights: str):
     from ultralytics import YOLO
     if weights not in _YOLO:
         check_checkpoint(weights)       # raises before ultralytics ever unpickles it
-        _YOLO.clear()
         _YOLO[weights] = YOLO(weights)
-    result = _YOLO[weights](rgb[..., ::-1], verbose=False, conf=0.5, imgsz=1024)[0]
+    return _YOLO[weights]
+
+
+def detect_yolo(rgb: np.ndarray, weights: str) -> list[dict]:
+    result = load_yolo(weights)(rgb[..., ::-1], verbose=False, conf=0.5, imgsz=1024)[0]
     found = []
     for box in result.boxes or []:
         x0, y0, x1, y1 = (float(v) for v in box.xyxy[0])
@@ -131,10 +134,13 @@ def detect(rgb: np.ndarray, detector: str = 'color') -> list[dict]:
 def select(detections: list[dict], target: dict) -> tuple[dict | None, str | None]:
     """The one object the task names. More than one match is ambiguous: refuse, do not pick at random."""
     if target.get('shape') == 'halogen':    # only the YOLO class "halogen" is a halogen bulb; a colour blob never is
-        matches = [d for d in detections if d.get('detector') == 'yolo' and str(d['label']).lower() == 'halogen']
-        if not matches:
+        bulbs = [d for d in detections if d.get('detector') == 'yolo' and str(d['label']).lower() == 'halogen']
+        if not bulbs:
             return None, 'Không thấy bóng halogen trong ảnh (detector YOLO halogen).'
-        return max(matches, key=lambda d: d['confidence']), None    # the demo has one bulb; a faint second box (a reflection) never blocks the most certain one
+        usable = [d for d in bulbs if d.get('valid', True)]          # a box on the robot, inside an empty hole, already in the tray or off the calibrated table is not a bulb to pick
+        if not usable:
+            return None, 'Không có bóng halogen hợp lệ để gắp: ' + '; '.join(sorted({d.get('reason') or '?' for d in bulbs})) + '.'
+        return reading_order(usable)[0], None    # several bulbs: the first in reading order (top to bottom, left to right), never "the most confident"
     matches = [d for d in detections if d['kind'] == 'block' and (target.get('color') is None or d['color'] == target['color'])]
     if not matches:
         return None, f"Không thấy vật {target.get('color') or ''} trong ảnh.".replace('  ', ' ')
@@ -193,3 +199,11 @@ def fit_table_plane(points: list[dict]) -> dict | None:
     residual = xyz[:, 2] - design @ coefficients
     return {'plane': [float(c) for c in coefficients], 'maxResidualMm': round(float(np.abs(residual).max() * 1000), 1),
             'tiltDeg': round(float(np.degrees(np.arctan(np.hypot(coefficients[0], coefficients[1])))), 2)}
+
+
+def reading_order(items: list[dict]) -> list[dict]:
+    """Top to bottom in rows, left to right inside a row (rows are as tall as the median box)."""
+    if not items:
+        return []
+    row = max(float(np.median([d['bbox'][3] - d['bbox'][1] for d in items])), 1.0)
+    return sorted(items, key=lambda d: (round(d['center'][1] / row), d['center'][0]))

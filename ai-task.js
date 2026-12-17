@@ -14,11 +14,20 @@ const { telemetrySample } = require('./program-execution');
 
 const PLAN_VALID_MS = 5 * 60_000;
 const POSE_VALID_MS = 2 * 60_000;
-const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, detect: 60_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
+const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, verify: 60_000, detect: 60_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
 const IDLE_DETECT_MS = 15_000;
 const MAX_DETECT_IMAGE = 2_000_000;
 const METHODS = ['hybrid', 'act', 'smolvla'];
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
+/** The station refuses a pose or path beyond the commissioned joint limits. Say which joint, where, and the supported way out (the app never drives the motors itself). */
+const limitMessage = (text) => {
+  const m = /waypoint (\d+): (\w+)=(-?[\d.]+) outside \[(-?[\d.]+), (-?[\d.]+)\]/.exec(String(text));
+  if (!m) return null;
+  const [, index, joint, value, low, high] = m;
+  return Number(index) === 0
+    ? `Tư thế hiện tại của Follower nằm ngoài giới hạn đã commission: ${joint} = ${value}°, giới hạn [${low}, ${high}]°. Robot không chạy từ tư thế này. Đưa khớp đó vào trong giới hạn bằng tay cầm Leader (Teleoperation) hoặc tư thế nghỉ ở Robot Setup, rồi bấm Run lại. App không tự điều khiển motor.`
+    : `Quỹ đạo vượt giới hạn đã commission ở waypoint ${index}: ${joint} = ${value}°, giới hạn [${low}, ${high}]°.`;
+};
 const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
@@ -32,6 +41,7 @@ function cleanSettings(value) {
     const n = Number(value?.[key]);
     if (value && value[key] !== null && value[key] !== '' && Number.isFinite(n) && n >= min && n <= max) out[key] = Math.round(n * 10000) / 10000;
   }
+  if (value?.preset === true) out.preset = true;   // heights are the simulation preset, not measured: the plan can be played on the Twin but not run on the robot
   return out;
 }
 
@@ -138,6 +148,14 @@ class AiTask {
       ...(station.modelDir ? ['--model-dir', station.modelDir] : []), ...extra];
   }
 
+  /** After a run: is the bulb in the hole that was chosen? One fresh camera frame, read-only, no robot. */
+  async verifyPlacement(request) {
+    if (!this.lastPlace) throw fail('NO_PLACE', 'Chưa có điểm đặt từ lượt lập kế hoạch gần nhất.');
+    const image = typeof request?.image === 'string' && request.image.startsWith('data:image/') && request.image.length <= MAX_DETECT_IMAGE ? request.image : null;
+    if (!image) throw fail('BAD_IMAGE', 'Ảnh kiểm tra không hợp lệ.');
+    return this._worker('verify', { image, place: this.lastPlace });
+  }
+
   async status() {
     const station = Boolean(this._station());
     const robot = { commissioned: station, pose: this.pose && this.now() - this.pose.at <= POSE_VALID_MS ? this.pose.values : null, calibrationPoints: this.points.length };
@@ -221,8 +239,9 @@ class AiTask {
       input.imageSource = request.imageSource === 'camera' ? 'camera' : 'file';
       if (this.pose && this.now() - this.pose.at <= POSE_VALID_MS) { input.state = this.pose.values; input.stateSource = 'robot'; }
     }
-    this.plan = null;
+    this.plan = null; this.lastPlace = null;
     const result = await this._worker('plan', input, onProgress);
+    this.lastPlace = result.place || null;        // where the bulb was meant to go (hole mask or the T point): the evidence check after the run needs it
     const planId = crypto.randomUUID();
     const blockers = [...(result.physicalBlockers || [])];
     let stationCheck = null;
@@ -233,9 +252,9 @@ class AiTask {
       fs.writeFileSync(file, JSON.stringify({ waypoints: result.trajectory, tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null }), { mode: 0o600 });
       try {
         stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
-      } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
+      } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(limitMessage(error.message) || `Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
     }
-    if (!request.sample && HALOGEN_PROMPT.test(prompt) && !(input.settings?.graspHeight && input.settings?.placeHeight)) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
+    if (!request.sample && HALOGEN_PROMPT.test(prompt) && (input.settings?.preset || !(input.settings?.graspHeight && input.settings?.placeHeight))) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
     if (!station) blockers.push('Máy này chưa thiết lập robot.');
     if (!result.trajectory) blockers.push('Không có quỹ đạo để chạy.');
     this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;

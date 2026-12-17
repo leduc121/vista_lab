@@ -15,6 +15,7 @@ import ai_execute   # noqa: E402
 import ai_worker    # noqa: E402
 import language     # noqa: E402
 import motion       # noqa: E402
+import scene        # noqa: E402
 import vision       # noqa: E402
 
 
@@ -184,6 +185,84 @@ class CalibrationChecks(unittest.TestCase):
         same = [self.touch(self.POSES[0])] * 4
         with self.assertRaises(ai_worker.Refused):
             self.run_calibrate({'points': same})
+
+
+class TwoModelScene(unittest.TestCase):
+    """The bulb model and the empty-hole model together: what is picked, where it is placed, what is ignored, and the evidence afterwards."""
+    CAL = {'matrix': [[0, 0.001, 0.1], [-0.001, 0, 0.32], [0, 0, 1]], 'imageSize': [640, 480], 'trayPixel': [500, 290],
+           'points': [{'pixel': p} for p in ([100, 100], [540, 100], [540, 400], [100, 400])]}
+
+    @staticmethod
+    def bulb(u, v, conf=0.8):
+        return {'label': 'halogen', 'color': None, 'kind': 'block', 'bbox': [u - 15, v - 15, u + 15, v + 15], 'center': [u, v], 'confidence': conf, 'detector': 'yolo'}
+
+    @staticmethod
+    def hole(u, v, conf=0.7, r=10):
+        polygon = [[u - r, v - r], [u + r, v - r], [u + r, v + r], [u - r, v + r]]
+        return {'label': 'empty hole', 'color': None, 'kind': 'hole', 'bbox': [u - r, v - r, u + r, v + r], 'center': [u, v], 'confidence': conf, 'detector': 'yolo-seg',
+                'polygon': polygon, 'slot': [u, v], 'slotRadiusPx': float(r)}
+
+    def analyse(self, bulbs, holes):
+        saved = (scene.vision.detect, scene.detect_holes, scene.holes_available)
+        scene.vision.detect, scene.detect_holes, scene.holes_available = (lambda rgb, d: bulbs), (lambda rgb: holes), (lambda: True)
+        try:
+            return scene.analyse(np.zeros((480, 640, 3), np.uint8), self.CAL)
+        finally:
+            scene.vision.detect, scene.detect_holes, scene.holes_available = saved
+
+    def test_the_first_bulb_and_the_first_free_hole_in_reading_order_are_chosen_not_the_most_confident(self):
+        seen = self.analyse([self.bulb(300, 300, 0.95), self.bulb(200, 150, 0.6)], [self.hole(480, 330), self.hole(470, 250)])
+        pick = [d for d in seen if d.get('role') == 'pick'][0]; place = [d for d in seen if d.get('role') == 'place'][0]
+        self.assertEqual(pick['center'], [200, 150]); self.assertEqual(place['center'], [470, 250])
+
+    def test_a_detection_on_the_robot_or_off_the_table_is_ignored_with_its_reason(self):
+        on_robot = self.bulb(300, 40 + 400 * 0)        # table y of this pixel: 0.1 + 0.001 * 40 = 0.14 m ... inside the calibrated hull edge
+        seen = self.analyse([self.bulb(300, 420), self.bulb(30, 30), self.bulb(300, 250)], [])
+        by_center = {tuple(d['center']): d for d in seen}
+        self.assertFalse(by_center[(30, 30)]['valid']); self.assertIn('calibration', by_center[(30, 30)]['reason'])
+        # (300, 250) -> x = 0.35, y = 0.02 : a normal table position
+        self.assertTrue(by_center[(300, 250)]['valid'])
+        near_base = self.analyse([self.bulb(320, 0)], [])[0]            # x = 0.1, y = 0.0 : on the robot's own footprint (and outside the touched hull)
+        self.assertFalse(near_base['valid'])
+
+    def test_a_bulb_inside_an_empty_hole_and_a_bulb_already_in_the_tray_are_not_picked(self):
+        seen = self.analyse([self.bulb(480, 330, 0.5)], [self.hole(480, 330, 0.9)])
+        self.assertFalse([d for d in seen if d['kind'] == 'block'][0]['valid'])           # the hole is the more certain detection
+        seen = self.analyse([self.bulb(470, 270, 0.9)], [self.hole(470, 250, 0.7), self.hole(480, 330, 0.7)])
+        self.assertEqual([d['reason'] for d in seen if d['kind'] == 'block'], ['đã nằm trong khay'])
+        seen = self.analyse([self.bulb(480, 330, 0.5)], [self.hole(480, 330, 0.3 + 0.1)])
+        self.assertFalse([d for d in seen if d['kind'] == 'hole'][0]['valid'])             # now the bulb is the more certain: the hole counts as occupied
+
+    def test_the_plan_places_into_the_chosen_hole_and_falls_back_to_the_touched_t_point(self):
+        task = {'destination': {'type': 'tray', 'color': None, 'side': None}}
+        target = self.bulb(200, 150)
+        seen = self.analyse([target], [self.hole(480, 330), self.hole(470, 250)])
+        xy, place = ai_worker.place_target(task, target, seen, self.CAL)
+        self.assertEqual(place['kind'], 'hole'); self.assertEqual(place['pixel'], [470, 250]); self.assertTrue(place['polygon'])
+        occupied = [dict(d, valid=False, reason='lỗ đã có vật') if d['kind'] == 'hole' else d for d in seen]
+        xy, place = ai_worker.place_target(task, target, occupied, self.CAL)
+        self.assertEqual(place['kind'], 'manual'); self.assertEqual(place['pixel'], [500, 290])      # T, the manual fallback
+        with self.assertRaises(ai_worker.Refused) as refused:
+            ai_worker.place_target(task, target, occupied, {**self.CAL, 'trayPixel': None})
+        self.assertEqual(refused.exception.code, 'NO_FREE_HOLE')
+
+    def test_the_result_is_confirmed_only_by_a_bulb_seen_in_the_chosen_hole(self):
+        place = {'polygon': self.hole(470, 250)['polygon']}
+        saved = (scene.vision.detect, scene.detect_holes, scene.holes_available)
+        scene.holes_available = lambda: True
+        try:
+            scene.vision.detect, scene.detect_holes = (lambda rgb, d: [self.bulb(470, 250, 0.8)]), (lambda rgb: [])
+            self.assertTrue(scene.verify(np.zeros((480, 640, 3), np.uint8), place, self.CAL)['placed'])
+            scene.vision.detect, scene.detect_holes = (lambda rgb, d: []), (lambda rgb: [self.hole(470, 250)])
+            self.assertFalse(scene.verify(np.zeros((480, 640, 3), np.uint8), place, self.CAL)['placed'])
+            scene.vision.detect, scene.detect_holes = (lambda rgb, d: []), (lambda rgb: [])
+            self.assertIsNone(scene.verify(np.zeros((480, 640, 3), np.uint8), place, self.CAL)['placed'])     # nothing seen either way: not confirmed
+        finally:
+            scene.vision.detect, scene.detect_holes, scene.holes_available = saved
+
+    def test_inner_point_is_the_centre_of_the_widest_part_of_the_mask(self):
+        pixel, radius = scene.inner_point([[0, 0], [40, 0], [40, 10], [0, 10]], (60, 60))
+        self.assertTrue(4 <= radius <= 6); self.assertTrue(4 <= pixel[1] <= 6)
 
 
 class Halogen(unittest.TestCase):

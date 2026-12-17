@@ -22,6 +22,7 @@ const SLOT_LABEL = { top: 'Camera trên', front: 'Camera trước', wrist: 'Came
 const PHASE_LABEL = { start: 'Bắt đầu', home: 'Về home', approach: 'Tiếp cận', descend: 'Hạ xuống', grasp: 'Gắp', lift: 'Nâng', transfer: 'Di chuyển', hold: 'Giữ', lower: 'Hạ vật', release: 'Thả', retreat: 'Lùi ra', return: 'Về vị trí đầu', policy: 'Action của model' };
 const BOX = { red: '#ff7272', blue: '#6aa8ff', green: '#6bd49a', yellow: '#f1b75b' };
 const COLOR_NAME = { red: 'đỏ', blue: 'xanh dương', green: 'xanh lá', yellow: 'vàng' };
+const SIM_PRESET = { grasp: 50, place: 130 };   // TCP height above the table, mm: the reference station's values for ITS robot. A simulation preset only; a real run needs this robot's measured heights
 const SETUP_KEY = 'vista.ai.setup.v1';   // set up once: method, model, detector, last prompt and the camera the calibration belongs to come back when the app reopens
 const savedSetup = (() => { try { return JSON.parse(localStorage.getItem(SETUP_KEY) || '{}') || {}; } catch { return {}; } })();
 const memory = { method: METHODS.some(([k]) => k === savedSetup.method) ? savedSetup.method : 'hybrid', model: String(savedSetup.model || ''), source: '', prompt: String(savedSetup.prompt || ''), detector: savedSetup.detector === 'color' ? 'color' : undefined,
@@ -132,6 +133,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const startHint = h('p', { class: 'ai-start-hint', role: 'status', 'data-testid': 'ai-start-hint' });
   const robotLine = h('p', { class: 'faint', 'data-testid': 'ai-robot' });
   const runBox = h('div', { class: 'ai-run', role: 'status', 'data-testid': 'ai-run' });
+  const verifyBox = h('p', { class: 'faint', role: 'status', hidden: true, 'data-testid': 'ai-verify' });
+  let verifiedRun = null;
   const runBar = h('div', { class: 'ai-bar big', hidden: true }, h('span'));
   const telemetry = h('div', { class: 'ai-telemetry', 'data-testid': 'ai-telemetry', hidden: true }, JOINTS.map((n, i) => h('div', {}, h('small', {}, JOINT_SHORT[i]), h('b', { 'data-joint': n }, '—'))));
   const optionsRow = h('div', { class: 'ai-options' });
@@ -277,11 +280,23 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   function overlay(context) {
     const r = memory.result;
     context.font = '600 17px sans-serif'; context.textBaseline = 'alphabetic';
-    for (const d of liveFresh() ? live.detections : r?.detections || []) {
-      const [x0, y0, x1, y1] = d.bbox, color = BOX[d.color] || '#ecf2f1', chosen = near(d, r?.target);
-      context.strokeStyle = color; context.lineWidth = chosen ? 5 : 2;
-      context.strokeRect(x0, y0, x1 - x0, y1 - y0);
-      const tag = `${d.label} ${Math.round(d.confidence * 100)}%${chosen ? ' · GẮP' : ''}`, width = context.measureText(tag).width + 12, top = Math.max(0, y0 - 24);
+    const seen = liveFresh() ? live.detections : r?.detections || [];
+    for (const d of seen) {                                   // masks first, so the boxes and tags stay readable on top of them
+      if (!d.polygon?.length) continue;
+      const free = d.valid !== false, chosen = d.role === 'place' || (r?.place?.polygon && near(d, { label: d.label, center: r.place.pixel }));
+      context.beginPath(); d.polygon.forEach(([x, y], i) => (i ? context.lineTo(x, y) : context.moveTo(x, y))); context.closePath();
+      context.globalAlpha = chosen ? 0.55 : 0.3; context.fillStyle = free ? '#5cc8ff' : '#7a8588'; context.fill(); context.globalAlpha = 1;
+      context.strokeStyle = free ? '#5cc8ff' : '#7a8588'; context.lineWidth = chosen ? 4 : 2; context.stroke();
+    }
+    for (const d of seen) {
+      const [x0, y0, x1, y1] = d.bbox, hole = d.kind === 'hole', free = d.valid !== false;
+      const pick = d.role === 'pick' || (!d.role && !hole && near(d, r?.target)), place = d.role === 'place';
+      const color = !free ? '#7a8588' : hole ? '#5cc8ff' : BOX[d.color] || '#ecf2f1';
+      context.strokeStyle = color; context.lineWidth = pick || place ? 5 : 2; context.setLineDash(free ? [] : [6, 5]);
+      context.strokeRect(x0, y0, x1 - x0, y1 - y0); context.setLineDash([]);
+      const name = hole ? 'ô trống' : d.label;
+      const tag = `${name} ${Math.round(d.confidence * 100)}%${pick ? ' · GẮP' : ''}${place ? ' · ĐẶT' : ''}${free ? '' : ` · bỏ qua: ${d.reason}`}`;
+      const width = context.measureText(tag).width + 12, top = Math.max(0, y0 - 24);
       context.fillStyle = color; context.fillRect(x0 - 1, top, width, 24);
       context.fillStyle = '#0c1011'; context.fillText(tag, x0 + 5, top + 17);
     }
@@ -333,7 +348,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   function updateChip() {
     const parts = [];
-    if (liveRunning) parts.push(live ? `Trực tiếp · ${liveFps.toFixed(1)} FPS · ${Math.round(live.seconds * 1000)} ms · ${live.detections.length} vật` : 'Trực tiếp · đang khởi động bộ nhận diện…');
+    if (liveRunning) parts.push(live ? `Trực tiếp · ${liveFps.toFixed(1)} FPS · ${Math.round(live.seconds * 1000)} ms · ${live.detections.filter((d) => d.kind !== 'hole').length} vật · ${live.detections.filter((d) => d.kind === 'hole').length} ô trống` : 'Trực tiếp · đang khởi động bộ nhận diện…');
     if (liveError) parts.push(liveError);
     if (memory.resultAt) parts.push(`Preview lúc ${clock(memory.resultAt)}`);
     detectionChip.textContent = parts.join(' · ');
@@ -420,15 +435,17 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     if (!alive) return;
     twinBadge.textContent = 'XEM TRƯỚC'; twinBadge.className = 'ai-chip';
     const total = points.at(-1).t || 1;
-    let i = 0;
+    const began = performance.now();      // plays in the plan's own time: a throttled timer (hidden window) skips ahead instead of running late
     player = setInterval(() => {
-      const p = points[Math.min(i, points.length - 1)];
+      const elapsed = (performance.now() - began) / 1000;
+      let i = points.findIndex((point) => point.t >= elapsed);
+      if (i < 0) i = points.length - 1;
+      const p = points[i];
       show(p.joints, p.gripper);
       highlightPhase(p.phase);
       setBar(twinBar, p.t / total);
       twinNote.textContent = `Mô phỏng · ${PHASE_LABEL[p.phase] || p.phase} · ${p.t.toFixed(1)} / ${total.toFixed(1)} s`;
       if (i >= points.length - 1) { clearInterval(player); twinNote.textContent += ' · hết'; highlightPhase(''); }
-      i += 2;
     }, 100);
   }
 
@@ -492,7 +509,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     clearResult();
     const chosen = sample();
     if (!chosen && data?.robot?.commissioned) { try { const { pose } = await bridge.aiPose(); robotLine.textContent = `Tư thế hiện tại (torque tắt): ${JOINTS.map((n, i) => `${n} ${pose[i]}`).join(' · ')}`; } catch { /* the plan will say the pose is unknown and nothing real starts */ } }
-    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } };
+    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: heightsSet() ? { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } : { graspHeight: SIM_PRESET.grasp / 1000, placeHeight: SIM_PRESET.place / 1000, preset: true } };
     if (chosen) request.sample = chosen.id;
     else { request.images = grab(); request.imageSource = 'camera'; memory.frames = { ...request.images }; }
     memory.result = await bridge.aiPlan(request);
@@ -561,9 +578,23 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       runBar.hidden = false; setBar(runBar, ok ? 1 : 0); runBar.classList.toggle('bad', !ok);
       runBox.replaceChildren(h('p', {}, h('span', { class: `op-badge ${ok ? 'ok' : 'bad'}` }, status.last.state), ` ${status.last.prompt || ''} · ${Math.round((status.last.durationMs || 0) / 1000)} s${status.last.code ? ` · ${status.last.code}` : ''}`),
         ok ? h('p', { class: 'faint' }, 'COMPLETED nghĩa là robot đã đi hết quỹ đạo, không chứng minh vật đã được gắp: hãy kiểm tra bằng mắt.') : '');
+      if (ok && verifiedRun !== status.last.startedAt) { verifiedRun = status.last.startedAt; void verifyRun(); }
     } else if (!runBox.firstChild) runBox.replaceChildren(h('p', { class: 'faint' }, 'Chưa có lượt chạy nào. Kết quả và telemetry sẽ hiện ở đây.'));
     if (was && !running) highlightPhase('');
     sync();
+  }
+
+  /** After a physical run: one fresh frame answers "is the bulb in the chosen hole?". The end of the motion alone proves nothing. */
+  async function verifyRun() {
+    const video = videos.top;
+    verifyBox.hidden = false; verifyBox.textContent = 'Đang kiểm tra kết quả bằng camera…';
+    if (!video || video.readyState < 2) { verifyBox.textContent = 'Chưa xác nhận: camera Head không có ảnh để kiểm tra.'; return; }
+    try {
+      const scratch = document.createElement('canvas'); scratch.width = 640; scratch.height = 480;
+      scratch.getContext('2d').drawImage(video, 0, 0, 640, 480);
+      const reply = await bridge.aiVerify({ image: scratch.toDataURL('image/jpeg', 0.85) });
+      verifyBox.textContent = `${reply.placed === true ? 'Đã đặt (có bằng chứng camera)' : reply.placed === false ? 'CHƯA đặt được' : 'Chưa xác nhận'}: ${reply.evidence}${Number.isInteger(reply.remaining) ? ` Còn ${reply.remaining} bóng hợp lệ để gắp.` : ''}`;
+    } catch (error) { verifyBox.textContent = `Chưa xác nhận: ${aiErrorText(error)}`; }
   }
 
   // ---- camera calibration: panel on the camera view. 4 touched points -> 1 independent check point -> tray -> save. -------------------------------
@@ -743,7 +774,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       startHint, errorBox),
     h('div', { class: 'ai-execution' },
       h('div', { class: 'ai-exec-head' }, h('h3', {}, 'Trạng thái thực thi')),
-      runBar, runBox, telemetry),
+      runBar, runBox, verifyBox, telemetry),
     setupBox,
     h('div', { class: 'ai-plan' },
       h('section', { class: 'ai-card' }, taskBox, h('h3', { class: 'ai-sub' }, 'Kế hoạch chuyển động'), phasesBox),

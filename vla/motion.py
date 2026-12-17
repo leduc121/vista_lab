@@ -140,7 +140,8 @@ def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, ta
     # The table is a plane in the robot's own frame (fitted from the calibration touches); without one it is the single height `tableZ`.
     table = (lambda x, y: table_plane[0] * x + table_plane[1] * y + table_plane[2]) if table_plane else (lambda x, y: s['tableZ'])
     at = lambda xy, height: np.array([xy[0], xy[1], table(xy[0], xy[1]) + height])
-    grasp, over = at(object_xy, s['graspHeight']), at(object_xy, s['approachHeight'])
+    approach = max(s['approachHeight'], s['graspHeight'] + 0.03)
+    grasp, over = at(object_xy, s['graspHeight']), at(object_xy, approach)
     plan = _Builder(HOME if start_joints is None else start_joints, start_gripper, lambda x, y: table(x, y) + 0.005)
     if start_joints is None:
         plan.move(HOME, s['gripperOpen'], 'home')
@@ -167,7 +168,7 @@ def pick_place(object_xy, place_xy, *, start_joints=None, start_gripper=10.0, ta
         plan.line(grasp, over, 'retreat')
         _return(plan, over, start_joints, at, s)
     else:
-        drop, above = at(place_xy, s['placeHeight']), at(place_xy, s['approachHeight'] + 0.02)
+        drop, above = at(place_xy, s['placeHeight']), at(place_xy, max(approach + 0.02, s['placeHeight'] + 0.03))
         plan.move(solve_topdown(above), None, 'transfer')
         plan.line(above, drop, 'lower')
         plan.move(plan.q, s['gripperOpen'], 'release')

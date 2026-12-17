@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import language   # noqa: E402
 import motion     # noqa: E402
+import scene      # noqa: E402
 import vision     # noqa: E402
 from vla_demo import HOME, Refused, emit, registry, runtime, visual_features   # noqa: E402
 
@@ -106,6 +107,17 @@ def place_target(task, target, detections, calibration):
         direction = probe - here
         xy = here + direction / np.linalg.norm(direction) * motion.DEFAULTS['sideOffset']
         return xy, {'kind': 'side', 'side': destination['side'], 'pixel': None}
+    holes = [d for d in detections if d['kind'] == 'hole']
+    if holes and destination['color'] is None:
+        free = vision.reading_order([h for h in holes if h.get('valid', True)])
+        if free:     # the first free cup in reading order, at the point farthest from its rim
+            hole = next((h for h in free if h.get('role') == 'place'), free[0])
+            return vision.project(matrix, hole['slot'])[0], {'kind': 'hole', 'pixel': hole['slot'], 'polygon': hole['polygon'], 'confidence': hole['confidence']}
+        if not calibration.get('trayPixel'):
+            raise Refused('NO_FREE_HOLE', 'Không còn ô trống hợp lệ trong khay: ' + '; '.join(sorted({h.get('reason') or '?' for h in holes})) + '.')
+        # no free cup is found: the tray point the operator touched during calibration (T) is the fallback
+        pixel = calibration['trayPixel']
+        return vision.project(matrix, pixel)[0], {'kind': 'manual', 'pixel': pixel, 'polygon': None}
     containers = [d for d in detections if d['kind'] == 'container' and (destination['color'] is None or d['color'] == destination['color'])]
     if len(containers) > 1:
         raise Refused('AMBIGUOUS_DESTINATION', f'Có {len(containers)} khay/hộp; hãy nói rõ màu.')
@@ -124,7 +136,7 @@ def plan_hybrid(request, task, images, state, source, sample):
     started = time.monotonic()
     try:
         detector = 'yolo' if task['object']['shape'] == 'halogen' else request.get('detector') or 'color'    # a halogen bulb is never searched with colours
-        detections = vision.detect(rgb, detector)
+        detections = scene.analyse(rgb, calibration) if detector == 'yolo' and task['object']['shape'] == 'halogen' else vision.detect(rgb, detector)
     except (ValueError, ImportError) as error:
         raise Refused('DETECTOR_UNAVAILABLE', str(error)) from None
     detect_seconds = time.monotonic() - started
@@ -342,7 +354,7 @@ def status():
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
     emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
          calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableTiltDeg', 'tablePlaneMaxResidualMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
-         yolo=vision.yolo_available())
+         yolo=vision.yolo_available(), holes=scene.holes_available())
 
 
 def detect_stream():
@@ -361,7 +373,10 @@ def detect_stream():
             frame_id = str(request.get('id', ''))[:40]
             rgb = decode(request.get('image'))
             started = time.monotonic()
-            detections = vision.detect(rgb, 'yolo' if request.get('detector') == 'yolo' else 'color')
+            if request.get('detector') == 'yolo' and scene.holes_available():
+                detections = scene.analyse(rgb, load_calibration())
+            else:
+                detections = vision.detect(rgb, 'yolo' if request.get('detector') == 'yolo' else 'color')
             emit('detections', id=frame_id, detections=detections, imageSize=[int(rgb.shape[1]), int(rgb.shape[0])], seconds=round(time.monotonic() - started, 3))
         except Refused as error:
             emit('error', id=frame_id, code=error.code, message=str(error))
@@ -384,6 +399,9 @@ def main(argv=None):
             return plan(request)
         if command == 'calibrate':
             return calibrate(request)
+        if command == 'verify':
+            rgb = decode(request.get('image'))
+            return emit('result', **scene.verify(rgb, request.get('place') or {}, load_calibration()))
         if command == 'detect':
             images, _, source, _ = observation(request)
             rgb = images.get('top') if 'top' in images else next(iter(images.values()))

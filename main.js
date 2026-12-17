@@ -691,6 +691,7 @@ app.whenReady().then(() => {
   app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); modelSync.cancel(); });
   registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
   registerHandle('ai:detect', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.detect(request); });   // read only: camera frame in, boxes out
+  registerHandle('ai:verify', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.verifyPlacement(request); });   // read only: a fresh frame in, "is the bulb in the chosen hole" out
   registerHandle('ai:detect-stop', async () => { await operatorAuth.assertAuthorized(); return { stopped: aiTask.stopDetect() }; });
   // Models of this school: read from the server, matched with this computer. Read only apart from the one-at-a-time download the Operator asks for.
   registerHandle('ai:models', async (options) => { await operatorAuth.assertAuthorized(); return modelSync.refresh({ force: options?.force === true }); });
