@@ -134,9 +134,7 @@ def select(detections: list[dict], target: dict) -> tuple[dict | None, str | Non
         matches = [d for d in detections if d.get('detector') == 'yolo' and str(d['label']).lower() == 'halogen']
         if not matches:
             return None, 'Không thấy bóng halogen trong ảnh (detector YOLO halogen).'
-        if len(matches) > 1:
-            return None, f'Có {len(matches)} bóng halogen; để lại một bóng trong vùng làm việc.'
-        return matches[0], None
+        return max(matches, key=lambda d: d['confidence']), None    # the demo has one bulb; a faint second box (a reflection) never blocks the most certain one
     matches = [d for d in detections if d['kind'] == 'block' and (target.get('color') is None or d['color'] == target['color'])]
     if not matches:
         return None, f"Không thấy vật {target.get('color') or ''} trong ảnh.".replace('  ', ' ')

@@ -2184,3 +2184,9 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-calsteps button.done { cursor: pointer; }
 .ai-calsteps button.edit { outline: 2px solid #f1b75b; outline-offset: 1px; }
 .ai-calsteps button:disabled { opacity: 1; }
+
+.ai-report { grid-column: 1 / -1; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.ai-report th, .ai-report td { padding: 3px 8px; text-align: right; border-bottom: 1px solid var(--rule); }
+.ai-report th:first-child, .ai-report td:first-child { text-align: left; }
+.ai-report tr.worst td { background: rgba(241, 183, 91, .18); color: var(--text); }
+.ai-report caption { caption-side: bottom; text-align: left; padding-top: 4px; color: var(--faint); }

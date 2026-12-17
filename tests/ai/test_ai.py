@@ -146,6 +146,19 @@ class CalibrationChecks(unittest.TestCase):
         result = self.run_calibrate({'points': [self.touch(j) for j in self.POSES], 'check': bad})
         self.assertGreater(result['checkMm'], 15)          # saved all the same: the Operator reads the number
 
+    def test_every_point_reports_xyz_tilt_and_where_the_others_put_it(self):
+        lifted = [list(j) for j in self.POSES]; lifted[2] = [30, -5, 28, 45, 0]       # one point touched at another height
+        result = self.run_calibrate({'points': [self.touch(j) for j in lifted], 'check': self.touch(self.CHECK)})
+        report = result['report']
+        self.assertEqual([r['label'] for r in report], ['1', '2', '3', '4', 'K'])
+        for row in report:
+            self.assertEqual(len(row['xyzMm']), 3); self.assertIsNotNone(row['errMm']); self.assertGreaterEqual(row['tiltDeg'], 0)
+        self.assertGreater(result['zSpreadMm'], 0)        # reported, and the calibration is saved all the same
+
+    def test_four_points_are_enough_to_save(self):
+        result = self.run_calibrate({'points': [self.touch(j) for j in self.POSES]})
+        self.assertIsNone(result['checkMm']); self.assertEqual(len(result['report']), 4)
+
     def test_a_degenerate_transform_is_still_refused(self):
         same = [self.touch(self.POSES[0])] * 4
         with self.assertRaises(ai_worker.Refused):
@@ -167,7 +180,8 @@ class Halogen(unittest.TestCase):
         self.assertIsNone(vision.select([blob], {'color': None, 'shape': 'halogen'})[0])
         bulb = {'label': 'halogen', 'color': None, 'kind': 'block', 'bbox': [0, 0, 9, 9], 'center': [4, 4], 'confidence': 0.9, 'detector': 'yolo'}
         self.assertEqual(vision.select([blob, bulb], {'color': None, 'shape': 'halogen'})[0], bulb)
-        self.assertIsNone(vision.select([bulb, dict(bulb, center=[40, 40])], {'color': None, 'shape': 'halogen'})[0])   # two bulbs: refuse, never pick one at random
+        faint = dict(bulb, center=[40, 40], confidence=0.51)
+        self.assertEqual(vision.select([faint, bulb], {'color': None, 'shape': 'halogen'})[0], bulb)   # a faint second box does not block the certain one
 
     def checkpoint(self, folder, global_name):
         import pickle

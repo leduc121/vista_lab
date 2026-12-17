@@ -23,8 +23,9 @@ const shortText = (value, max) => (typeof value === 'string' && value.length <= 
 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
 const HALOGEN_PROMPT = /halogen|bóng đèn|bulb/i;
+const POSE_SERVER_IDLE_MS = 90_000;
 const MAX_CALIBRATION_POINTS = 5, MIN_POINT_GAP_PX = 20, MIN_POINT_MOVE_DEG = 1.5;
-const HEIGHT_LIMITS = { graspHeight: [0.005, 0.12], placeHeight: [0.02, 0.2] };
+const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3] };   // metres above the table: only 'a positive number the arm can reach'
 function cleanSettings(value) {
   const out = {};
   for (const [key, [min, max]] of Object.entries(HEIGHT_LIMITS)) {
@@ -38,15 +39,60 @@ class AiTask {
   constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now }) {
     Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now });
     this.detector = null; this.detecting = null; this.detectIdle = null;
-    this.planner = null; this.runner = null; this.pose = null; this.plan = null; this.points = []; this.sample = null; this.last = null; this.stopping = false;
+    this.planner = null; this.runner = null; this.pose = null; this.plan = null; this.points = []; this.poseServer = null; this.sample = null; this.last = null; this.stopping = false;
   }
 
   /** One child, JSON lines in and out. `input` is written to stdin and closed. */
+  _childEnv() {
+    const keep = ['PATH', 'HOME', 'LANG', 'HF_HOME', 'CUDA_VISIBLE_DEVICES', 'VISTA_VLA_HOME', 'VISTA_YOLO_WEIGHTS'];
+    return { ...Object.fromEntries(keep.filter((k) => this.env[k] !== undefined).map((k) => [k, this.env[k]])), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
+  }
+
+  /** A warm, read-only pose reader for calibration: LeRobot is imported once instead of at every click. Ends when idle, on save, and when a run starts. */
+  _warmRead(station) {
+    return new Promise((resolve, reject) => {
+      let server = this.poseServer;
+      if (!server || server.dead) server = this._startPoseServer(station);
+      clearTimeout(server.idle);
+      const timer = setTimeout(() => { server.pending = null; this._stopPoseServer(); reject(fail('TIMEOUT', 'Quá thời gian chờ đọc tư thế.')); }, TIMEOUT_MS.pose);
+      const settle = (fn) => (value) => { clearTimeout(timer); server.idle = setTimeout(() => this._stopPoseServer(), POSE_SERVER_IDLE_MS); server.idle.unref?.(); fn(value); };
+      server.pending = { resolve: settle(resolve), reject: settle(reject) };
+      const send = () => { try { server.child.stdin.write('READ\n'); } catch (error) { server.pending = null; clearTimeout(timer); reject(fail('WORKER_FAILED', error.message)); } };
+      if (server.ready) send(); else server.onReady = send;
+    });
+  }
+
+  _startPoseServer(station) {
+    const child = this.spawn(station.python, this._execArgs('pose-server', station), { env: this._childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const server = { child, ready: false, dead: false, pending: null, idle: null, onReady: null };
+    let buffer = '';
+    child.stderr?.on('data', () => {});
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+        let message; try { message = JSON.parse(line); } catch { continue; }
+        if (message.type === 'ready') { server.ready = true; server.onReady?.(); }
+        else if (message.type === 'result') { const p = server.pending; server.pending = null; p?.resolve({ pose: message.pose }); }
+        else if (message.type === 'error') { const p = server.pending; server.pending = null; p?.reject(fail(message.code || 'POSE_FAILED', message.message || 'Không đọc được tư thế.')); }
+      }
+    });
+    child.on('close', () => { server.dead = true; if (this.poseServer === server) this.poseServer = null; const p = server.pending; server.pending = null; p?.reject(fail('WORKER_FAILED', 'Bộ đọc tư thế đã dừng.')); });
+    this.poseServer = server;
+    return server;
+  }
+
+  _stopPoseServer() {
+    const server = this.poseServer;
+    if (!server) return;
+    this.poseServer = null; clearTimeout(server.idle);
+    try { server.child.stdin.write('QUIT\n'); } catch { /* already gone */ }
+    const kill = setTimeout(() => { try { server.child.kill('SIGTERM'); } catch { /* gone */ } }, 1000); kill.unref?.();
+  }
+
   _call(python, args, { input = null, timeout, onProgress = () => {}, track = false }) {
     return new Promise((resolve, reject) => {
-      const keep = ['PATH', 'HOME', 'LANG', 'HF_HOME', 'CUDA_VISIBLE_DEVICES', 'VISTA_VLA_HOME', 'VISTA_YOLO_WEIGHTS'];
-      const env = { ...Object.fromEntries(keep.filter((k) => this.env[k] !== undefined).map((k) => [k, this.env[k]])), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
-      const child = this.spawn(python, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = this.spawn(python, args, { env: this._childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
       if (track) this.planner = child;
       let buffer = '', stderr = '', outcome = null, ended = false;
       const timer = setTimeout(() => { outcome = { type: 'error', code: 'TIMEOUT', message: 'Quá thời gian chờ.' }; child.kill('SIGKILL'); }, timeout);
@@ -105,13 +151,13 @@ class AiTask {
   }
 
   /** Read the joints with torque off (the operator may then move the arm by hand). */
-  async readPose() {
+  async readPose({ warm = false } = {}) {
     this._idle();
     const station = this._station();
     if (!station) throw fail('NOT_COMMISSIONED', 'Máy này chưa thiết lập robot (Robot Setup).');
     this.arbiter.acquire(OWNERS.AI_TASK, 'read pose');
     try {
-      const { pose } = await this._call(station.python, this._execArgs('pose', station), { input: {}, timeout: TIMEOUT_MS.pose });
+      const { pose } = warm ? await this._warmRead(station) : await this._call(station.python, this._execArgs('pose', station), { input: {}, timeout: TIMEOUT_MS.pose });
       const values = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'].map((name) => pose?.[name]);
       if (!values.every(Number.isFinite)) throw fail('BAD_POSE', 'Không đọc được đủ 6 khớp.');
       this.pose = { values, at: this.now() };
@@ -133,13 +179,17 @@ class AiTask {
     this.pointBusy = true;
     const started = this.now();
     try {
-      const { pose } = await this.readPose();
+      await this.warming;                  // a read that is already on its way finishes first: the reader answers one question at a time
+      const { pose } = await this.readPose({ warm: true });
       const joints = pose.slice(0, 5), previous = replacing ? null : this.points.at(-1);
       if (previous && Math.max(...joints.map((v, i) => Math.abs(v - previous.joints[i]))) < MIN_POINT_MOVE_DEG) throw fail('DUPLICATE_POINT', 'Robot chưa di chuyển so với điểm trước: chạm một điểm khác trên bàn.');
       if (replacing) this.points[index] = { pixel, joints }; else this.points.push({ pixel, joints });
       return { points: this.points.length, pose, ms: this.now() - started };
     } finally { this.pointBusy = false; }
   }
+
+  /** Start the warm reader and do its slow first read now, while the Operator is still moving the arm to the first point. Best effort. */
+  warmPoseReader() { if (!this._station() || this.runner || this.planner) return; this.warming = this.readPose({ warm: true }).catch(() => {}).finally(() => { this.warming = null; }); }
 
   undoCalibrationPoint() { if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm, chờ xong.'); this.points.pop(); return { points: this.points.length }; }
 
@@ -148,9 +198,11 @@ class AiTask {
   async saveCalibration({ imageSize, trayPixel } = {}) {
     this._idle();
     if (this.pointBusy) throw fail('POINT_BUSY', 'Đang ghi điểm, chờ xong.');
-    if (this.points.length < 5) throw fail('BAD_POINT', 'Cần 4 điểm và 1 điểm kiểm tra độc lập.');
-    const result = await this._worker('calibrate', { points: this.points.slice(0, -1), check: this.points.at(-1), imageSize, trayPixel: Array.isArray(trayPixel) ? trayPixel : null });
-    this.points = []; this.plan = null;
+    if (this.points.length < 4) throw fail('BAD_POINT', 'Cần ít nhất 4 điểm.');
+    const fitted = this.points.length >= 5 ? this.points.slice(0, -1) : this.points;       // the 5th, when present, is the independent check
+    const result = await this._worker('calibrate', { points: fitted, check: this.points.length >= 5 ? this.points.at(-1) : null, imageSize, trayPixel: Array.isArray(trayPixel) ? trayPixel : null });
+    this._stopPoseServer();
+    this.plan = null;       // the points stay: one of them can be re-recorded and the calibration saved again
     return result;
   }
 
@@ -194,6 +246,7 @@ class AiTask {
   /** Physical run of the last plan. `supported`: the Operator confirmed the arm is supported (same meaning as for an approved program). */
   start(planId, { supported = false, allows = () => true } = {}) {
     this._idle();
+    this._stopPoseServer();
     const plan = this.plan, station = this._station();
     if (!plan || plan.id !== planId) throw fail('PLAN_STALE', 'Lập kế hoạch lại trước khi Start.');
     if (this.now() - plan.at > PLAN_VALID_MS || !this.pose || this.now() - this.pose.at > PLAN_VALID_MS) throw fail('PLAN_EXPIRED', 'Kế hoạch đã quá 5 phút: đọc tư thế và lập lại.');

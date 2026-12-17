@@ -705,7 +705,7 @@ app.whenReady().then(() => {
   // Calibration points. The station binding is verified once, when calibration begins; each point then re-checks only the Operator (one round trip) before the
   // robot is read. The timing of each phase is returned so a slow click can be traced to its cause.
   let calibrationBound = false;
-  registerHandle('ai:calibration-begin', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); calibrationBound = true; return aiTask.resetCalibrationPoints(); });
+  registerHandle('ai:calibration-begin', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); calibrationBound = true; const reset = aiTask.resetCalibrationPoints(); aiTask.warmPoseReader(); return reset; });
   registerHandle('ai:calibration-point', async (pixel, index) => {
     const started = Date.now();
     await operatorAuth.assertAuthorized();

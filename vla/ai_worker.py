@@ -270,10 +270,30 @@ def touch_point(p):
     try:
         pixel = [float(v) for v in p['pixel']]
         joints = [float(v) for v in p['joints']]
-        tip = motion.fk(joints[:5]).position
+        pose = motion.fk(joints[:5])
+        tip = pose.position
+        axis = np.asarray(pose.rotation)[:, motion.TOOL_AXIS]
     except (KeyError, TypeError, ValueError):
         raise Refused('BAD_POINT', 'Mỗi điểm cần pixel trên ảnh và tư thế robot.') from None
-    return {'pixel': pixel, 'xy': [float(tip[0]), float(tip[1])], 'z': float(tip[2]), 'joints': joints[:5]}
+    tilt = math.degrees(math.acos(float(np.clip(np.dot(axis, motion.DOWN), -1.0, 1.0))))
+    return {'pixel': pixel, 'xy': [float(tip[0]), float(tip[1])], 'z': float(tip[2]), 'joints': joints[:5], 'tiltDeg': round(tilt, 1)}
+
+
+def leave_one_out(points):
+    """For each point: where the other points' transform says it should be, against where the arm really was (mm). Shows which point is wrong; never a cut-off."""
+    import cv2
+    out = []
+    for i, p in enumerate(points):
+        others = [q for j, q in enumerate(points) if j != i]
+        if len(others) < 4:
+            out.append(None)
+            continue
+        matrix, _ = cv2.findHomography(np.array([q['pixel'] for q in others]), np.array([q['xy'] for q in others]))
+        if matrix is None or not np.isfinite(matrix).all():
+            out.append(None)
+            continue
+        out.append(round(float(np.linalg.norm(vision.project(matrix, p['pixel'])[0] - np.array(p['xy'])) * 1000), 1))
+    return out
 
 
 def calibrate(request):
@@ -286,20 +306,23 @@ def calibrate(request):
     except ValueError as error:
         raise Refused('CALIBRATION_REFUSED', str(error)) from None
     check_mm = None
+    everything = list(points)
     if request.get('check') is not None:
         check = touch_point(request['check'])
         predicted = vision.project(fit['matrix'], check['pixel'])[0]
         check_mm = round(float(np.linalg.norm(predicted - np.array(check['xy'])) * 1000), 2)
-        points.append({**check, 'check': True})
-    heights = [p['z'] for p in points]
-    spread = (max(heights) - min(heights)) * 1000
-    if spread > 25:
-        raise Refused('CALIBRATION_REFUSED', f'Đầu gắp ở các điểm lệch cao {spread:.0f} mm: phải chạm mặt bàn ở mọi điểm.')
-    data = {**fit, 'imageSize': size, 'points': points, 'checkMm': check_mm, 'tableZ': round(float(np.median(heights)) - 0.003, 4), 'trayPixel': request.get('trayPixel'),
-            'createdAt': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
+        everything.append({**check, 'check': True})
+    heights = [p['z'] for p in everything]
+    loo = leave_one_out(everything)
+    labels = [str(i + 1) for i in range(len(points))] + (['K'] if len(everything) > len(points) else [])
+    report = [{'label': label, 'pixel': [round(v, 1) for v in p['pixel']], 'xyzMm': [round(p['xy'][0] * 1000, 1), round(p['xy'][1] * 1000, 1), round(p['z'] * 1000, 1)],
+               'tiltDeg': p['tiltDeg'], 'errMm': e} for label, p, e in zip(labels, everything, loo)]
+    spread = round((max(heights) - min(heights)) * 1000, 1)
+    data = {**fit, 'imageSize': size, 'points': everything, 'checkMm': check_mm, 'zSpreadMm': spread, 'report': report, 'tableZ': round(float(np.median(heights)) - 0.003, 4),
+            'trayPixel': request.get('trayPixel'), 'createdAt': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
     HOME.mkdir(parents=True, exist_ok=True)
     CALIBRATION.write_text(json.dumps(data, indent=1))
-    emit('result', calibration={k: data[k] for k in ('rmsMm', 'checkMm', 'tableZ', 'points', 'createdAt', 'imageSize')} | {'hasTray': bool(data['trayPixel'])})
+    emit('result', calibration={k: data[k] for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableZ', 'points', 'createdAt', 'imageSize')} | {'hasTray': bool(data['trayPixel'])})
 
 
 def status():
@@ -308,7 +331,7 @@ def status():
     for sample in source['samples']:
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
     emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
-         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
+         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
          yolo=vision.yolo_available())
 
 

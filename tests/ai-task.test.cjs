@@ -13,13 +13,19 @@ const trajectory = [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start'
 function rig({ blockers = [], checkFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
   let poseCount = 0;
   const calls = []; let clock = 1_000_000; const arbiter = new HardwareArbiter();
+  const servePose = (child) => {
+    const at = poseCount++, base = { shoulder_pan: 1, shoulder_lift: 2, elbow_flex: 3, wrist_flex: 4, wrist_roll: 5, gripper: 20 };
+    const answer = () => child.stdout.emit('data', Buffer.from(`${JSON.stringify({ type: 'result', pose: poseOf ? { ...base, shoulder_pan: poseOf(at) } : base })}\n`));
+    poseDelayMs ? setTimeout(answer, poseDelayMs) : queueMicrotask(answer);
+  };
   const spawn = (python, args) => {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.written = '';
-    child.stdin = { on() {}, write(t) { child.written += t; }, end(t) { child.input = JSON.parse(t); } };
+    child.stdin = { on() {}, write(t) { child.written += t; if (child.mode === 'pose-server' && /READ/.test(t)) servePose(child); }, end(t) { if (t) child.input = JSON.parse(t); } };
     child.kill = () => queueMicrotask(() => child.emit('close', null));
-    const mode = args[1];
+    const mode = args[1]; child.mode = mode;
     calls.push({ python, mode, args, child });
     const reply = (message, code = 0) => queueMicrotask(() => { child.stdout.emit('data', Buffer.from(`${JSON.stringify(message)}\n`)); child.emit('close', code); });
+    if (mode === 'pose-server') queueMicrotask(() => child.stdout.emit('data', Buffer.from('{"type":"ready"}\n')));
     if (mode === 'pose') {
       const at = poseCount++, base = { shoulder_pan: 1, shoulder_lift: 2, elbow_flex: 3, wrist_flex: 4, wrist_roll: 5, gripper: 20 };
       const answer = () => reply({ type: 'result', pose: poseOf ? { ...base, shoulder_pan: poseOf(at) } : base });
@@ -173,7 +179,9 @@ test('calibration: one point at a time, duplicates refused, undo, and 4 points +
   assert.equal((await first).points, 1);
   await assert.rejects(r.task.addCalibrationPoint([105, 104]), /DUPLICATE_POINT/);       // same place on the image
   assert.equal(r.task.points.length, 1);
-  assert.equal(r.calls.filter((c) => c.mode === 'pose').length, 1);                       // the duplicate never touched the robot
+  const server = r.calls.filter((c) => c.mode === 'pose-server');
+  assert.equal(server.length, 1);                                                          // one warm reader for the whole calibration, not one process per click
+  assert.equal(server[0].child.written.split('READ').length - 1, 1);                      // and the duplicate never touched the robot
   assert.equal((await r.task.addCalibrationPoint([400, 100])).points, 2);
   assert.equal(r.task.undoCalibrationPoint().points, 1);
   for (const px of [[400, 100], [400, 300], [100, 300], [250, 200]]) await r.task.addCalibrationPoint(px);

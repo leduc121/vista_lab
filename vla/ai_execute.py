@@ -143,7 +143,7 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='vista-ai-execute')
-    ap.add_argument('mode', choices=['pose', 'check', 'run'])
+    ap.add_argument('mode', choices=['pose', 'pose-server', 'check', 'run'])
     ap.add_argument('--agent-dir', required=True)
     ap.add_argument('--commissioning', required=True)
     ap.add_argument('--model-dir')
@@ -157,6 +157,22 @@ def main(argv=None):
         from vista_edge.so101_adapter import from_commissioning
         from vista_edge.telemetry import TelemetryEmitter
         profile = C.load(a.commissioning)
+        if a.mode == 'pose-server':
+            # Calibration: the slow part of a pose read is importing LeRobot. Import once, then answer READ lines; each read still opens and closes the bus (torque off)
+            # exactly like the one-shot `pose`, so nothing holds the port between reads. Never writes a goal, never enables torque.
+            adapter = from_commissioning(profile)
+            emit('ready')
+            for line in sys.stdin:
+                command = line.strip()
+                if command == 'QUIT':
+                    break
+                if command == 'READ':
+                    try:
+                        pose = adapter.read_pose()
+                        emit('result', pose={name: round(float(value), 2) for name, value in pose.items()})
+                    except Exception as error:   # reported to the caller, the server stays up
+                        emit('error', code='POSE_FAILED', message=str(error)[:200])
+            return 0
         if a.mode == 'pose':
             pose = from_commissioning(profile).read_pose()
             return emit('result', pose={name: round(float(value), 2) for name, value in pose.items()})

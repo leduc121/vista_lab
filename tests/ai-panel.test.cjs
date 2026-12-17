@@ -29,7 +29,7 @@ async function mount({ calibration = null, commissioned = true, plan = { planId:
     aiCalibrationBegin: async () => { calls.begin += 1; return {}; },
     aiCalibrationPoint: async (pixel, index) => { calls.point += 1; (calls.args ||= []).push([pixel, index]); await wait(pointDelay); if (pointFails) throw new Error('ai:DUPLICATE_POINT:Robot chưa di chuyển'); return { points: calls.point, timing: { checkMs: 10, readMs: 20 } }; },
     aiCalibrationUndo: async () => { calls.undo += 1; return {}; }, aiCalibrationReset: async () => { calls.reset += 1; return {}; },
-    aiCalibrationSave: async (r) => { calls.save.push(r); status.calibration = { points: 5, rmsMm: 2.1, checkMm: 3.2, hasTray: true }; return { calibration: { rmsMm: 2.1, checkMm: 3.2 } }; },
+    aiCalibrationSave: async (r) => { calls.save.push(r); status.calibration = { points: 5, rmsMm: 2.1, checkMm: 3.2, hasTray: true, zSpreadMm: 28, report: [{ label: '1', xyzMm: [200, 10, 5], tiltDeg: 10, errMm: 1 }, { label: '2', xyzMm: [210, -40, 30], tiltDeg: 40, errMm: 9 }, { label: '3', xyzMm: [180, 0, 8], tiltDeg: 12, errMm: 2 }, { label: '4', xyzMm: [190, 30, 7], tiltDeg: 11, errMm: 2 }, { label: 'K', xyzMm: [195, 5, 6], tiltDeg: 9, errMm: 3 }] }; return { calibration: { rmsMm: 2.1, checkMm: 3.2, zSpreadMm: 28 } }; },
     aiPlan: async () => { calls.plan += 1; await wait(20); return plan; }, aiStart: async (id, s) => { calls.start.push([id, s]); return {}; }, aiStop: async () => ({}), aiCancel: async () => ({}),
   };
   const { h } = (() => { const document = window.document, Node = window.Node;
@@ -171,5 +171,24 @@ test('calibration: the panel sits below the camera (never over it), clicks map t
   assert.equal(ui.calls.args.at(-1)[1], 1);                                           // replaced index 1, nothing else redone
   assert.equal(ui.$('ai-calpanel').querySelectorAll('.done').length, 4);
   assert.equal(ui.calls.reset, 0);
+  ui.dispose();
+});
+
+test('calibration: 4 points can already be saved, a 28 mm height spread is shown not refused, each point has its row, and one point can be re-opened after saving', async () => {
+  const ui = await mount();
+  click(ui.window, ui.$('ai-calibrate')); await flush();
+  const c = canvas(ui);
+  for (const [x, y] of [[100, 100], [500, 100], [500, 400], [100, 400]]) { click(ui.window, c, { clientX: x, clientY: y }); await wait(80); }
+  const save = [...ui.$('ai-calpanel').querySelectorAll('button')].find((b) => /Lưu/.test(b.textContent));
+  assert.ok(save && !save.disabled, 'Save is available with 4 points');
+  save.click(); await flush();
+  assert.equal(ui.calls.save.length, 1);
+  const rows = ui.$('ai-report').querySelectorAll('tbody tr');
+  assert.equal(rows.length, 5);
+  assert.equal(ui.$('ai-report').querySelectorAll('tr.worst').length, 1);                // the worst point is marked, nothing is cut off
+  assert.match(ui.$('ai-report').textContent, /28 mm/);
+  click(ui.window, ui.$('ai-calibrate-edit')); await flush();
+  assert.equal(ui.$('ai-calpanel').hidden, false);                                         // the points are back, nothing recorded again
+  assert.equal(ui.calls.point, 4);
   ui.dispose();
 });

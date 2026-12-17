@@ -50,7 +50,7 @@ const near = (d, target) => Boolean(target) && d.label === target.label && Math.
 const clock = (ms) => new Date(ms).toLocaleTimeString('vi-VN', { hour12: false });
 
 export function mountAiTask({ h, bridge, host, onDispose }) {
-  let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, cal = { on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null }, topLabel = '';
+  let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, cal = { on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null }, topLabel = '', savedCal = null;
   let activePhase = '', runStartedAt = 0, firstLoad = true;
   memory.real = false;                       // opening the app never starts in real mode
   let liveRunning = false, liveToken = 0, live = null, liveFps = 0, liveErrors = 0, liveError = '', frameNo = 0, inflight = null;
@@ -173,7 +173,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     startHint.textContent = running ? 'Robot đang chạy. STOP tắt torque ngay: tay robot có thể rơi.'
       : reason ? reason
       : memory.real && blockers.length && memory.result?.trajectory ? `Chưa chạy robot thật được: ${blockers[0]}`
-      : memory.real ? 'Robot thật: Run lập kế hoạch, kiểm tra rồi tự chạy. Giữ vùng làm việc trống, tay gần công tắc nguồn.' : 'Mô phỏng: Run chỉ chạy trên Digital Twin, robot không cử động.';
+      : memory.real ? `Robot thật: Run lập kế hoạch, kiểm tra rồi tự chạy. Giữ vùng làm việc trống, tay gần công tắc nguồn.${data?.calibration ? ` Calibration: kiểm tra ${data.calibration.checkMm ?? 'chưa có'} mm, chênh cao ${data.calibration.zSpreadMm ?? '?'} mm.` : ''}` : 'Mô phỏng: Run chỉ chạy trên Digital Twin, robot không cử động.';
     startHint.dataset.tone = running || memory.real ? 'warn' : '';
     const issues = setupIssues();
     setupBox.dataset.issues = String(issues.length);
@@ -523,7 +523,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     const r = memory.result;
     if (!r?.planId) { const reason = r?.refusal?.reason || 'Không có quỹ đạo để chạy.'; if (/CALIBRAT/.test(r?.refusal?.code || '')) route(reason); else errorBox.textContent = reason; return; }
     const blockers = r.physicalBlockers || [];
-    if (blockers.length) { if (/Chiều cao/.test(blockers[0])) route(blockers[0]); else errorBox.textContent = `Không chạy robot thật: ${blockers[0]}`; return; }
+    if (blockers.length) { if (/Chiều cao|Calibration/.test(blockers[0])) route(blockers[0]); else errorBox.textContent = `Không chạy robot thật: ${blockers[0]}`; return; }
     await bridge.aiStart(r.planId, true);       // the main process runs only the plan it made itself, once, and refuses a second one while it runs
     r.planId = null;
     running = true; runStartedAt = Date.now(); runBar.classList.remove('bad'); sync();
@@ -569,8 +569,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   // ---- camera calibration: panel on the camera view. 4 touched points -> 1 independent check point -> tray -> save. -------------------------------
   // One robot read at a time: a click while one is pending is dropped (never queued). The marker and spinner appear at once; a point counts only when it was recorded.
   const calStep = () => (cal.points.length < 4 ? 'points' : !cal.check ? 'check' : !cal.tray ? 'tray' : 'save');
+  const canSave = () => cal.points.length >= 4;       // 4 points are enough to save; the check point and the tray are separate and can come later
   const calText = () => Number.isInteger(cal.editing) ? `Ghi lại điểm ${cal.editing < 4 ? cal.editing + 1 : 'K'}: chạm mũi ngàm tại vị trí mới, rồi bấm đúng mũi ngàm trên ảnh.` : cal.editing === 'tray' ? 'Bấm vào giữa ô khay trứng.' : ({ points: `Điểm ${cal.points.length + 1}/4: chạm mũi ngàm xuống mặt bàn, rồi bấm đúng mũi ngàm trên ảnh.`, check: 'Điểm kiểm tra: chạm một điểm KHÁC ở giữa vùng làm việc, rồi bấm trên ảnh.',
-    tray: 'Bấm vào giữa ô khay trứng muốn thả bóng.', save: 'Đủ dữ liệu. Bấm Lưu, hoặc bấm một số/K/T ở trên để ghi lại riêng điểm đó.' })[calStep()];
+    tray: 'Bấm vào giữa ô khay trứng muốn thả bóng.', save: 'Đủ dữ liệu. Bấm Lưu, hoặc bấm một số/K/T ở trên để ghi lại riêng điểm đó.' })[calStep()] + (calStep() !== 'save' && canSave() ? ' (Có thể Lưu ngay.)' : '');
   const calPanel = h('div', { class: 'ai-calpanel', hidden: true, role: 'status', 'data-testid': 'ai-calpanel' });
   const freshCal = () => ({ on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null });
   function renderCal() {
@@ -591,13 +592,13 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         h('button', { class: 'ghost', disabled: !idle || !done, onclick: () => void calUndo() }, 'Hoàn tác'),
         h('button', { class: 'ghost', disabled: !idle || !done, onclick: () => void calReset() }, 'Làm lại'),
         h('button', { class: 'ghost', disabled: cal.saving, onclick: () => void calExit() }, 'Thoát'),
-        calStep() === 'save' ? h('button', { class: 'primary', disabled: !idle, onclick: () => void calSave() }, 'Lưu calibration') : ''));
+        canSave() ? h('button', { class: 'primary', disabled: !idle, onclick: () => void calSave() }, 'Lưu calibration') : ''));
   }
   async function calBegin() {
     if (busy || running) return;
     errorBox.textContent = '';
     try { await bridge.aiCalibrationBegin(); } catch (error) { fail(error); return; }
-    cal = freshCal(); cal.on = true;
+    cal = freshCal(); cal.on = true; savedCal = null;
     setupBox.open = false;
     if (sample()) { memory.source = sourceSelect.value = ''; await openSources(); }
     syncLive(); renderCal(); sync(); void paint();      // live detection pauses during calibration
@@ -639,14 +640,20 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   async function calSave() {
     cal.saving = true; cal.error = ''; renderCal();
     try {
-      const r = await bridge.aiCalibrationSave({ imageSize: [640, 480], trayPixel: cal.tray });
+      const result = await bridge.aiCalibrationSave({ imageSize: [640, 480], trayPixel: cal.tray });
       memory.calibrationCamera = topLabel; persist();
-      const saved = r.calibration;
+      const saved = result.calibration;
+      savedCal = { points: [...cal.points], check: cal.check, tray: cal.tray };     // the main process still holds the points: one can be re-recorded and saved again
       cal = freshCal(); renderCal();
       data = await bridge.aiStatus();
-      setupBox.open = false; drawSetup(); syncLive(); sync();
-      setupNote.textContent = `Đã lưu và tự dùng cho các lần sau: sai số ${saved.rmsMm} mm${saved.checkMm != null ? `, điểm kiểm tra lệch ${saved.checkMm} mm` : ''}.`;
+      setupBox.open = true; drawSetup(); syncLive(); sync();
+      setupNote.textContent = `Đã lưu và tự dùng cho các lần sau: sai số ${saved.rmsMm} mm${saved.checkMm != null ? `, điểm kiểm tra lệch ${saved.checkMm} mm` : ', chưa có điểm kiểm tra K (cần cho robot thật)'}, chênh cao ${saved.zSpreadMm} mm. Xem bảng từng điểm bên dưới.`;
     } catch (error) { cal.saving = false; cal.error = aiErrorText(error); renderCal(); }
+  }
+  function calResume() {
+    if (!savedCal || busy || running) return;
+    cal = { ...freshCal(), on: true, points: [...savedCal.points], check: savedCal.check, tray: savedCal.tray };
+    setupBox.open = false; syncLive(); renderCal(); sync(); void paint();
   }
   function clickImage(slot, event) {
     if (slot !== 'top' || !cal.on) return;
@@ -656,6 +663,15 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   // ---- setup, once: camera, calibration, tray and the measured heights. Collapsed when complete; opened for what is missing. -----------------------------------
   const setupNote = h('p', { class: 'faint', 'data-testid': 'ai-setup-note' });
+  /** Per point: where the arm's tip really was (X Y Z in mm, base frame), how far the tool leans from vertical, and how far the OTHER points' transform lands from it. The worst row is marked; nothing is cut off. */
+  function reportTable(c) {
+    const worst = Math.max(...c.report.map((p) => p.errMm ?? -1));
+    return h('table', { class: 'ai-report', 'data-testid': 'ai-report' },
+      h('thead', {}, h('tr', {}, ['Điểm', 'X (mm)', 'Y (mm)', 'Z (mm)', 'Nghiêng (°)', 'Lệch (mm)'].map((x) => h('th', {}, x)))),
+      h('tbody', {}, c.report.map((p) => h('tr', { class: p.errMm != null && p.errMm === worst && c.report.length > 4 ? 'worst' : '' },
+        h('td', {}, p.label), ...p.xyzMm.map((v) => h('td', {}, v.toFixed(1))), h('td', {}, String(p.tiltDeg)), h('td', {}, p.errMm == null ? '—' : p.errMm.toFixed(1))))),
+      h('caption', {}, `Lệch = vị trí điểm này khi dùng phép biến đổi của các điểm còn lại. Chênh cao Z giữa các điểm: ${c.zSpreadMm ?? '?'} mm.`));
+  }
   function drawSetup() {
     const c = data?.calibration, issues = setupIssues();
     const valid = calibrationValid();
@@ -664,7 +680,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       h('div', { class: 'ai-setup-grid' },
         h('p', {}, `Camera Head: ${topLabel || 'chưa mở'}${topLabel.includes(HEAD_CAMERA) ? ` · exposure ${cameraSettings[topLabel]?.exposureTime || DEFAULT_EXPOSURE}` : ''}`),
         h('p', { class: valid ? '' : 'ai-calerr' }, c ? `Calibration camera: ${c.points} điểm, sai số ${c.rmsMm} mm${c.checkMm != null ? `, kiểm tra ${c.checkMm} mm` : ''}${c.hasTray ? ', đã lưu vị trí khay' : ', chưa có vị trí khay'}${valid ? '' : ' · camera đã đổi, cần calibration lại'}` : 'Calibration camera: chưa có.'),
-        h('div', { class: 'vla-actions' }, h('button', { class: 'ghost', disabled: !data?.robot?.commissioned || busy || running || memory.method !== 'hybrid', 'data-testid': 'ai-calibrate', onclick: () => void calBegin() }, c ? 'Calibration lại' : 'Calibration camera'), poseButton),
+        h('div', { class: 'vla-actions' }, h('button', { class: 'ghost', disabled: !data?.robot?.commissioned || busy || running || memory.method !== 'hybrid', 'data-testid': 'ai-calibrate', onclick: () => void calBegin() }, c ? 'Calibration lại' : 'Calibration camera'),
+          savedCal ? h('button', { class: 'ghost', 'data-testid': 'ai-calibrate-edit', onclick: () => calResume() }, 'Chỉnh từng điểm') : '', poseButton),
+        c?.report?.length ? reportTable(c) : '',
         h('label', {}, 'Cao điểm kẹp so với mặt bàn (mm, đo thật)', graspInput), h('label', {}, 'Cao điểm thả so với mặt bàn (mm, đo thật)', placeInput),
         h('small', { class: 'faint' }, 'Giá đỡ + nửa chiều cao bóng cho điểm kẹp; miệng khay trứng + 10–15 mm cho điểm thả. Lưu một lần; chưa nhập thì chỉ mô phỏng được.'),
         robotLine, setupNote));
