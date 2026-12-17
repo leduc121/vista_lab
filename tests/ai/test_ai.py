@@ -497,6 +497,33 @@ class Execution(unittest.TestCase):
         grasp_release = [e for e in errors[:]]
         self.assertLessEqual(sorted(grasp_release)[len(grasp_release) // 2], ai_execute.SETTLE_TOLERANCE_DEG)
 
+    def test_a_loaded_joint_that_rests_short_of_its_goal_is_brought_to_it_through_the_goal(self):
+        class Sagging(FakeDriver):
+            """P-only servo carrying a load: it settles 6.7 degrees short on shoulder_lift whatever the goal is (the real arm, measured), and follows the goal with a lag."""
+            def send_action(self, action):
+                self.sent.append(action)
+                for key, value in action.items():
+                    if key == 'gripper.pos':
+                        self.pose[key] = value
+                    else:
+                        rest = value - (6.7 if key == 'shoulder_lift.pos' else 0.0)
+                        self.pose[key] += (rest - self.pose[key]) / 3.0
+                return action
+        trajectory = {'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])}
+        actions, driver = ai_execute.actions_of(trajectory), Sagging()
+        changed, send = [], driver.send_action
+
+        def watch(action):
+            if action['gripper.pos'] != driver.pose['gripper.pos']:
+                changed.append(abs(driver.pose['shoulder_lift.pos'] - action['shoulder_lift.pos']))
+            return send(action)
+        driver.send_action = watch
+        out, _ = self.run_it(actions, driver=driver, gates=ai_execute.gates_of(trajectory), table_z=0.0)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertTrue(changed)
+        self.assertLessEqual(max(sorted(changed)[:max(1, len(changed) // 2)]), 10.0)      # the goal carries the offset; the encoder reached the planned pose before each gripper step
+        self.assertLess(max(abs(a['shoulder_lift.pos'] - b['shoulder_lift.pos']) for a, b in zip(driver.sent, driver.sent[1:])), 3.0)   # never a jump in the goal
+
     def test_a_gripper_phase_never_starts_when_the_arm_does_not_get_there(self):
         class Stuck(FakeDriver):
             def send_action(self, action):                  # the arm freezes once the descent has begun (the gripper still takes commands)

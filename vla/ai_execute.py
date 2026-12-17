@@ -239,9 +239,18 @@ def fold_path(state, model_dir, commissioning, Engine):
     raise Rejected('NO_UNFOLD_PATH', f'không tìm được đường mở tay máy khỏi tư thế hiện tại mà không va chạm ({state_box["error"]}); đưa tay máy về tư thế thoáng hơn rồi lập lại kế hoạch')
 
 
-GATED_PHASES = ('grasp', 'release')      # the gripper only closes or opens once the arm has REACHED the pose that phase is planned at
+# The gripper only closes (grasp) or opens (release) once the arm has REACHED the pose that phase is planned at; the two descents are gated too, to measure the load sag
+# there before the tool gets close to the table.
+GATED_PHASES = ('descend', 'grasp', 'lower', 'release')
 SETTLE_TOLERANCE_DEG = 2.5               # servo dead band plus the sag of a loaded arm
 SETTLE_SECONDS = 6.0
+# The follower's servos are position-controlled with P=16 (half the factory value, set by LeRobot against shakiness) and I=0, so a joint carrying the arm's weight rests short
+# of its goal by an amount that grows with the load (measured on the real arm: shoulder_lift 6.7 deg short at 60 deg extension, not moving at all while the goal moved 6 deg
+# away). The runner closes that loop in software: it adds an integral of the remaining error to that joint's GOAL (never to torque, current or gains), bounded and rate limited.
+SAG_GAIN = 0.35               # fraction of the remaining error added to the goal offset per 50 ms step
+SAG_STEP_DEG = 1.2            # at most this much goal offset change per step (24 deg/s, inside the 60 deg/s speed limit)
+SAG_MAX_DEG = 8.0
+SAG_FADE_STEPS = 40           # the offset is faded out over the last second of the program so the way home starts from the plain plan
 
 
 def gates_of(trajectory):
@@ -293,6 +302,16 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
         budget = len(actions) * DT + X.transit_seconds(start, actions[0], speed) + X.transit_seconds(actions[-1], start, speed) + 15.0
         began = clock()
 
+        sag = {joint: 0.0 for joint in ARM}       # goal offset per joint, learned while the arm stands still
+
+        def goal(action, weight=1.0):
+            """The planned action with the learned sag offset on the arm joints, kept inside the operating range. The gripper is never touched."""
+            out = dict(action)
+            for joint in ARM:
+                low, high = profile['jointLimitsDeg'][joint]
+                out[f'{joint}.pos'] = min(high, max(low, action[f'{joint}.pos'] + weight * sag[joint]))
+            return out
+
         def settle(hold, index):
             """Keep commanding the pose the arm should be at, gripper unchanged, until the encoders agree (three reads in a row). Never closes or opens early."""
             tolerance = min(SETTLE_TOLERANCE_DEG, float(profile.get('maxTrackingErrorDeg', SETTLE_TOLERANCE_DEG)))
@@ -300,11 +319,17 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
             while clock() < until:
                 if stop.is_set():
                     return finish('STOPPED', 'STOP_REQUESTED')
-                follower.send_action(hold, dt=DT, transit=False)
+                follower.send_action(goal(hold), dt=DT, transit=False)
                 result['commands'] += 1
+                if on_sample:
+                    on_sample({'t': clock() - began, 'source': 'so101-follower', 'phase': 'settle', 'step': index, 'measured': follower.measured, 'commanded': follower.expected, 'sag': dict(sag)})
                 sleep(DT)
                 measured = follower.measured or {}
                 errors = {joint: abs(measured.get(f'{joint}.pos', 1e9) - hold[f'{joint}.pos']) for joint in ARM}
+                for joint in ARM:         # the remaining error, signed, goes into the goal (but not while the guard's own tracking limit is near)
+                    gap = hold[f'{joint}.pos'] - measured.get(f'{joint}.pos', hold[f'{joint}.pos'])
+                    if abs(gap) > 0.3 and abs(measured.get(f'{joint}.pos', 0.0) - (follower.expected or {}).get(f'{joint}.pos', 0.0)) < 0.6 * float(profile.get('maxTrackingErrorDeg', 15.0)):
+                        sag[joint] = min(SAG_MAX_DEG, max(-SAG_MAX_DEG, sag[joint] + min(SAG_STEP_DEG, max(-SAG_STEP_DEG, SAG_GAIN * gap))))
                 worst = max(errors, key=errors.get)
                 good = good + 1 if errors[worst] <= tolerance else 0
                 if good >= 3:
@@ -321,10 +346,10 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
                     ended = settle(sequence[index - 1] | {'gripper.pos': sequence[index - 1]['gripper.pos']}, index)
                     if ended:
                         return ended
-                follower.send_action(action, dt=DT, transit=transit)
+                follower.send_action(goal(action, min(1.0, (len(sequence) - index) / SAG_FADE_STEPS)) if phase == 'program' else action, dt=DT, transit=transit)
                 result['commands'] += 1
                 if on_sample:
-                    on_sample({'t': clock() - began, 'source': 'so101-follower', 'phase': phase, 'step': None, 'measured': follower.measured, 'commanded': follower.expected})
+                    on_sample({'t': clock() - began, 'source': 'so101-follower', 'phase': phase, 'step': index if phase == 'program' else None, 'measured': follower.measured, 'commanded': follower.expected})
                 sleep(DT)
             return None
 
@@ -417,7 +442,7 @@ def main(argv=None):
         def sample(item):
             telemetry.offer(item)
             if len(trace) < 4000 and (not trace or item['t'] - trace[-1]['t'] >= 0.1):     # commanded against encoder feedback, 10 per second, for checking FK afterwards
-                trace.append({'t': round(item['t'], 2), 'measured': {k: round(v, 2) for k, v in (item.get('measured') or {}).items()}, 'commanded': {k: round(v, 2) for k, v in (item.get('commanded') or {}).items()}})
+                trace.append({'t': round(item['t'], 2), 'phase': item.get('phase'), 'step': item.get('step'), 'sag': item.get('sag'), 'measured': {k: round(v, 2) for k, v in (item.get('measured') or {}).items()}, 'commanded': {k: round(v, 2) for k, v in (item.get('commanded') or {}).items()}})
 
         try:
             outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=sample, table_z=table_z, table_plane=table_plane, gates=gates_of(trajectory))
