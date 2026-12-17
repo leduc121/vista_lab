@@ -43,9 +43,14 @@ def samples():
 
 def load_calibration():
     try:
-        return json.loads(CALIBRATION.read_text())
+        data = json.loads(CALIBRATION.read_text())
     except (OSError, ValueError):
         return None
+    if data.get('tablePlane') is None and isinstance(data.get('points'), list):      # a calibration saved before the plane was fitted: derive it from its own points
+        fit = vision.fit_table_plane(data['points'])
+        if fit:
+            data['tablePlane'], data['tablePlaneMaxResidualMm'], data['tableTiltDeg'] = fit['plane'], fit['maxResidualMm'], fit['tiltDeg']
+    return data
 
 
 def decode(data_url) -> np.ndarray:
@@ -142,11 +147,13 @@ def plan_hybrid(request, task, images, state, source, sample):
     place_xy, place = place_target(task, target, on_table, calibration)
     start, gripper = (state[:5], state[5]) if state else (None, 10.0)
     try:
-        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, **(request.get('settings') or {}))
+        settings = dict(request.get('settings') or {})
+        settings.setdefault('tableZ', calibration.get('tableZ', 0.0))
+        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), **settings)
     except motion.PlanRefused as error:
         return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
     return {**result, 'target': target, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
-            'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'trajectory': points}
+            'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'tablePlane': calibration.get('tablePlane'), 'trajectory': points}
 
 
 # ---- learned policies: ACT and SmolVLA ----------------------------------------------------------------------------------------------------
@@ -262,6 +269,7 @@ def plan(request):
         # a learned policy knows nothing about this table: once the station's camera calibration exists, its measured height bounds every method
         if 'tableZ' not in result and (calibration := load_calibration()):
             result['tableZ'] = calibration.get('tableZ')
+            result['tablePlane'] = calibration.get('tablePlane')
     emit('result', method=method, prompt=request.get('prompt'), task=task, taskText=language.describe(task), source=source,
          physicalBlockers=blockers, totalSeconds=round(time.monotonic() - started, 2), execution='NOT_EXECUTED', **result)
 
@@ -318,11 +326,13 @@ def calibrate(request):
     report = [{'label': label, 'pixel': [round(v, 1) for v in p['pixel']], 'xyzMm': [round(p['xy'][0] * 1000, 1), round(p['xy'][1] * 1000, 1), round(p['z'] * 1000, 1)],
                'tiltDeg': p['tiltDeg'], 'errMm': e} for label, p, e in zip(labels, everything, loo)]
     spread = round((max(heights) - min(heights)) * 1000, 1)
+    plane = vision.fit_table_plane(everything)
     data = {**fit, 'imageSize': size, 'points': everything, 'checkMm': check_mm, 'zSpreadMm': spread, 'report': report, 'tableZ': round(float(np.median(heights)) - 0.003, 4),
+            'tablePlane': plane and plane['plane'], 'tablePlaneMaxResidualMm': plane and plane['maxResidualMm'], 'tableTiltDeg': plane and plane['tiltDeg'],
             'trayPixel': request.get('trayPixel'), 'createdAt': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
     HOME.mkdir(parents=True, exist_ok=True)
     CALIBRATION.write_text(json.dumps(data, indent=1))
-    emit('result', calibration={k: data[k] for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableZ', 'points', 'createdAt', 'imageSize')} | {'hasTray': bool(data['trayPixel'])})
+    emit('result', calibration={k: data[k] for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableZ', 'tableTiltDeg', 'tablePlaneMaxResidualMm', 'points', 'createdAt', 'imageSize')} | {'hasTray': bool(data['trayPixel'])})
 
 
 def status():
@@ -331,7 +341,7 @@ def status():
     for sample in source['samples']:
         sample['previews'] = {slot: f"data:image/jpeg;base64,{base64.b64encode((SAMPLES / name).read_bytes()).decode()}" for slot, name in sample['images'].items()}
     emit('result', runtime=runtime(), models=list(registry().values()), tasks=TASKS, samples=source['samples'],
-         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
+         calibration=calibration and {k: calibration.get(k) for k in ('rmsMm', 'checkMm', 'zSpreadMm', 'report', 'tableTiltDeg', 'tablePlaneMaxResidualMm', 'createdAt', 'imageSize')} | {'points': len(calibration['points']), 'hasTray': bool(calibration.get('trayPixel'))},
          yolo=vision.yolo_available())
 
 

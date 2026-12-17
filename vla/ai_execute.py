@@ -50,7 +50,7 @@ def actions_of(trajectory):
     return out
 
 
-def check(actions, profile, path_check, table_z=None):
+def check(actions, profile, path_check, table_z=None, table_plane=None):
     """The same limits an approved program must meet, applied to every waypoint and every step between them."""
     limits, speed = profile['jointLimitsDeg'], profile['maxSpeedDegS']
     for i, action in enumerate(actions):
@@ -61,15 +61,16 @@ def check(actions, profile, path_check, table_z=None):
                 raise Rejected('TOO_FAST', f'waypoint {i}: {joint} faster than {speed:.0f} deg/s')
         if not 0 <= action['gripper.pos'] <= 100:
             raise Rejected('OUTSIDE_COMMISSIONED_LIMITS', f'waypoint {i}: gripper outside 0..100')
-    if table_z is not None:
+    if table_z is not None or table_plane is not None:
         sys.path.insert(0, str(HERE.parent / 'edge'))
         import numpy as np
         from checkik_kinematics.kinematics import SO101Kinematics
         kinematics = SO101Kinematics(HERE.parent / 'edge/checkik_kinematics/so101_new_calib.urdf')
         for i, action in enumerate(actions[::4]):
-            z = kinematics.forward_kinematics(np.radians([action[f'{j}.pos'] for j in ARM])).position[2]
-            if z < table_z - TABLE_MARGIN_M:
-                raise Rejected('BELOW_TABLE', f'waypoint {i * 4}: the gripper would be {1000 * (table_z - z):.0f} mm under the table')
+            x, y, z = kinematics.forward_kinematics(np.radians([action[f'{j}.pos'] for j in ARM])).position
+            floor = table_plane[0] * x + table_plane[1] * y + table_plane[2] if table_plane else table_z    # the table is a plane in the FK frame (see vision.fit_table_plane)
+            if z < floor - TABLE_MARGIN_M:
+                raise Rejected('BELOW_TABLE', f'waypoint {i * 4}: the gripper would be {1000 * (floor - z):.0f} mm under the table at x={x * 1000:.0f}, y={y * 1000:.0f} mm')
     # self-collision along the whole path (the check samples straight segments between successive poses)
     step = max(1, len(actions) // 60)
     keys = actions[::step] + [actions[-1]]
@@ -77,7 +78,7 @@ def check(actions, profile, path_check, table_z=None):
         path_check(a, b, samples=8)
 
 
-def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None):
+def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None):
     """Approach the first waypoint slowly, follow the trajectory, return to where the arm started. STOP or any refusal: torque off where the arm is."""
     from vista_edge import commissioning as C
     from vista_edge import executor as X
@@ -91,7 +92,7 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
 
     connected = False
     try:
-        check(actions, profile, path_check, table_z)
+        check(actions, profile, path_check, table_z, table_plane)
         if stop.is_set():
             return finish('STOPPED', 'STOP_REQUESTED')
         speed = min(profile.get('approachSpeedDegS', X.APPROACH_SPEED_DEG_S), profile['maxSpeedDegS'])
@@ -177,10 +178,10 @@ def main(argv=None):
             pose = from_commissioning(profile).read_pose()
             return emit('result', pose={name: round(float(value), 2) for name, value in pose.items()})
         trajectory = json.loads(Path(a.trajectory).read_text())
-        actions, table_z = actions_of(trajectory), trajectory.get('tableZ')
+        actions, table_z, table_plane = actions_of(trajectory), trajectory.get('tableZ'), trajectory.get('tablePlane')
         path_check = Engine(a.model_dir).check_path
         if a.mode == 'check':
-            check(actions, profile, path_check, table_z)
+            check(actions, profile, path_check, table_z, table_plane)
             return emit('result', ok=True, waypoints=len(actions), seconds=round(len(actions) * DT, 1), robotId=profile['robotId'])
         if not a.confirm_physical:
             raise Rejected('NOT_CONFIRMED', 'a physical run needs --confirm-physical')
@@ -203,7 +204,7 @@ def main(argv=None):
 
         telemetry = TelemetryEmitter(write)
         try:
-            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=telemetry.offer, table_z=table_z)
+            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=telemetry.offer, table_z=table_z, table_plane=table_plane)
         finally:
             telemetry.close()
         return emit('result', **outcome)

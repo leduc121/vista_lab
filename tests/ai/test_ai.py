@@ -159,6 +159,27 @@ class CalibrationChecks(unittest.TestCase):
         result = self.run_calibrate({'points': [self.touch(j) for j in self.POSES]})
         self.assertIsNone(result['checkMm']); self.assertEqual(len(result['report']), 4)
 
+    def test_the_table_is_a_plane_fitted_to_the_touches_not_one_height(self):
+        pts = [{'xy': [x, y], 'z': -0.1 * x - 0.005} for x, y in ((0.11, 0.05), (0.39, 0.04), (0.11, -0.1), (0.33, -0.18), (0.25, 0.0))]
+        fit = vision.fit_table_plane(pts)
+        self.assertAlmostEqual(fit['plane'][0], -0.1, places=6); self.assertAlmostEqual(fit['plane'][2], -0.005, places=6)
+        self.assertLess(fit['maxResidualMm'], 0.01)
+        self.assertIsNone(vision.fit_table_plane(pts[:2]))                                    # two points define no plane
+        self.assertIsNone(vision.fit_table_plane([{'xy': [x, 0.0], 'z': 0.0} for x in (0.1, 0.2, 0.3)]))   # three in a line neither
+
+    def test_a_plan_from_a_start_pose_below_the_fitted_plane_climbs_out_and_still_keeps_every_other_point_above_it(self):
+        start = [7.34, -87.43, 97.76, 67.6, 107.69]            # the wrist-camera pose of the real arm: elbow beyond the planner range, 9 mm under the plane
+        plane = [-0.104, -0.0088, -0.0025]
+        points = motion.pick_place([0.33, 0.02], [0.32, -0.09], start_joints=start, start_gripper=1.4, table_plane=plane, graspHeight=0.04, placeHeight=0.065)
+        floor = lambda x, y: plane[0] * x + plane[1] * y + plane[2]
+        low = [(p['phase'], motion.fk(p['joints']).position) for p in points if p['phase'] not in ('start', 'open', 'lift0', 'return0')]
+        self.assertTrue(all(pos[2] >= floor(pos[0], pos[1]) + 0.004 for _, pos in low))
+        self.assertEqual(points[0]['joints'], start)                                           # the plan begins exactly where the arm is
+        self.assertEqual(points[-1]['joints'], start)                                          # and ends there
+        with self.assertRaises(motion.PlanRefused) as refused:                                  # the collision check is still on: grasping 40 mm BELOW the plane is refused
+            motion.pick_place([0.33, 0.02], [0.32, -0.09], start_joints=start, table_plane=plane, graspHeight=-0.03, placeHeight=0.065)
+        self.assertEqual(refused.exception.code, 'TABLE_COLLISION')
+
     def test_a_degenerate_transform_is_still_refused(self):
         same = [self.touch(self.POSES[0])] * 4
         with self.assertRaises(ai_worker.Refused):

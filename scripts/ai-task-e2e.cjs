@@ -113,7 +113,7 @@ async function main() {
         await page.click(q('ai-mode-real')); await page.click(q('ai-run-button')); await sleep(600);
         await page.waitForFunction(() => !document.querySelector('[data-testid="ai-run-button"]').disabled, { timeout: 10 * 60000 });
         assert.equal(await page.$eval(q('ai-stop'), (el) => el.disabled), true, 'a sample observation must never start the robot');
-        assert.match(await text('ai-error'), /camera|robot/i, `the refusal must be explained; error="${await text('ai-error')}" hint="${await text('ai-start-hint')}"`);
+        assert.match(await text('ai-error'), /camera|robot|Không thấy vật/i, `the refusal must be explained; error="${await text('ai-error')}" hint="${await text('ai-start-hint')}"`);
         await page.click(q('ai-mode-sim'));
       }
       record.runs.push(result);

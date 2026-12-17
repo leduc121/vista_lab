@@ -177,3 +177,19 @@ def inside_calibrated_area(calibration_points: list[dict], pixel, margin: float 
     hull = cv2.convexHull(np.array([p['pixel'] for p in calibration_points], dtype=np.float32))
     size = float(np.sqrt(max(cv2.contourArea(hull), 1.0)))
     return cv2.pointPolygonTest(hull, (float(pixel[0]), float(pixel[1])), True) >= -margin * size
+
+
+def fit_table_plane(points: list[dict]) -> dict | None:
+    """The touched points lie on the table. Fit z = a*x + b*y + c (metres, robot base frame, the SAME FK the planner uses). A tool that touches a level table at
+    different reaches does not give one constant z when the model's joint zeros differ from the real arm's: it gives a tilted plane. Returns None if the points
+    cannot define a plane (fewer than 3, or in a line)."""
+    xyz = np.array([[p['xy'][0], p['xy'][1], p['z']] for p in points], dtype=float)
+    if len(xyz) < 3 or not np.isfinite(xyz).all():
+        return None
+    design = np.c_[xyz[:, 0], xyz[:, 1], np.ones(len(xyz))]
+    if np.linalg.matrix_rank(design) < 3:
+        return None
+    coefficients = np.linalg.lstsq(design, xyz[:, 2], rcond=None)[0]
+    residual = xyz[:, 2] - design @ coefficients
+    return {'plane': [float(c) for c in coefficients], 'maxResidualMm': round(float(np.abs(residual).max() * 1000), 1),
+            'tiltDeg': round(float(np.degrees(np.arctan(np.hypot(coefficients[0], coefficients[1])))), 2)}
