@@ -10,6 +10,7 @@
 - Loading indicator no longer restarts; dark theme for search, filters and scrollbars; physical execution ON/OFF and the enable button on the success screen.
 - Restoring a session shows a centred waiting screen with a retry when the server cannot be reached; the permission answer and the school's robots are asked once instead of twice; timings are written to the station log.
 - Robot Programs: tabs All / Waiting / Already run. The list is the open Lab Session as the server has it (needs the Education API with `devices/me/robot-executions/lab-session`), refreshed by itself; if the server cannot answer, "Already run" falls back to this computer's log. A rerun needs a new approval.
+- The Binding check at start-up asks less and at once: an Instructor is no longer sent to the School Administrator robot list first, classrooms are read together, and the busy check runs alongside.
 
 ## Upgrade
 Install over 0.3.x. Configuration, calibration files, binding, enrolled identities and downloaded models are in the user's home and are not part of the package.

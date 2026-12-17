@@ -98,7 +98,7 @@ class AutoSetup {
     if (!b.deviceId || !b.robotId) return { ...info, state: 'not_bound', reason: 'station_not_bound' };
     let report = null;
     try { report = await this.binding.acceptance({ robots }); } catch { /* shown as unverified */ }
-    this.log({ event: 'station_check_timing', totalMs: Date.now() - startedAt });
+    this.log({ event: 'station_check_timing', totalMs: Date.now() - startedAt, ...this.binding.timing });
     const by = Object.fromEntries((report?.checks || []).map((c) => [c.id, c]));
     if (!by.station_auth) return { ...info, state: 'unverified', reason: 'server_unreachable' };
     if (by.station_auth.state === 'BLOCKED') return { ...info, state: 'unverified', reason: 'server_unreachable' };

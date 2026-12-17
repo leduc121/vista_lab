@@ -80,3 +80,22 @@ test('the Lab Session view sends the Operator token next to the device token, an
   assert.deepEqual(await binding.labSession('operator-jwt'), { available: false, reason: 'server_not_updated' });
   assert.equal((await binding.labSession(undefined)).available, false);
 });
+
+test('robot list: an Instructor is not sent to the School Administrator route, and classrooms are read together, merged in order', async () => {
+  const { StationApi } = require('../station-api');
+  const asked = []; let open = 0, most = 0;
+  const api = new StationApi({ getConfig: () => ({ educationApi: 'https://api.example.test/api/v1' }), fetchImpl: async (url) => {
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+    asked.push(url.split('/api/v1')[1]);
+    if (url.endsWith('/me/teaching-classrooms')) return reply([1, 2, 3].map((n) => ({ id: `c${n}`, organization_id: 'o', organization_name: 'School' })));
+    open += 1; most = Math.max(most, open);
+    await new Promise((done) => setTimeout(done, url.includes('c1') ? 20 : 5));   // the first classroom answers last
+    open -= 1;
+    return reply([{ robotId: url.includes('c3') ? 'r2' : 'r1', name: 'R', entitled: true, labSessionId: url.includes('c2') ? 'open' : null }]);
+  } });
+  api.session = { token: 't', expiresAt: Date.now() + 60000, organizations: [{ organizationId: 'o', roleCode: 'instructor' }] };
+  const robots = await api.resources('o');
+  assert.ok(!asked.some((path) => path.includes('education-admin')));
+  assert.equal(most, 3);
+  assert.deepEqual(robots.map((r) => [r.robotId, r.usage]), [['r1', 'in_lab_session'], ['r2', 'allocated']]);
+});

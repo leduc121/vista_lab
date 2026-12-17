@@ -185,6 +185,10 @@ class StationBinding {
     const signedInSchool = this.api.status().organizations.some((o) => o.organizationId === now.organizationId);
     const listed = robots || (signedInSchool ? this.api.resources(now.organizationId) : null);
     listed?.catch(() => {});   // reported below
+    const startedAt = Date.now(), timing = this.timing = {};
+    const timed = (name, work) => Promise.resolve(work).finally(() => { timing[name] = Date.now() - startedAt; });
+    listed && timed('robotsMs', listed).catch(() => {});
+    const busyCheck = timed('busyMs', this.busyReason()); busyCheck.catch(() => {});
     const session = now.identity ? await this.api.deviceSession(now.identity, { fresh: true }) : { state: 'missing' };
     const sessionState = { active: ['PASS', 'Máy chủ chấp nhận Edge Device'], inactive: ['FAIL', 'Máy chủ từ chối Edge Device (tạm ngưng, thu hồi hoặc sai khóa)'],
       unreachable: ['BLOCKED', 'Không liên lạc được máy chủ'], missing: ['FAIL', 'Chưa có danh tính Edge Device'] }[session.state];
@@ -196,6 +200,7 @@ class StationBinding {
       check('joint_limits', 'Joint limits', calibration.ok && calibration.jointsOk ? 'PASS' : 'FAIL', calibration.ok ? (calibration.jointsError || (now.record?.jointLimitsDeg ? 'Giới hạn commissioning và calibration hợp lệ' : 'Giới hạn lấy từ calibration 6 khớp')) : 'Cần calibration hợp lệ'),
       check('station_auth', 'Station authentication', ...sessionState),
     ];
+    timing.deviceMs = Date.now() - startedAt;
     const device = session.device;
     checks.push(check('resource_match', 'Resource matching', !device ? 'BLOCKED' : now.robotId && device.organizationId === now.organizationId && device.robotId === now.robotId ? 'PASS' : 'FAIL',
       !device ? 'Cần xác thực Station' : !device.robotId ? 'Edge Device chưa gắn Resource nên không nhận được chương trình' : device.robotId === now.robotId ? 'Edge Device thuộc đúng Resource' : 'Edge Device gắn Resource khác'));
@@ -209,7 +214,7 @@ class StationBinding {
     checks.push(check('school_authorization', 'School authorization', ...school));
     checks.push(check('edge_device', 'Edge Device status', session.state === 'active' ? 'PASS' : session.state === 'unreachable' ? 'BLOCKED' : 'FAIL', session.state === 'active' ? `active · ${device.name}` : session.state));
     const failed = checks.some((c) => c.state === 'FAIL'), blocked = checks.some((c) => c.state === 'BLOCKED');
-    const busy = await this.busyReason();
+    const busy = await busyCheck;
     const runnable = view.runtime.available && !view.interrupted && !busy;
     checks.push(check('execution_readiness', 'Execution readiness', failed || view.interrupted || !view.runtime.available ? 'FAIL' : blocked || !runnable ? 'BLOCKED' : 'PASS',
       !view.runtime.available ? 'Không thấy Edge runtime' : failed || blocked ? 'Còn mục chưa đạt ở trên' : runnable ? 'Chạy được Approved Programs (Follower giả). Chạy thật được xét riêng.' : `Đang bận: ${busy || 'chuyển dở'}`));

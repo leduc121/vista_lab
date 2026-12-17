@@ -121,15 +121,19 @@ class StationApi {
   async resources(organizationId) {
     this.requireSchool(organizationId);
     const id = encodeURIComponent(organizationId);
-    try {
+    // The school list is a School Administrator route: asking it as an Instructor is always refused, so it is not asked. The server decides either way.
+    if (this.session.organizations.some((o) => o.organizationId === organizationId && o.roleCode === 'school_admin')) try {
       const robots = await this._user(`/education-admin/organizations/${id}/robots`);
       return robots.map((r) => ({ robotId: r.id, name: r.name, serialNo: r.serialNo, schoolName: r.school?.name || null, ownership: r.ownership,
         entitled: USABLE_OWNERSHIP.includes(r.ownership), adminState: r.adminState, usage: r.usage }));
     } catch (error) { if (![403, 404].includes(error.status)) throw error; }
     const classrooms = (await this._user('/me/teaching-classrooms')).filter((c) => c.organization_id === organizationId);
     const found = new Map();
-    for (const classroom of classrooms) {
-      for (const r of await this._user(`/classrooms/${encodeURIComponent(classroom.id)}/lab-robots`)) {
+    // the classrooms are independent reads: a few at a time instead of one after another, merged in the classroom order
+    const listed = [];
+    for (let i = 0; i < classrooms.length; i += 6) listed.push(...await Promise.all(classrooms.slice(i, i + 6).map((c) => this._user(`/classrooms/${encodeURIComponent(c.id)}/lab-robots`))));
+    for (const [index, classroom] of classrooms.entries()) {
+      for (const r of listed[index]) {
         const previous = found.get(r.robotId);
         found.set(r.robotId, { robotId: r.robotId, name: r.name, serialNo: r.serialNo, schoolName: classroom.organization_name || null, ownership: null,
           entitled: Boolean(r.entitled), adminState: r.operationalStatus === 'available' || !r.operationalStatus ? 'available' : r.operationalStatus,
