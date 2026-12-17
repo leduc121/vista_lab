@@ -71,7 +71,7 @@ async function main() {
     record.runtime = await text('vla-runtime');
     console.log(`PASS runtime: ${record.runtime}`);
 
-    await page.evaluate(() => { document.querySelector('[data-testid="vla-repo"]').closest('details').open = true; });
+    await page.evaluate(() => { document.querySelector('[data-testid="vla-demo-details"]').open = true; document.querySelector('[data-testid="vla-repo"]').closest('details').open = true; });
     await page.$eval('[data-testid="vla-repo"]', (el) => { el.value = 'Elbarbary/so101_smolvla'; });
     await page.click('[data-testid="vla-import"]');
     await page.waitForFunction(() => { const e = document.querySelector('[data-testid="vla-error"]').textContent; return e || (document.querySelector('[data-testid="vla-model"]').value === 'Elbarbary/so101_smolvla' && !document.querySelector('[data-testid="vla-run"]').disabled); }, { timeout: 20 * 60000 });

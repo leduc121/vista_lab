@@ -31,6 +31,21 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     ipcRenderer.on('policy:frame', listener);
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
+  aiStatus: () => ipcRenderer.invoke('ai:status'),
+  aiPlan: (request) => ipcRenderer.invoke('ai:plan', request),
+  aiCancel: () => ipcRenderer.invoke('ai:cancel'),
+  aiPose: () => ipcRenderer.invoke('ai:pose'),
+  aiCalibrationPoint: (pixel) => ipcRenderer.invoke('ai:calibration-point', pixel),
+  aiCalibrationReset: () => ipcRenderer.invoke('ai:calibration-reset'),
+  aiCalibrationSave: (request) => ipcRenderer.invoke('ai:calibration-save', request),
+  aiStart: (planId, supported) => ipcRenderer.invoke('ai:start', planId, supported),
+  aiRunStatus: () => ipcRenderer.invoke('ai:run-status'),
+  aiStop: () => ipcRenderer.invoke('ai:stop'),
+  onAiProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('ai:progress', listener);
+    return () => ipcRenderer.removeListener('ai:progress', listener);
+  },
   vlaStatus: () => ipcRenderer.invoke('vla:status'),
   vlaImport: (repo, revision) => ipcRenderer.invoke('vla:import', repo, revision),
   vlaRun: (request) => ipcRenderer.invoke('vla:run', request),

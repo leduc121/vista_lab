@@ -1,0 +1,222 @@
+'use strict';
+/**
+ * "AI Task" (Operator screen AI Models / VLA): prompt + camera -> previewed trajectory -> Operator Start -> the station's follower.
+ * Planning runs vla/ai_worker.py (no robot access). Anything that touches the robot runs vla/ai_execute.py in the station agent's own Python, on its limits, motor
+ * lock, STOP and telemetry, under the same hardware arbiter as approved programs and teleoperation. The renderer never supplies a trajectory: Start takes the id of
+ * the plan this process computed and checked.
+ */
+const childProcess = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { OWNERS } = require('./lelab-policy');
+const { telemetrySample } = require('./program-execution');
+
+const PLAN_VALID_MS = 5 * 60_000;
+const POSE_VALID_MS = 2 * 60_000;
+const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, detect: 60_000, pose: 30_000, check: 60_000 };
+const METHODS = ['hybrid', 'act', 'smolvla'];
+const fail = (code, message) => new Error(`ai:${code}:${message}`);
+const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
+
+class AiTask {
+  constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now }) {
+    Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now });
+    this.planner = null; this.runner = null; this.pose = null; this.plan = null; this.points = []; this.sample = null; this.last = null; this.stopping = false;
+  }
+
+  /** One child, JSON lines in and out. `input` is written to stdin and closed. */
+  _call(python, args, { input = null, timeout, onProgress = () => {}, track = false }) {
+    return new Promise((resolve, reject) => {
+      const keep = ['PATH', 'HOME', 'LANG', 'HF_HOME', 'CUDA_VISIBLE_DEVICES', 'VISTA_VLA_HOME', 'VISTA_YOLO_WEIGHTS'];
+      const env = { ...Object.fromEntries(keep.filter((k) => this.env[k] !== undefined).map((k) => [k, this.env[k]])), PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
+      const child = this.spawn(python, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      if (track) this.planner = child;
+      let buffer = '', stderr = '', outcome = null, ended = false;
+      const timer = setTimeout(() => { outcome = { type: 'error', code: 'TIMEOUT', message: 'Quá thời gian chờ.' }; child.kill('SIGKILL'); }, timeout);
+      const finish = (code) => {
+        if (ended) return;
+        ended = true; clearTimeout(timer);
+        if (this.planner === child) this.planner = null;
+        if (child.aiCancelled) outcome = { type: 'error', code: 'CANCELLED', message: 'Đã hủy.' };
+        if (outcome?.type === 'result') { const { type: _type, ...data } = outcome; return resolve(data); }
+        const error = outcome || { code: 'WORKER_FAILED', message: stderr.split('\n').filter(Boolean).pop()?.slice(0, 200) || `Tiến trình dừng với mã ${code}.` };
+        return reject(fail(error.code, error.message));
+      };
+      child.stdout.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
+          const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+          let message; try { message = JSON.parse(line); } catch { continue; }
+          if (message.type === 'progress') onProgress({ stage: String(message.stage) });
+          else if (message.type === 'result' || message.type === 'error') outcome = message;
+        }
+      });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000); });
+      child.stdin.on?.('error', () => {});
+      child.once('error', () => finish(null));
+      child.once('close', finish);
+      if (input !== null) child.stdin.end(JSON.stringify(input));
+    });
+  }
+
+  _worker(command, input, onProgress) {
+    if (!this.exists(this.python)) return Promise.reject(new Error('vla_runtime_missing'));
+    return this._call(this.python, [path.join(this.dir, 'ai_worker.py'), command], { input, timeout: TIMEOUT_MS[command], onProgress, track: command !== 'status' });
+  }
+
+  /** The station agent the approved programs already use (userData/execution.json), or null on a machine that has no commissioned robot. */
+  _station() {
+    const s = this.station();
+    return s && [s.python, s.agentDir, s.commissioning].every((p) => typeof p === 'string' && p && this.exists(p)) ? s : null;
+  }
+
+  _execArgs(mode, station, extra = []) {
+    return [path.join(this.dir, 'ai_execute.py'), mode, '--agent-dir', station.agentDir, '--commissioning', station.commissioning,
+      ...(station.modelDir ? ['--model-dir', station.modelDir] : []), ...extra];
+  }
+
+  async status() {
+    const station = Boolean(this._station());
+    const robot = { commissioned: station, pose: this.pose && this.now() - this.pose.at <= POSE_VALID_MS ? this.pose.values : null, calibrationPoints: this.points.length };
+    if (!this.exists(this.python)) return { runtime: { ready: false, missing: 'python' }, models: [], samples: [], tasks: {}, calibration: null, robot };
+    return { ...(await this._worker('status', null)), robot };
+  }
+
+  _idle() {
+    if (this.runner) throw fail('RUNNING', 'Robot đang chạy tác vụ AI.');
+    if (this.planner) throw fail('BUSY', 'Đang có một tác vụ AI chạy. Chờ xong hoặc bấm Hủy.');
+  }
+
+  /** Read the joints with torque off (the operator may then move the arm by hand). */
+  async readPose() {
+    this._idle();
+    const station = this._station();
+    if (!station) throw fail('NOT_COMMISSIONED', 'Máy này chưa thiết lập robot (Robot Setup).');
+    this.arbiter.acquire(OWNERS.AI_TASK, 'read pose');
+    try {
+      const { pose } = await this._call(station.python, this._execArgs('pose', station), { input: {}, timeout: TIMEOUT_MS.pose });
+      const values = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'].map((name) => pose?.[name]);
+      if (!values.every(Number.isFinite)) throw fail('BAD_POSE', 'Không đọc được đủ 6 khớp.');
+      this.pose = { values, at: this.now() };
+      return { pose: values };
+    } finally { this.arbiter.release(OWNERS.AI_TASK); }
+  }
+
+  /** One camera calibration point: the pixel the operator clicked + where the arm is now (gripper tip touching that spot). */
+  async addCalibrationPoint(pixel) {
+    if (!Array.isArray(pixel) || pixel.length !== 2 || !pixel.every(Number.isFinite)) throw fail('BAD_POINT', 'Bấm vào đúng đầu gắp trên ảnh.');
+    if (this.points.length >= 12) throw fail('BAD_POINT', 'Đã đủ điểm.');
+    const { pose } = await this.readPose();
+    this.points.push({ pixel, joints: pose.slice(0, 5) });
+    return { points: this.points.length, pose };
+  }
+
+  resetCalibrationPoints() { this.points = []; return { points: 0 }; }
+
+  async saveCalibration({ imageSize, trayPixel } = {}) {
+    this._idle();
+    const result = await this._worker('calibrate', { points: this.points, imageSize, trayPixel: Array.isArray(trayPixel) ? trayPixel : null });
+    this.points = []; this.plan = null;
+    return result;
+  }
+
+  async makePlan(request = {}, onProgress = () => {}) {
+    this._idle();
+    const method = METHODS.includes(request.method) ? request.method : null;
+    if (!method) throw fail('BAD_REQUEST', 'Chọn phương án điều khiển.');
+    const prompt = shortText(request.prompt, 300);
+    if (!prompt.trim()) throw fail('BAD_PROMPT', 'Nhập prompt từ 1 đến 300 ký tự.');
+    const input = { method, prompt, model: shortText(request.model, 200) || null, detector: request.detector === 'yolo' ? 'yolo' : 'color', repeats: 1 };
+    if (request.sample) input.sample = shortText(request.sample, 16);
+    else {
+      input.images = Object.fromEntries(Object.entries(request.images || {}).filter(([slot]) => /^[a-z]{1,12}$/.test(slot)).slice(0, 3));
+      input.imageSource = request.imageSource === 'camera' ? 'camera' : 'file';
+      if (this.pose && this.now() - this.pose.at <= POSE_VALID_MS) { input.state = this.pose.values; input.stateSource = 'robot'; }
+    }
+    this.plan = null;
+    const result = await this._worker('plan', input, onProgress);
+    const planId = crypto.randomUUID();
+    const blockers = [...(result.physicalBlockers || [])];
+    let stationCheck = null;
+    const station = this._station();
+    if (result.trajectory && station) {
+      fs.mkdirSync(this.workDir, { recursive: true, mode: 0o700 });
+      const file = path.join(this.workDir, 'trajectory.json');
+      fs.writeFileSync(file, JSON.stringify({ waypoints: result.trajectory, tableZ: result.tableZ ?? null }), { mode: 0o600 });
+      try {
+        stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
+      } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
+    }
+    if (!station) blockers.push('Máy này chưa thiết lập robot.');
+    if (!result.trajectory) blockers.push('Không có quỹ đạo để chạy.');
+    this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;
+    this.log({ event: 'ai_plan', method, model: result.model?.repo || null, refusal: result.refusal?.code || null, waypoints: result.trajectory?.length || 0, physicalReady: Boolean(this.plan && !blockers.length) });
+    return { ...result, planId: this.plan ? planId : null, stationCheck, physicalBlockers: blockers };
+  }
+
+  /** Physical run of the last plan. `supported`: the Operator confirmed the arm is supported (same meaning as for an approved program). */
+  start(planId, { supported = false, allows = () => true } = {}) {
+    this._idle();
+    const plan = this.plan, station = this._station();
+    if (!plan || plan.id !== planId) throw fail('PLAN_STALE', 'Lập kế hoạch lại trước khi Start.');
+    if (this.now() - plan.at > PLAN_VALID_MS || !this.pose || this.now() - this.pose.at > PLAN_VALID_MS) throw fail('PLAN_EXPIRED', 'Kế hoạch đã quá 5 phút: đọc tư thế và lập lại.');
+    if (plan.blockers.length || !plan.file || !station) throw fail('NOT_READY', plan.blockers.join(' ') || 'Chưa đủ điều kiện chạy robot thật.');
+    if (!allows(plan.robotId)) throw fail('RESOURCE_NOT_BOUND', 'Robot của trạm không khớp Resource đã gắn.');
+    if (supported !== true) throw fail('SUPPORT_NOT_CONFIRMED', 'Xác nhận tay robot đã được đỡ.');
+    this.arbiter.acquire(OWNERS.AI_TASK, 'AI task');
+    this.plan = null; this.pose = null;       // one plan, one run; the arm will have moved
+    this.sample = null; this.stopping = false;
+    const startedAt = this.now();
+    this.last = { state: 'RUNNING', prompt: plan.prompt, method: plan.method, startedAt };
+    let result = null, buffer = '', ended = false;
+    const finish = (code) => {
+      if (ended) return;
+      ended = true;
+      this.runner = null; this.stopping = false;
+      this.arbiter.release(OWNERS.AI_TASK);
+      this.last = { ...this.last, state: result?.state || 'FAILED', code: result ? result.code || null : `PROCESS_EXIT_${code}`, commands: result?.commands ?? null, durationMs: this.now() - startedAt };
+      this.log({ event: 'ai_run_finished', ...this.last });
+    };
+    try {
+      this.runner = this.spawn(station.python, this._execArgs('run', station, ['--trajectory', plan.file, '--confirm-physical']), { env: { PATH: this.env.PATH, HOME: this.env.HOME, LANG: this.env.LANG || 'C.UTF-8', PYTHONUNBUFFERED: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (error) { finish('spawn'); throw error; }
+    this.runner.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample;
+        else if (m.type === 'result') result = m;
+        else if (m.type === 'error') result = { state: 'FAILED', code: m.code };
+      }
+    });
+    this.runner.stderr.on('data', () => {});
+    this.runner.stdin.on?.('error', () => {});
+    this.runner.once('error', () => finish('error'));
+    this.runner.once('close', finish);
+    this.log({ event: 'ai_run_started', method: plan.method });
+    return this.runStatus();
+  }
+
+  runStatus() {
+    return { running: Boolean(this.runner), stopping: this.stopping, last: this.last, sample: this.sample, ageMs: this.sample ? Math.max(0, this.now() - this.sample.receivedAt) : null };
+  }
+
+  /** Never gated. */
+  stop() {
+    if (!this.runner) return false;
+    this.stopping = true;
+    try { this.runner.stdin.write('STOP\n'); } catch { this.runner.kill('SIGTERM'); }
+    return true;
+  }
+
+  cancel() {
+    if (!this.planner) return false;
+    this.planner.aiCancelled = true;
+    this.planner.kill('SIGKILL');
+    return true;
+  }
+}
+
+module.exports = { AiTask, PLAN_VALID_MS };

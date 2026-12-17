@@ -23,8 +23,8 @@ export function stopBar({ h, bridge }) {
   return {
     el,
     update(status, sessionExpired = false) {
-      el.hidden = !status?.running;
-      text.textContent = status?.stopping ? 'Đang dừng chương trình…' : 'Chương trình đã duyệt đang chạy';
+      el.hidden = !(status?.running || status?.aiRunning);
+      text.textContent = status?.aiRunning ? 'Tác vụ AI đang điều khiển robot' : status?.stopping ? 'Đang dừng chương trình…' : 'Chương trình đã duyệt đang chạy';
       note.textContent = sessionExpired ? 'Phiên Operator đã hết hạn. Stop vẫn hoạt động.' : '';
     },
   };

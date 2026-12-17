@@ -12,6 +12,7 @@ const { RememberedSession } = require('./remembered-session');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { VlaDemo } = require('./vla-demo');
+const { AiTask } = require('./ai-task');
 const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
@@ -681,6 +682,27 @@ app.whenReady().then(() => {
     allows: (robotId) => binding.allows(robotId),
     log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
   programs = loadPrograms();
+  // AI Task: planning in the VLA environment; the robot only through the station agent's safety parts, under the same arbiter (ai-task.js)
+  const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
+  const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog });
+  const aiProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('ai:progress', progress); };
+  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); });
+  registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
+  registerHandle('ai:plan', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.makePlan(request, aiProgress); });
+  registerHandle('ai:cancel', async () => { await operatorAuth.assertAuthorized(); return aiTask.cancel(); });
+  registerHandle('ai:pose', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.readPose(); });
+  registerHandle('ai:calibration-point', async (pixel) => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.addCalibrationPoint(pixel); });
+  registerHandle('ai:calibration-reset', async () => { await operatorAuth.assertAuthorized(); return aiTask.resetCalibrationPoints(); });
+  registerHandle('ai:calibration-save', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.saveCalibration(request); });
+  registerHandle('ai:start', async (planId, supported) => {
+    await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
+    if (programs?.status().running) throw new Error('program_already_running');
+    robotStation.disarmHardware();
+    return aiTask.start(String(planId), { supported: supported === true, allows: (robotId) => binding.allows(robotId) });
+  });
+  registerHandle('ai:run-status', () => aiTask.runStatus());
+  registerHandle('ai:stop', () => ({ stopping: aiTask.stop() }));
   const edgeHome = (process.env.NODE_ENV === 'test' && process.env.VISTA_SETUP_TEST_EDGE_HOME) || app.getPath('home');
   simWorker = new SimWorker({ ...installedPaths(edgeHome), log: stationLog,
     identity: () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')).identity; } catch { return null; } } });
@@ -703,14 +725,14 @@ app.whenReady().then(() => {
     beforeSwitch: async () => { simWorker.stop(); detachLeLabView(); robotStation.disarmHardware(); await robotStation.stop().catch(() => {}); },
     // the station reads the new files at once; an Operator authorised for the previous school does not carry over
     afterSwitch: async () => { programs = loadPrograms(); operatorAuth.logout(); resetPair(); } });
-  registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
+  registerHandle('program:status', () => ({ ...(programs ? programs.status() : { enabled: false }), aiRunning: aiTask.runStatus().running }));
   registerHandle('program:recording', () => (programs ? programs.recording() : { id: null, samples: [], truncated: false }));
   registerHandle('program:history', async () => {
     await operatorAuth.assertAuthorized();
     const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
     try {
-      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"'));   // other events never push runs out
-      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"') || line.includes('"ai_run_finished"'));   // other events never push runs out
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event === 'ai_run_finished') return [{ at: row.at || null, id: null, assignmentTitle: `AI Task (${row.method}): ${row.prompt}`, state: row.state, code: row.code || null, physical: true, durationMs: row.durationMs || null }]; if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
   registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return binding.labSession(operatorAuth.handover()?.token); });
@@ -738,7 +760,7 @@ app.whenReady().then(() => {
     programs.start(String(id), { supported: supported === true });
     return programs.status();
   });
-  registerHandle('program:stop', () => ({ stopping: programs ? programs.stop() : false }));
+  registerHandle('program:stop', () => { const ai = aiTask.stop(); return { stopping: (programs ? programs.stop() : false) || ai }; });
   registerHandle('simulation:select-model', async () => {
     requireLocalSession();
     const result = await dialog.showOpenDialog(mainWindow, {
