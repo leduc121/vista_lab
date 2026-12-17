@@ -139,3 +139,13 @@ test('live detection does not disturb planning or a run: Start and STOP gates ar
   assert.equal(r.task.stop(), false);
   r.task.stopDetect();
 });
+
+test('measured heights reach the planner only as plausible numbers; anything else is dropped', async () => {
+  const r = rig();
+  await r.task.makePlan({ ...r.request, settings: { graspHeight: 0.043, placeHeight: 0.07, gripperClosed: 0, tableZ: -1, approachHeight: 9 } });
+  assert.deepEqual(r.calls.filter((c) => c.mode === 'plan').pop().child.input.settings, { graspHeight: 0.043, placeHeight: 0.07 });   // no other planner setting can be set from the screen
+  await r.task.makePlan({ ...r.request, settings: { graspHeight: 5, placeHeight: -1 } });
+  assert.equal(r.calls.filter((c) => c.mode === 'plan').pop().child.input.settings, undefined);
+  await r.task.makePlan({ ...r.request, settings: { graspHeight: NaN, placeHeight: null } });
+  assert.equal(r.calls.filter((c) => c.mode === 'plan').pop().child.input.settings, undefined);
+});

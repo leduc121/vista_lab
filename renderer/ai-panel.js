@@ -68,7 +68,16 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const detectionChip = h('p', { class: 'faint ai-twin-note', hidden: true, role: 'status', 'data-testid': 'ai-live' });
   const cameraVeil = h('div', { class: 'ai-veil' }, swirl(32));
   const calibrationHud = h('p', { class: 'ai-hud', hidden: true });
-  const prompt = h('textarea', { rows: '2', 'data-testid': 'ai-prompt', maxlength: '300', 'aria-label': 'Câu lệnh cho robot', placeholder: 'Ví dụ: Move the red block into the tray.',
+  const HEIGHTS_KEY = 'vista.ai.heights.v1';
+  const savedHeights = (() => { try { return JSON.parse(localStorage.getItem(HEIGHTS_KEY) || '{}'); } catch { return {}; } })();
+  const heightMm = (input) => (input.value === '' ? NaN : Number(input.value));
+  const saveHeights = () => { try { localStorage.setItem(HEIGHTS_KEY, JSON.stringify({ grasp: graspInput.value, place: placeInput.value })); } catch { /* storage unavailable: values stay for this session */ } };
+  const graspInput = h('input', { type: 'number', min: '5', max: '120', step: '1', placeholder: 'mặc định 15', value: savedHeights.grasp ?? '', 'data-testid': 'ai-grasp-height', onchange: saveHeights });
+  const placeInput = h('input', { type: 'number', min: '20', max: '200', step: '1', placeholder: 'mặc định 45', value: savedHeights.place ?? '', 'data-testid': 'ai-place-height', onchange: saveHeights });
+  const heightsRow = h('div', { class: 'ai-heights', 'data-testid': 'ai-heights' },
+    h('label', {}, 'Cao điểm kẹp so với mặt bàn (mm)', graspInput), h('label', {}, 'Cao điểm thả so với mặt bàn (mm)', placeInput),
+    h('small', { class: 'faint' }, 'Đo thật: giá đỡ + nửa chiều cao bóng cho điểm kẹp; miệng khay trứng + 10–15 mm cho điểm thả. Để trống = mặc định.'));
+  const prompt = h('textarea', { rows: '2', 'data-testid': 'ai-prompt', maxlength: '300', 'aria-label': 'Câu lệnh cho robot', placeholder: 'Ví dụ: Pick up the halogen bulb and place it in the egg tray.',
     oninput: () => { memory.prompt = prompt.value; clearResult(); }, onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void makePlan(); } } });
   const examples = h('div', { class: 'ai-examples', 'aria-label': 'Câu lệnh mẫu' });
   const planLabel = h('span', {}, 'Preview');
@@ -146,6 +155,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     sourceSelect.value = samples.some((s) => s.id === memory.source) ? memory.source : (memory.source === '' && memory.cameraChosen ? '' : samples[0]?.id || '');
     memory.source = sourceSelect.value;
     optionsRow.hidden = memory.method === 'hybrid' && !data?.yolo;
+    heightsRow.hidden = memory.method !== 'hybrid';
     drawExamples();
     drawModel();
   }
@@ -414,7 +424,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const makePlan = () => { if (planButton.disabled) return undefined; return guarded(async () => {
     clearResult();
     const chosen = sample();
-    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value };
+    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } };
     if (chosen) request.sample = chosen.id;
     else { request.images = grab(); request.imageSource = 'camera'; memory.frames = { ...request.images }; }
     memory.result = await bridge.aiPlan(request);
@@ -540,6 +550,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       examples,
       h('div', { class: 'ai-actions' }, planButton, startButton, stopButton, cancelButton, progress),
       startHint, errorBox),
+    heightsRow,
     h('div', { class: 'ai-plan' },
       h('section', { class: 'ai-card' }, taskBox, h('h3', { class: 'ai-sub' }, 'Kế hoạch chuyển động'), phasesBox),
       h('section', { class: 'ai-card' }, h('h3', {}, 'Vật thể nhận diện'), objectsBox)),

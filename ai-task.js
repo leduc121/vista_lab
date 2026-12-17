@@ -21,6 +21,17 @@ const METHODS = ['hybrid', 'act', 'smolvla'];
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
 const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : '');
 
+/** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
+const HEIGHT_LIMITS = { graspHeight: [0.005, 0.12], placeHeight: [0.02, 0.2] };
+function cleanSettings(value) {
+  const out = {};
+  for (const [key, [min, max]] of Object.entries(HEIGHT_LIMITS)) {
+    const n = Number(value?.[key]);
+    if (value && value[key] !== null && value[key] !== '' && Number.isFinite(n) && n >= min && n <= max) out[key] = Math.round(n * 10000) / 10000;
+  }
+  return out;
+}
+
 class AiTask {
   constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now }) {
     Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now });
@@ -131,6 +142,8 @@ class AiTask {
     const prompt = shortText(request.prompt, 300);
     if (!prompt.trim()) throw fail('BAD_PROMPT', 'Nhập prompt từ 1 đến 300 ký tự.');
     const input = { method, prompt, model: shortText(request.model, 200) || null, detector: request.detector === 'yolo' ? 'yolo' : 'color', repeats: 1 };
+    const settings = cleanSettings(request.settings);
+    if (Object.keys(settings).length) input.settings = settings;
     if (request.sample) input.sample = shortText(request.sample, 16);
     else {
       input.images = Object.fromEntries(Object.entries(request.images || {}).filter(([slot]) => /^[a-z]{1,12}$/.test(slot)).slice(0, 3));
