@@ -231,6 +231,23 @@ class JointRange(unittest.TestCase):
         finally:
             motion.LIMITS_DEG = saved
 
+    def test_a_grasp_profile_moves_the_point_in_image_directions_and_nothing_is_built_in(self):
+        import tempfile
+        matrix = np.array([[0.0005, 0.0, 0.2], [0.0, -0.0005, 0.3], [0.0, 0.0, 1.0]])
+        here = ai_worker.vision.project(matrix, [[100.0, 100.0]])[0]
+        moved = ai_worker.image_offset(matrix, [100.0, 100.0], [10.0, 20.0])
+        self.assertAlmostEqual(float(moved[0] - here[0]), 0.010, places=4); self.assertAlmostEqual(float(moved[1] - here[1]), 0.020, places=4)
+        task = {'object': {'color': 'red', 'shape': 'block'}}
+        with tempfile.TemporaryDirectory() as folder:
+            old = ai_worker.HOME; ai_worker.HOME = Path(folder)
+            try:
+                self.assertEqual(ai_worker.grasp_profile(task), {})
+                (Path(folder) / 'grasp-profiles.json').write_text(json.dumps({'block': {'graspHeight': 0.04}, 'red block': {'graspHeight': 0.03}}))
+                self.assertEqual(ai_worker.grasp_profile(task), {'graspHeight': 0.03})
+                self.assertEqual(ai_worker.grasp_profile({'object': {'color': 'blue', 'shape': 'block'}}), {'graspHeight': 0.04})
+            finally:
+                ai_worker.HOME = old
+
     def test_a_plan_leaves_a_folded_start_by_the_found_path_and_comes_home_by_the_same_path_reversed(self):
         start = [-11.82, -101.76, 94.95, 78.68, 84.22]
         q_up = motion.solve_topdown(np.array([0.135, 0.012, 0.081]))

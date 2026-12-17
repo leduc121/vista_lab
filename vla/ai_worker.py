@@ -93,6 +93,31 @@ def parse_task(prompt):
     return task
 
 
+# ---- grasp profiles: offsets verified on THIS robot, per kind of object ----------------------------------------------------------------------
+def grasp_profile(task):
+    """Verified offsets for the object the prompt names, from grasp-profiles.json next to the camera calibration. Looked up by 'colour shape', then 'shape', then
+    'default'. Nothing is built in: another robot's offsets would be wrong here. Fields: pickImageMm / dropImageMm = [right, up] in the Head camera image (mm on the table),
+    graspHeight / placeHeight in metres above the table."""
+    try:
+        data = json.loads((HOME / 'grasp-profiles.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    obj = task['object']
+    for key in (f"{obj.get('color')} {obj.get('shape')}", str(obj.get('shape')), 'default'):
+        if isinstance(data.get(key), dict):
+            return data[key]
+    return {}
+
+
+def image_offset(matrix, pixel, right_up_mm):
+    """Move a table point by [right, up] millimetres as seen in the Head camera image around `pixel`."""
+    u, v = pixel
+    here, east, north = vision.project(matrix, [[u, v], [u + 20, v], [u, v - 20]])
+    e, n = east - here, north - here
+    e, n = e / np.linalg.norm(e), n / np.linalg.norm(n)
+    return here + (e * float(right_up_mm[0]) + n * float(right_up_mm[1])) / 1000.0
+
+
 # ---- hybrid: detection -> camera calibration -> IK ----------------------------------------------------------------------------------------
 def place_target(task, target, detections, calibration):
     """Table XY (m) of the destination, plus what it was taken from."""
@@ -158,10 +183,18 @@ def plan_hybrid(request, task, images, state, source, sample):
         return {**result, 'target': target, 'refusal': {'code': 'CALIBRATION_MISMATCH', 'reason': 'Độ phân giải ảnh khác lúc calibration; calibration lại.'}}
     object_xy = vision.project(calibration['matrix'], target['center'])[0]
     place_xy, place = place_target(task, target, on_table, calibration)
+    profile = grasp_profile(task)
+    if profile.get('pickImageMm'):
+        object_xy = image_offset(calibration['matrix'], target['center'], profile['pickImageMm'])
+    if profile.get('dropImageMm') and place_xy is not None and place and place.get('pixel'):
+        place_xy = image_offset(calibration['matrix'], place['pixel'], profile['dropImageMm'])
     start, gripper = (state[:5], state[5]) if state else (None, 10.0)
     try:
         settings = dict(request.get('settings') or {})
         settings.setdefault('tableZ', calibration.get('tableZ', 0.0))
+        for key in ('graspHeight', 'placeHeight'):
+            if key in profile and settings.get(key) is None:
+                settings[key] = profile[key]
         points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
     except motion.PlanRefused as error:
         return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
