@@ -7,6 +7,7 @@
  * Nothing here is replaced while it is loading: panes keep their frame and a veil fades out, so the page does not jump or flash.
  */
 import { swirl } from './loader.js';
+import * as cameraConfig from './camera-config.mjs';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
 
 const METHODS = [['hybrid', 'Vision + FK/IK'], ['act', 'ACT'], ['smolvla', 'SmolVLA']];
@@ -73,12 +74,12 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const sourceBadge = h('span', { class: 'ai-chip' }, '—');
   const detectionChip = h('p', { class: 'faint ai-twin-note', hidden: true, role: 'status', 'data-testid': 'ai-live' });
   const cameraVeil = h('div', { class: 'ai-veil' }, swirl(32));
-  // Head camera exposure: auto exposure blows the bulb's highlights out and YOLO loses it. Measured on the real bulb: 4000 keeps conf 0.88-0.90 with 5% clipped pixels
-  // inside the box (auto: 18%). Chosen per camera, remembered, re-applied every time the camera opens. Cameras without manual exposure are left alone.
-  // Cameras are found by USB identity (VID:PID in the device label), never by order and never by the system default. The laptop webcam is never used.
-  const HEAD_CAMERA = '5258:4a55', CAMERA_IDENTITY = { top: HEAD_CAMERA, front: HEAD_CAMERA, wrist: '0bda:5844' }, LAPTOP_CAMERA = /04f2:b72b|HD User Facing/i;
-  const FAKE_CAMERA = /^fake_device/i;   // Chromium's synthetic camera exists only when the test flag is given (e2e); it is not a real device a user can have
-  const isCamera = (label, want) => Boolean(want) && (label.includes(want) || FAKE_CAMERA.test(label));
+  // Cameras: the Operator picks the Head and the Wrist camera from what is connected (names and USB ids come from the browser, nothing is built in). The choice is saved
+  // (camera-config.mjs), shared with Devices & Station and used for every control method. A camera that disappears is reported, never replaced by another one.
+  // Exposure is per camera: empty leaves the camera automatic (auto exposure can blow a bright object out; the Operator sets a value for that camera and it is remembered).
+  const FAKE_CAMERA = /^fake_device/i;   // Chromium's synthetic camera exists only when the test flag is given (e2e)
+  let camConfig = cameraConfig.load(localStorage), inputs = [], cameraNotice = {};
+  const saveCameras = () => cameraConfig.save(localStorage, camConfig);
   async function videoInputs() {
     let list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
     if (list.some((d) => !d.label)) {            // Chromium hides labels until camera permission exists: one short grant, closed at once
@@ -87,19 +88,64 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     }
     return list;
   }
-  const CAMERA_KEY = 'vista.ai.camera.v1', DEFAULT_EXPOSURE = 4000;
-  const cameraSettings = (() => { try { return JSON.parse(localStorage.getItem(CAMERA_KEY) || '{}'); } catch { return {}; } })();
-  async function applyExposure(track) {
+  const headSelect = h('select', { 'aria-label': 'Head Camera', 'data-testid': 'ai-camera-head', onchange: () => void chooseCamera('head', headSelect.value) });
+  const wristSelect = h('select', { 'aria-label': 'Wrist Camera', 'data-testid': 'ai-camera-wrist', onchange: () => void chooseCamera('wrist', wristSelect.value) });
+  const exposureInput = (role) => h('input', { type: 'number', min: '1', step: '1', 'aria-label': `Exposure ${role === 'head' ? 'Head' : 'Wrist'}`, 'data-testid': `ai-exposure-${role}`, placeholder: 'tự động',
+    title: 'Exposure của camera này (để trống = tự động). Chỉ áp dụng khi camera hỗ trợ.', onchange: (e) => void setCameraExposure(role, e.target.value) });
+  const exposureHead = exposureInput('head'), exposureWrist = exposureInput('wrist');
+  const cameraStatus = h('p', { class: 'faint ai-camera-note', role: 'status', 'data-testid': 'ai-camera-status' });
+  const cameraBar = h('div', { class: 'ai-camera-bar', 'data-testid': 'ai-camera-bar' },
+    h('label', {}, 'Head Camera', headSelect), h('label', { class: 'ai-exposure' }, 'Exposure', exposureHead),
+    h('label', {}, 'Wrist Camera', wristSelect), h('label', { class: 'ai-exposure' }, 'Exposure', exposureWrist), cameraStatus);
+  const optionLabel = (d) => cameraConfig.describe(cameraConfig.selectionOf(d)) || 'Camera';
+  const selectionFor = (role) => (role === 'wrist' ? camConfig.wrist : camConfig.head);
+  /** Fill both lists from the connected cameras. A saved camera that is not connected stays listed, marked, and selected: it is not swapped for another. */
+  function drawCameraLists() {
+    for (const [role, select] of [['head', headSelect], ['wrist', wristSelect]]) {
+      const saved = selectionFor(role), found = cameraConfig.resolve(saved, inputs);
+      const options = [h('option', { value: '' }, role === 'head' ? 'Chọn camera…' : 'Không sử dụng'), ...inputs.map((d) => h('option', { value: d.deviceId }, optionLabel(d)))];
+      if (saved && found.status !== 'ok') options.push(h('option', { value: '__missing' }, `${cameraConfig.describe(saved)} — ${found.status === 'ambiguous' ? 'nhiều thiết bị trùng, chọn lại' : 'đã ngắt'}`));
+      select.replaceChildren(...options);
+      select.value = !saved ? '' : found.status === 'ok' ? found.device.deviceId : '__missing';
+      (role === 'head' ? exposureHead : exposureWrist).value = saved ? cameraConfig.exposureFor(camConfig, saved) ?? '' : '';
+    }
+    const lines = ['head', 'wrist'].map((role) => cameraNotice[role]).filter(Boolean);
+    cameraStatus.textContent = lines.join(' ');
+  }
+  async function refreshCameraList() {
+    try { inputs = await videoInputs(); } catch { inputs = []; }
+    drawCameraLists();
+  }
+  async function chooseCamera(role, deviceId) {
+    if (deviceId === '__missing') return;
+    const device = inputs.find((d) => d.deviceId === deviceId);
+    const next = device ? cameraConfig.selectionOf(device) : null;
+    if (role === 'head') camConfig.head = next; else camConfig.wrist = next;
+    delete cameraNotice[role];
+    saveCameras(); drawCameraLists();
+    if (role === 'head') { topLabel = next ? device.label : ''; drawSetup(); }     // another Head camera needs its own calibration: the setup line says so
+    if (!sample()) await openSources();
+    sync();
+  }
+  async function setCameraExposure(role, text) {
+    const selection = selectionFor(role);
+    if (!selection) return;
+    cameraConfig.setExposure(camConfig, selection, text === '' ? 0 : Number(text));
+    saveCameras();
+    const track = streams[role === 'wrist' ? 'wrist' : Object.keys(streams).find((k) => cameraConfig.roleOf(k) === 'head')]?.getVideoTracks()[0];
+    if (track) await applyExposure(track, selection);
+  }
+  /** Manual exposure only for a camera that has it and only when the Operator set a value for this camera. Returns a note when the value cannot be used. */
+  async function applyExposure(track, selection) {
+    const wanted = cameraConfig.exposureFor(camConfig, selection);
+    if (!wanted) return '';
     try {
       const caps = track.getCapabilities?.() || {};
-      if (!caps.exposureMode?.includes('manual') || !caps.exposureTime) return;
-      const key = track.label || 'camera';
-      const wanted = Number(cameraSettings[key]?.exposureTime) || DEFAULT_EXPOSURE;
+      if (!caps.exposureMode?.includes('manual') || !caps.exposureTime) return 'Camera này không cho chỉnh exposure.';
       const value = Math.min(caps.exposureTime.max, Math.max(caps.exposureTime.min, wanted));
       await track.applyConstraints({ advanced: [{ exposureMode: 'manual', exposureTime: value }] });
-      cameraSettings[key] = { exposureTime: value };
-      localStorage.setItem(CAMERA_KEY, JSON.stringify(cameraSettings));
-    } catch { /* the camera keeps its own exposure */ }
+      return '';
+    } catch { return 'Không áp dụng được exposure; camera giữ chế độ của nó.'; }
   }
   const HEIGHTS_KEY = 'vista.ai.heights.v1';
   const savedHeights = (() => { try { return JSON.parse(localStorage.getItem(HEIGHTS_KEY) || '{}'); } catch { return {}; } })();
@@ -227,15 +273,37 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   const stopStreams = () => { for (const s of Object.values(streams)) s.getTracks().forEach((t) => t.stop()); streams = {}; videos = {}; canvases = {}; };
 
+  let sourceToken = 0;
+  /** A camera was plugged, unplugged or lost: reopen only when what is open no longer matches the saved choice (or a saved camera came back). Never picks another camera. */
+  async function reopenAfterChange() {
+    if (!alive) return;
+    await refreshCameraList();
+    if (sample()) return;
+    const openRoles = new Set(Object.keys(videos).map(cameraConfig.roleOf));
+    const needed = (role) => [...slots(), ...viewOnly()].some((slot) => cameraConfig.roleOf(slot) === role);
+    const stale = ['head', 'wrist'].some((role) => {
+      const selection = selectionFor(role), found = cameraConfig.resolve(selection, inputs);
+      if (openRoles.has(role)) return !selection || found.status !== 'ok' || !isLive(role);      // what is open is gone, or was deselected
+      return Boolean(selection) && needed(role) && found.status === 'ok';                         // a saved camera that is needed came back
+    });
+    if (stale) await openSources();
+  }
+  const isLive = (role) => Object.entries(streams).some(([slot, stream]) => cameraConfig.roleOf(slot) === role && stream.getVideoTracks().some((t) => t.readyState === 'live'));
+  const onDeviceChange = () => { void reopenAfterChange(); };
+  navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
   async function openSources() {
     memory.cameraChosen = sourceSelect.value === '';
     stopStreams();
     const chosen = sample();
     if (chosen && (!prompt.value || data.samples.some((s) => s.prompt === prompt.value))) prompt.value = memory.prompt = chosen.prompt;
+    const mine = ++sourceToken;
     const figures = [];
     let live = false, failed = false;
+    const opened = {};                                           // role -> { stream, track }: two slots with the same role share one camera
+    if (!chosen) { await refreshCameraList(); if (!alive || mine !== sourceToken) return; }
     for (const slot of [...slots(), ...(chosen ? [] : viewOnly())]) {
-      const watch = viewOnly().includes(slot);
+      const watch = viewOnly().includes(slot), role = cameraConfig.roleOf(slot), selection = chosen ? null : selectionFor(role);
+      if (watch && !selection) continue;                          // the Wrist camera is not used: nothing to show
       const canvas = h('canvas', { width: '640', height: '480', 'data-testid': `ai-canvas-${slot}`, onclick: (event) => clickImage(slot, event) });
       canvases[slot] = canvas;
       const caption = h('figcaption', {}, watch ? `${SLOT_LABEL[slot]} · chỉ để quan sát ngàm` : SLOT_LABEL[slot] || slot);
@@ -246,32 +314,35 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         if (url) { const img = await loadImage(url); if (!alive) return; canvas.getContext('2d').drawImage(img, 0, 0, 640, 480); memory.frames[slot] = url; }
         continue;
       }
-      const picker = h('select', { 'aria-label': `Thiết bị cho ${slot}`, onchange: () => { memory.devices[slot] = picker.value; void openSources(); } });
-      figure.append(picker);
+      const roleName = role === 'wrist' ? 'Wrist Camera' : 'Head Camera';
+      const expected = (text) => Object.assign(new Error(text), { expected: true });
       try {
-        const inputs = await videoInputs();
-        const want = CAMERA_IDENTITY[slot];
-        const deviceId = memory.devices[slot] || inputs.find((d) => isCamera(d.label, want))?.deviceId;
-        if (!deviceId) throw new Error(want ? `Không thấy camera USB ${want}. Cắm lại camera rồi bấm Tải lại.` : 'Chọn thiết bị camera.');
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: 640, height: 480 }, audio: false });
-        const track = stream.getVideoTracks()[0];
-        if (!alive || LAPTOP_CAMERA.test(track.label) || (want && !memory.devices[slot] && !isCamera(track.label, want))) {
-          stream.getTracks().forEach((t) => t.stop());
-          if (!alive) return;
-          throw new Error(`Camera mở ra là "${track.label}", không phải ${want || 'thiết bị đã chọn'}. Không dùng camera laptop.`);
+        if (!selection) throw expected(`chưa chọn ${roleName} (mục Camera ở trên).`);
+        const found = cameraConfig.resolve(selection, inputs);
+        if (found.status !== 'ok') throw expected(`${roleName} ${found.status === 'ambiguous' ? 'có nhiều thiết bị trùng tên, hãy chọn lại' : 'đã bị ngắt'}: ${cameraConfig.describe(selection)}. ${found.status === 'ambiguous' ? '' : 'Cắm lại hoặc chọn camera khác; ứng dụng không tự đổi sang camera khác.'}`);
+        if (!opened[role]) {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: found.device.deviceId }, width: 640, height: 480 }, audio: false });
+          if (!alive || mine !== sourceToken) { stream.getTracks().forEach((t) => t.stop()); return; }
+          const track = stream.getVideoTracks()[0];
+          track.addEventListener('ended', () => { if (alive && streams[slot] === stream) void reopenAfterChange(); });
+          cameraNotice[role] = await applyExposure(track, selection);
+          if (found.device.deviceId !== selection.deviceId) { const renewed = cameraConfig.selectionOf(found.device); if (role === 'wrist') camConfig.wrist = renewed; else camConfig.head = renewed; saveCameras(); }
+          opened[role] = { stream, track };
         }
-        if (slot === 'top') topLabel = track.label;
-        if (track.label.includes(HEAD_CAMERA)) await applyExposure(track);   // only after the right camera is open; never on another device
+        const { stream, track } = opened[role];
+        if (role === 'head') topLabel = track.label;
         streams[slot] = stream;
         const video = h('video', { muted: true, playsinline: true }); video.muted = true; video.srcObject = stream; await video.play(); videos[slot] = video;
-        const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
-        picker.replaceChildren(...devices.filter((d) => !LAPTOP_CAMERA.test(d.label)).map((d, i) => h('option', { value: d.deviceId }, d.label || `Camera ${i + 1}`)));
-        picker.value = stream.getVideoTracks()[0].getSettings().deviceId || '';
         if (!watch) live = true;
       } catch (error) {
-        if (watch) { caption.textContent = `${SLOT_LABEL[slot]}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Không ảnh hưởng việc chạy.`; canvas.remove(); picker.remove(); continue; }
-        failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Chọn ảnh mẫu để thử.`; picker.remove(); }
+        const text = error?.expected ? error.message : 'không mở được camera (đang bị chương trình khác dùng, hoặc đã rút).';
+        cameraNotice[role] = `${roleName}: ${text}`;
+        if (watch) { caption.textContent = `${SLOT_LABEL[slot]}: ${text} Không ảnh hưởng việc chạy.`; canvas.remove(); continue; }
+        failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${text}`;
+      }
     }
+    if (mine !== sourceToken) return;
+    drawCameraLists();
     cameras.replaceChildren(...figures);
     cameras.dataset.count = String(figures.length);
     sourceBadge.textContent = chosen ? 'ẢNH MẪU' : live ? 'LIVE' : failed ? 'KHÔNG CÓ CAMERA' : '—';
@@ -717,7 +788,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     setupBox.replaceChildren(
       h('summary', {}, issues.length ? `Thiết lập: cần ${issues.join(', ')}` : 'Thiết lập: đầy đủ, tự dùng cho mỗi lần chạy'),
       h('div', { class: 'ai-setup-grid' },
-        h('p', {}, `Camera Head: ${topLabel || 'chưa mở'}${topLabel.includes(HEAD_CAMERA) ? ` · exposure ${cameraSettings[topLabel]?.exposureTime || DEFAULT_EXPOSURE}` : ''}`),
+        h('p', {}, `Camera Head: ${topLabel || 'chưa mở'}${cameraConfig.exposureFor(camConfig, camConfig.head) ? ` · exposure ${cameraConfig.exposureFor(camConfig, camConfig.head)}` : ' · exposure tự động'}`),
         h('p', { class: valid ? '' : 'ai-calerr' }, c ? `Calibration camera: ${c.points} điểm, sai số ${c.rmsMm} mm${c.checkMm != null ? `, kiểm tra ${c.checkMm} mm` : ''}${c.hasTray ? ', đã lưu vị trí khay' : ', chưa có vị trí khay'}${valid ? '' : ' · camera đã đổi, cần calibration lại'}` : 'Calibration camera: chưa có.'),
         h('div', { class: 'vla-actions' }, h('button', { class: 'ghost', disabled: !data?.robot?.commissioned || busy || running || memory.method !== 'hybrid', 'data-testid': 'ai-calibrate', onclick: () => void calBegin() }, c ? 'Calibration lại' : 'Calibration camera'),
           savedCal ? h('button', { class: 'ghost', 'data-testid': 'ai-calibrate-edit', onclick: () => calResume() }, 'Chỉnh từng điểm') : '', poseButton),
@@ -759,7 +830,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   }
 
   const stopProgress = bridge.onAiProgress?.((p) => { progress.textContent = p.stage; });
-  onDispose?.(() => { alive = false; stopLive(); document.removeEventListener('visibilitychange', onVisibility); clearInterval(painter); clearInterval(player); clearInterval(poll); stopStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); });
+  onDispose?.(() => { alive = false; stopLive(); document.removeEventListener('visibilitychange', onVisibility); navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange); clearInterval(painter); clearInterval(player); clearInterval(poll); stopStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); });
 
   optionsRow.append(h('label', {}, 'Model', modelSelect), downloadButton, h('label', {}, 'Bộ phát hiện', detectorSelect), modelStatus);
   clearResult();
@@ -769,6 +840,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     h('div', { class: 'ai-stage' },
       h('section', { class: 'ai-pane', 'aria-label': 'Camera Live View' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Camera Live View'), sourceBadge, h('span', { class: 'ai-grow' }), sourceSelect),
+        cameraBar,
         h('div', { class: 'ai-view' }, cameras, cameraVeil), calPanel, detectionChip),
       h('section', { class: 'ai-pane', 'aria-label': 'Digital Twin' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Digital Twin'), twinBadge, h('span', { class: 'ai-grow' }), replayButton),

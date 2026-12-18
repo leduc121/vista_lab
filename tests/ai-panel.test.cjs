@@ -14,11 +14,12 @@ async function load() {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {} } = {}) {
+async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {}, media = null } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div></body>', { pretendToBeVisual: true, url: 'http://localhost/' });
   const { window } = dom;
   for (const [k, v] of Object.entries(storage)) window.localStorage.setItem(k, v);
   for (const [k, v] of Object.entries({ window, document: window.document, localStorage: window.localStorage, Node: window.Node, navigator: window.navigator })) Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+  if (media) { window.HTMLMediaElement.prototype.play = async () => {}; Object.defineProperty(window.navigator, 'mediaDevices', { value: media, configurable: true }); }
   window.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: () => () => ({ width: 10 }), set: () => true });
   window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/jpeg;base64,AA==';
   const calls = { point: 0, undo: 0, reset: 0, begin: 0, save: [], plan: 0, start: [], pose: 0 };
@@ -208,4 +209,107 @@ test('Run in simulation plays the whole trajectory on the Digital Twin by itself
   assert.deepEqual(shown.at(-1).slice(0, 4), [9, 18, -9, 1], 'the last pose shown is the last waypoint');
   assert.ok(shown.length >= 5, 'the Twin is shown moving through the plan, not just its end');
   ui.dispose();
+});
+
+// ---- cameras: Head and Wrist are chosen from what is connected; nothing is built in -----------------------------------------------------------------------------------------
+function fakeMedia(initial) {
+  const events = new EventTarget(), opened = [];
+  const media = { devices: [...initial], opened, applied: [],
+    enumerateDevices: async () => media.devices.map((d) => ({ kind: 'videoinput', ...d })),
+    getUserMedia: async ({ video }) => {
+      const wanted = video === true ? media.devices[0] : media.devices.find((d) => d.deviceId === video.deviceId.exact);
+      if (!wanted) throw new Error('NotFoundError');
+      const track = Object.assign(new EventTarget(), { label: wanted.label, readyState: 'live', stop() { this.readyState = 'ended'; }, getSettings: () => ({ deviceId: wanted.deviceId }),
+        getCapabilities: () => ({ exposureMode: ['manual'], exposureTime: { min: 10, max: 5000 } }), applyConstraints: async (c) => { media.applied.push([wanted.deviceId, c.advanced[0].exposureTime]); } });
+      const stream = { getTracks: () => [track], getVideoTracks: () => [track], clone: () => stream };
+      if (video !== true) opened.push(wanted.deviceId);
+      return stream;
+    },
+    addEventListener: (...a) => events.addEventListener(...a), removeEventListener: (...a) => events.removeEventListener(...a),
+    plug: (d) => { media.devices.push(d); events.dispatchEvent(new Event('devicechange')); },
+    unplug: (id) => { media.devices = media.devices.filter((d) => d.deviceId !== id); events.dispatchEvent(new Event('devicechange')); } };
+  return media;
+}
+const CAMS = [{ deviceId: 'a1', label: 'Alpha Cam (1111:2222)' }, { deviceId: 'b2', label: 'Beta Cam (3333:4444)' }, { deviceId: 'c3', label: 'Gamma Cam (5555:6666)' }];
+const pick = async (ui, id, value) => { const el = ui.$(id); el.value = value; el.dispatchEvent(new ui.window.Event('change', { bubbles: true })); await wait(300); };
+const optionsOf = (ui, id) => Array.from(ui.$(id).options).map((o) => o.textContent);
+
+test('cameras: every connected camera is listed with its name and USB id in both lists, and Wrist may be left unused', async () => {
+  const ui = await mount({ media: fakeMedia(CAMS) });
+  assert.deepEqual(optionsOf(ui, 'ai-camera-head'), ['Chọn camera…', 'Alpha Cam · 1111:2222', 'Beta Cam · 3333:4444', 'Gamma Cam · 5555:6666']);
+  assert.deepEqual(optionsOf(ui, 'ai-camera-wrist'), ['Không sử dụng', 'Alpha Cam · 1111:2222', 'Beta Cam · 3333:4444', 'Gamma Cam · 5555:6666']);
+  assert.equal(ui.$('ai-camera-head').value, ''); assert.equal(ui.$('ai-camera-wrist').value, '');         // nothing is chosen for the Operator
+  assert.equal(ui.$('ai-canvas-wrist'), null);
+  ui.dispose();
+});
+
+test('cameras: the chosen Head camera is opened (and only it), previewed, saved, and restored when the app reopens', async () => {
+  const media = fakeMedia(CAMS);
+  const first = await mount({ media });
+  await pick(first, 'ai-camera-head', 'b2');
+  assert.deepEqual(media.opened, ['b2']);
+  assert.ok(first.$('ai-canvas-top'));
+  const kept = Object.fromEntries(Object.keys(first.window.localStorage).map((k) => [k, first.window.localStorage.getItem(k)]));
+  first.dispose();
+  const again = fakeMedia([...CAMS].reverse());                                                                   // another enumeration order
+  const second = await mount({ media: again, storage: kept });
+  assert.equal(second.$('ai-camera-head').selectedOptions[0].textContent, 'Beta Cam · 3333:4444');
+  assert.deepEqual(again.opened, ['b2']);
+  second.dispose();
+});
+
+test('cameras: Wrist is optional, can be any camera, and is only for watching in Vision + FK/IK', async () => {
+  const media = fakeMedia(CAMS);
+  const ui = await mount({ media });
+  await pick(ui, 'ai-camera-head', 'a1'); await pick(ui, 'ai-camera-wrist', 'c3');
+  assert.deepEqual([...new Set(media.opened)].sort(), ['a1', 'c3']);
+  assert.ok(ui.$('ai-canvas-wrist'));
+  await pick(ui, 'ai-camera-wrist', '');
+  assert.equal(ui.$('ai-canvas-wrist'), null);
+  ui.dispose();
+});
+
+test('cameras: a chosen camera that is unplugged is reported and kept; no other camera is taken, and it is reopened when it comes back', async () => {
+  const media = fakeMedia(CAMS);
+  const ui = await mount({ media });
+  await pick(ui, 'ai-camera-head', 'a1');
+  media.opened.length = 0;
+  media.unplug('a1'); await wait(300);
+  assert.match(ui.$('ai-camera-status').textContent, /Head Camera.*đã bị ngắt.*Alpha Cam/);
+  assert.match(ui.$('ai-camera-head').selectedOptions[0].textContent, /Alpha Cam · 1111:2222 — đã ngắt/);
+  assert.deepEqual(media.opened, []);                                                                             // Beta and Gamma were NOT opened instead
+  media.plug({ deviceId: 'a1', label: 'Alpha Cam (1111:2222)' }); await wait(300);
+  assert.deepEqual(media.opened, ['a1']);
+  assert.equal(ui.$('ai-camera-status').textContent, '');
+  ui.dispose();
+});
+
+test('cameras: another Head camera needs its own calibration, and unplugging an unrelated camera does not reopen anything', async () => {
+  const media = fakeMedia(CAMS);
+  const ui = await mount({ media, calibration: { points: 5, rmsMm: 2, hasTray: true } });
+  await pick(ui, 'ai-camera-head', 'a1');
+  ui.window.localStorage.getItem('vista.ai.setup.v1');
+  const calibrate = ui.$('ai-calibrate'); calibrate.disabled = false;                                             // the calibration of this camera is saved by the panel itself
+  await pick(ui, 'ai-camera-head', 'b2');
+  assert.match(ui.$('ai-setup').querySelector('summary').textContent, /Thiết lập/);
+  media.opened.length = 0; media.unplug('c3'); await wait(300);
+  assert.deepEqual(media.opened, []);
+  ui.dispose();
+});
+
+test('cameras: exposure is set per camera, applied to that camera only, and restored with it', async () => {
+  const media = fakeMedia(CAMS);
+  const ui = await mount({ media });
+  await pick(ui, 'ai-camera-head', 'a1'); await pick(ui, 'ai-camera-wrist', 'b2');
+  const head = ui.$('ai-exposure-head'); head.value = '120'; head.dispatchEvent(new ui.window.Event('change', { bubbles: true })); await wait(100);
+  assert.deepEqual(media.applied, [['a1', 120]]);                                                                 // not the Wrist camera
+  const saved = JSON.parse(ui.window.localStorage.getItem('vista.camera.v2'));
+  assert.deepEqual(saved.exposure, { 'Alpha Cam|1111:2222': 120 });
+  const kept = Object.fromEntries(Object.keys(ui.window.localStorage).map((k) => [k, ui.window.localStorage.getItem(k)]));
+  ui.dispose();
+  const again = fakeMedia(CAMS);
+  const second = await mount({ media: again, storage: kept });
+  assert.deepEqual(again.applied, [['a1', 120]]);                                                                 // re-applied on open, only for the camera that has a value
+  assert.equal(second.$('ai-exposure-head').value, '120'); assert.equal(second.$('ai-exposure-wrist').value, '');
+  second.dispose();
 });

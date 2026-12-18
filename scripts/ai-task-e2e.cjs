@@ -156,6 +156,12 @@ async function main() {
 
     await page.click(q('ai-method-hybrid'));
     await page.select(q('ai-source'), '');
+    // Nothing is chosen for the Operator: pick the Head camera from the list, then the Wrist camera (view-only in this method).
+    await page.waitForFunction((sel) => [...(document.querySelector(sel)?.options || [])].some((o) => o.value && o.value !== '__missing'), { timeout: 20000 }, q('ai-camera-head'));
+    const firstCamera = (id) => page.$eval(q(id), (select) => [...select.options].find((o) => o.value && o.value !== '__missing')?.value);
+    await page.select(q('ai-camera-head'), await firstCamera('ai-camera-head'));
+    await sleep(1500);
+    await page.select(q('ai-camera-wrist'), await firstCamera('ai-camera-wrist'));
     await sleep(2500);
     const lit = await page.$eval(q('ai-canvas-top'), (c) => c.getContext('2d').getImageData(320, 240, 1, 1).data.reduce((a, b) => a + b, 0));
     assert.ok(lit > 0, 'no live camera preview');

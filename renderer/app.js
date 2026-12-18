@@ -2,6 +2,7 @@ import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { mountLoginRobot } from './login-robot.js';
 import { mountVlaDemo } from './vla-panel.js';
 import { mountAiTask } from './ai-panel.js';
+import * as cameraConfig from './camera-config.mjs';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
@@ -891,7 +892,7 @@ async function robotControlStationView() {
       chip('Action guard', svc?.guard ? (svc.guard.installed ? `ĐANG BẬT · đã từ chối ${svc.guard.refusals} lệnh${svc.guard.lastRefusal ? ` (gần nhất: ${svc.guard.lastRefusal})` : ''}` : 'CHƯA CÀI — không điều khiển') : 'chưa chạy', svc?.guard?.installed ? (svc.guard.refusals ? 'warn' : 'ok') : svc?.state === 'RUNNING' ? 'bad' : ''),
       chip('Operator', status?.operator?.authorized ? (status.operator.expiresAt ? `đã xác thực · phiên làm mới tự động (token còn ${Math.max(0, Math.round((status.operator.expiresAt - Date.now()) / 60000))} phút)` : 'đã xác thực') : `CHƯA XÁC THỰC (${status?.operator?.reason || 'đăng nhập Operator'})`, status?.operator?.authorized ? 'ok' : 'bad'),
       chip('Quyền robot', owner),
-      chip('Camera', 'NOT CONNECTED'),
+      chip('Camera', cameraConfig.summary(cameraConfig.load(localStorage)), cameraConfig.load(localStorage).head ? '' : 'warn'),
       status?.lastRefusal ? chip('Từ chối', `${status.lastRefusal.gate}: ${status.lastRefusal.reason}`, 'bad') : ''
     );
     const view = stationView(status, shown);
