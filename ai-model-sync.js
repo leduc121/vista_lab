@@ -23,6 +23,16 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const FRESH_MS = 60_000;
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
 
+const COLOUR = /^[a-z]{3,16}$/;
+const PLACES = ['tray', 'box', 'bin'];
+/** The tasks the School Administrator declared for a checkpoint (first one; null when absent or malformed: nothing is guessed). */
+function readTask(r) {
+  const t = Array.isArray(r.supportedTasks) ? r.supportedTasks[0] : null;
+  if (!t || typeof t.task !== 'string' || t.task.length < 3 || t.task.length > 200 || !Array.isArray(t.objects) || !t.objects.length || !Array.isArray(t.destinations) || !t.destinations.length) return null;
+  if (!t.objects.every((o) => o === null || (typeof o === 'string' && COLOUR.test(o))) || !t.destinations.every((d) => PLACES.includes(d))) return null;
+  return { task: t.task, objects: t.objects, destinations: t.destinations };
+}
+
 /** Strict reading of one server row. Anything unexpected drops the row: it is shown as not usable rather than guessed at. */
 function normalizeSyncModel(row) {
   if (!row || typeof row !== 'object') return null;
@@ -37,7 +47,7 @@ function normalizeSyncModel(row) {
   return {
     id: row.id, name: row.name.slice(0, 120), version: String(row.version || '').slice(0, 64), license: String(row.license || '').slice(0, 300), source: String(row.source || '').slice(0, 300),
     type: r.type, repo: r.huggingFaceId, revision: r.revision, checksumSha256: row.checksumSha256, cameras: (Array.isArray(r.cameras) ? r.cameras : []).filter((c) => /^[a-z0-9_]{1,24}$/.test(c)),
-    origin: r.origin === 'huggingface' ? 'huggingface' : 'catalogue', backbone, physicalAcceptance: row.physicalAcceptance === 'ACCEPTED' ? 'ACCEPTED' : 'NOT_ACCEPTED', updatedAt: String(row.updatedAt || ''),
+    origin: r.origin === 'huggingface' ? 'huggingface' : 'catalogue', backbone, task: readTask(r), physicalAcceptance: row.physicalAcceptance === 'ACCEPTED' ? 'ACCEPTED' : 'NOT_ACCEPTED', updatedAt: String(row.updatedAt || ''),
   };
 }
 
@@ -51,6 +61,19 @@ class ModelSync {
 
   _registry() {
     try { return JSON.parse(this.readFile(path.join(this.home, 'models.json'))); } catch { return {}; }
+  }
+
+  /**
+   * The vision planner reads what each checkpoint is declared to do from this file. It is written only from a successful read of the server, so an administrator's
+   * declaration reaches the station with the next sync and an offline station keeps the last one it saw. A failure to write never breaks the sync.
+   */
+  _writeTasks(models) {
+    try {
+      const tasks = {};
+      for (const m of models || []) if (m.task) tasks[m.repo] = { ...m.task, note: 'Declared in the school AI model registry.' };
+      fs.mkdirSync(this.home, { recursive: true });
+      fs.writeFileSync(path.join(this.home, 'registry-tasks.json'), JSON.stringify(tasks, null, 1));
+    } catch (error) { this.log(`registry-tasks.json was not written: ${error.message}`); }
   }
 
   /** ready / not_downloaded / downloading / incompatible / error, for one synced model. */
@@ -72,6 +95,7 @@ class ModelSync {
     try {
       const data = await this.auth.getModelSync();
       this.last = { at: this.now(), organizationId: data.organizationId, models: data.models, error: null };
+      this._writeTasks(data.models);
     } catch (error) {
       this.last = { at: this.now(), organizationId: null, models: [], error: String(error.message || error).replace(/^Error: /, '') };
     }

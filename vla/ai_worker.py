@@ -229,16 +229,21 @@ def plan_hybrid(request, task, images, state, source, sample):
 
 
 # ---- learned policies: ACT and SmolVLA ----------------------------------------------------------------------------------------------------
+def _declared(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def known_tasks():
-    """What each checkpoint is KNOWN to have been trained for. The built-in entries, plus <VISTA_VLA_HOME>/model-tasks.json where the operator declares a checkpoint's tasks
+    """What each checkpoint is KNOWN to have been trained for. The built-in entries, plus the declarations the School Administrator made in the web registry (synced to <VISTA_VLA_HOME>/registry-tasks.json) and, only for a checkpoint the registry does not declare, <VISTA_VLA_HOME>/model-tasks.json where the operator declares its tasks
     after reading its dataset and model card: {repo: {task, objects: [colours] or [null] for "any, colour not distinguished", destinations: [tray|box|bin]}}.
     Importing a checkpoint declares nothing: without an entry it is refused, because nothing says what it can do."""
     known = dict(TASKS)
-    try:
-        declared = json.loads((HOME / 'model-tasks.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return known
-    for repo, entry in (declared.items() if isinstance(declared, dict) else ()):
+    registry = _declared(HOME / 'registry-tasks.json')
+    for repo, entry in list(registry.items()) + [(r, e) for r, e in _declared(HOME / 'model-tasks.json').items() if r not in registry]:
         try:
             objects = tuple(entry['objects'])
             destinations = tuple(entry['destinations'])

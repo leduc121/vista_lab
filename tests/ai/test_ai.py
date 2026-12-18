@@ -584,6 +584,23 @@ class ModelTasks(unittest.TestCase):
             finally:
                 ai_worker.HOME = old
 
+    def test_a_registry_declaration_wins_over_the_local_file_and_needs_no_json_editing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            old = ai_worker.HOME; ai_worker.HOME = Path(folder)
+            try:
+                Path(folder, 'registry-tasks.json').write_text(json.dumps({'team/act': {'task': 'Pick a block into the tray', 'objects': ['red', None], 'destinations': ['tray']}}))
+                Path(folder, 'model-tasks.json').write_text(json.dumps({'team/act': {'task': 'old', 'objects': ['blue'], 'destinations': ['box']},
+                                                                        'team/other': {'task': 'Other', 'objects': ['green'], 'destinations': ['box']}}))
+                known = ai_worker.known_tasks()
+                self.assertEqual(known['team/act']['task'], 'Pick a block into the tray')
+                self.assertEqual(known['team/other']['task'], 'Other')      # the local file still covers a checkpoint the registry does not declare
+                self.assertEqual(ai_worker.check_task('team/act', language.parse('Pick up the red cube and place it in the tray.'))['task'], 'Pick a block into the tray')
+                with self.assertRaises(ai_worker.Refused):
+                    ai_worker.check_task('team/act', language.parse('Pick up the red cube and place it into the black box.'))
+            finally:
+                ai_worker.HOME = old
+
 
 class FakeDriver:
     """A follower that follows its targets exactly. It is not a robot: results from it are software evidence only."""

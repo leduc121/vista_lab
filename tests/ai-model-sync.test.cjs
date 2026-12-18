@@ -46,6 +46,23 @@ test('normalizeSyncModel accepts a pinned ACT/SmolVLA row and drops anything unp
   ]) assert.equal(normalizeSyncModel(bad), null);
 });
 
+test('a task declared in the web registry reaches the station with the sync; a bad declaration and an offline sync change nothing', async () => {
+  const good = { task: 'Pick a block into the tray', objects: ['red', null], destinations: ['tray'] };
+  assert.deepEqual(normalizeSyncModel(row({}, { supportedTasks: [good] })).task, good);
+  for (const bad of [[{ ...good, objects: ['Red;'] }], [{ ...good, destinations: ['sink'] }], [{ ...good, task: 'x' }], [{ ...good, objects: [] }], 'x', []]) assert.equal(normalizeSyncModel(row({}, { supportedTasks: bad })).task, null);
+  assert.equal(normalizeSyncModel(row()).task, null);                          // importing declares nothing
+  const f = fixture({ models: [row({}, { supportedTasks: [good] })] });
+  await f.sync.refresh({ force: true });
+  const file = path.join(f.home, 'registry-tasks.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8'))['team/act-x'], { ...good, note: 'Declared in the school AI model registry.' });
+  f.state.syncError = 'offline';
+  await f.sync.refresh({ force: true });
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8'))['team/act-x']);          // the last declaration stays while the server cannot be read
+  f.state.syncError = null; f.state.models = [row()];
+  await f.sync.refresh({ force: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});             // removed in the registry, removed here
+});
+
 test('view: not_downloaded, ready, and a same-commit checkpoint with other bytes is incompatible (never run)', async () => {
   let f = fixture();
   assert.equal((await f.sync.refresh()).models[0].state, 'not_downloaded');

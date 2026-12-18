@@ -144,6 +144,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const sample = () => data?.samples?.find((s) => s.id === sourceSelect.value) || null;
   const model = () => (schoolModel()?.state === 'ready' ? data?.models?.find((m) => m.repo === modelSelect.value) || null : null);
   const slots = () => memory.method === 'hybrid' ? ['top'] : (model()?.cameras || []).filter((c) => !c.includes('empty_camera')).map((c) => c.replace('observation.images.', ''));
+  // The Wrist camera is only shown, so the Operator can watch the jaws when the Head camera is blocked. It is never planned from, never sent with a plan and never used to move
+  // the robot: that needs a camera-to-gripper calibration, which does not exist yet.
+  const viewOnly = () => (memory.method === 'hybrid' ? ['wrist'] : []);
   const setBar = (bar, fraction) => { bar.firstChild.style.transform = `scaleX(${Math.max(0, Math.min(1, fraction))})`; };
   const lift = (veil) => { veil.classList.add('gone'); };
 
@@ -231,10 +234,11 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     if (chosen && (!prompt.value || data.samples.some((s) => s.prompt === prompt.value))) prompt.value = memory.prompt = chosen.prompt;
     const figures = [];
     let live = false, failed = false;
-    for (const slot of slots()) {
+    for (const slot of [...slots(), ...(chosen ? [] : viewOnly())]) {
+      const watch = viewOnly().includes(slot);
       const canvas = h('canvas', { width: '640', height: '480', 'data-testid': `ai-canvas-${slot}`, onclick: (event) => clickImage(slot, event) });
       canvases[slot] = canvas;
-      const caption = h('figcaption', {}, SLOT_LABEL[slot] || slot);
+      const caption = h('figcaption', {}, watch ? `${SLOT_LABEL[slot]} · chỉ để quan sát ngàm` : SLOT_LABEL[slot] || slot);
       const figure = h('figure', {}, canvas, caption);
       figures.push(figure);
       if (chosen) {
@@ -263,8 +267,10 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
         picker.replaceChildren(...devices.filter((d) => !LAPTOP_CAMERA.test(d.label)).map((d, i) => h('option', { value: d.deviceId }, d.label || `Camera ${i + 1}`)));
         picker.value = stream.getVideoTracks()[0].getSettings().deviceId || '';
-        live = true;
-      } catch (error) { failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Chọn ảnh mẫu để thử.`; picker.remove(); }
+        if (!watch) live = true;
+      } catch (error) {
+        if (watch) { caption.textContent = `${SLOT_LABEL[slot]}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Không ảnh hưởng việc chạy.`; canvas.remove(); picker.remove(); continue; }
+        failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${error?.message && /camera/i.test(error.message) ? error.message : 'không mở được camera'}. Chọn ảnh mẫu để thử.`; picker.remove(); }
     }
     cameras.replaceChildren(...figures);
     cameras.dataset.count = String(figures.length);
@@ -406,6 +412,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   function grab() {
     const frames = {};
     for (const [slot, video] of Object.entries(videos)) {
+      if (viewOnly().includes(slot)) continue;
       const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
       canvas.getContext('2d').drawImage(video, 0, 0, 640, 480);
       frames[slot] = canvas.toDataURL('image/jpeg', 0.92);
