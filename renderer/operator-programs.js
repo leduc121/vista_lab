@@ -2,7 +2,7 @@
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { EXECUTION_STATES, listProblem, preflightText, programFacts, resultText, sessionRun, simulationText, startBlocker } from './program-panel-model.mjs';
+import { EXECUTION_STATES, SOURCE_LABELS, listProblem, matchesSource, preflightText, programFacts, resultText, reviewText, sessionRun, simulationText, sourceOf, startBlocker, titleOf } from './program-panel-model.mjs';
 import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
@@ -12,6 +12,7 @@ let dismissed = null;   // the finished run the Operator has closed
 const when = (value) => (value ? new Date(value).toLocaleString('vi-VN') : '—');
 const robotName = (program) => { const r = program?.context?.robot; return r ? `${r.name} · ${r.serialNo}` : program?.robotId || '—'; };
 const modeBadge = (h, program) => h('span', { class: `op-badge ${program.physical ? 'bad' : 'warn'}` }, program.physical ? 'ROBOT THẬT' : 'FOLLOWER GIẢ');
+const sourceBadge = (h, item) => h('span', { class: `op-badge ${sourceOf(item) === 'CODING_STUDIO' ? 'accent' : ''}`, 'data-source': sourceOf(item) }, SOURCE_LABELS[sourceOf(item)]);
 const title = (h, heading, subline, ...actions) => h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, heading), subline ? h('p', { class: 'view-subline' }, subline) : ''), h('div', { class: 'op-head-actions' }, ...actions));
 
 /** Always-visible Stop while an approved program runs, whatever screen the Operator is on. */
@@ -23,8 +24,8 @@ export function stopBar({ h, bridge }) {
   return {
     el,
     update(status, sessionExpired = false) {
-      el.hidden = !status?.running;
-      text.textContent = status?.stopping ? 'Đang dừng chương trình…' : 'Chương trình đã duyệt đang chạy';
+      el.hidden = !(status?.running || status?.aiRunning);
+      text.textContent = status?.aiRunning ? 'Tác vụ AI đang điều khiển robot' : status?.stopping ? 'Đang dừng chương trình…' : 'Chương trình đã duyệt đang chạy';
       note.textContent = sessionExpired ? 'Phiên Operator đã hết hạn. Stop vẫn hoạt động.' : '';
     },
   };
@@ -47,7 +48,7 @@ export function overviewView({ h, bridge, every, sheet, go }) {
       card('Quyền điều khiển motor', owner === 'NONE' ? 'Đang rảnh' : owner, owner === 'NONE' ? 'Chưa tiến trình nào giữ motor' : 'Một chủ tại một thời điểm'),
       card('Chạy chương trình đã duyệt', programs?.enabled ? 'Đã cấu hình' : 'Chưa cấu hình', programs?.enabled ? (programs.commissioned ? 'Có file commissioning robot thật' : 'Chỉ follower giả') : 'Thiếu execution.json hoặc Edge agent', programs?.enabled ? 'ok' : 'warn'),
       card('Teleoperation', lab?.service?.state || 'STOPPED', 'Quản lý ở Robot Control Station'),
-      card('Lượt thực thi', run, programs?.running ? programs.program?.context?.assignmentTitle : programs?.last?.program?.context?.assignmentTitle, programs?.running ? 'warn' : ''));
+      card('Lượt thực thi', run, programs?.running ? titleOf(programs.program) : programs?.last?.program ? titleOf(programs.last.program) : '', programs?.running ? 'warn' : ''));
   }, 2000);
 }
 
@@ -90,7 +91,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
 
   const start = async (program) => {
     const c = program.context || {};
-    const what = `${c.studentName || '?'} · ${c.assignmentTitle || '?'} · ${c.robot?.name || program.robotId}`;
+    const what = `${SOURCE_LABELS[sourceOf(program)]} · ${c.studentName || '?'} · ${titleOf(program)} · ${c.robot?.name || program.robotId}`;
     const question = program.physical
       ? `CHẠY TRÊN ROBOT THẬT?\n\n${what}\n\nTay robot sẽ chuyển động. Bạn đang đứng tại robot, tay robot được đỡ, đã sẵn sàng cắt nguồn. Khi kết thúc hoặc Stop, torque tắt và tay có thể sụp.`
       : `Chạy trên FOLLOWER GIẢ?\n\n${what}`;
@@ -104,16 +105,18 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const c = program.context || {};
     const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, posed: posed(), supported });
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+    const coding = sourceOf(program) === 'CODING_STUDIO';
     const gradeText = c.grade && c.grade.score !== null && c.grade.score !== undefined ? `${c.grade.score}${c.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
     const versionText = `${c.versionNumber ? `v${c.versionNumber}` : '—'}${c.attemptNumber ? ` · lần nộp ${c.attemptNumber}` : ''}${c.sourceSha256 ? ` · sha ${String(c.sourceSha256).slice(0, 10)}` : ''}`;
-    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-execution-id': program.id || '' },
-      h('div', { class: 'program-card-head' }, h('h3', {}, c.assignmentTitle || 'Chương trình'), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
+    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-source': sourceOf(program), 'data-execution-id': program.id || '' },
+      h('div', { class: 'program-card-head' }, h('h3', {}, titleOf(program)), sourceBadge(h, program), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'),
         ...fact('Lớp', c.classroomName || '—'),
-        ...fact('Mã bài nộp', program.submissionId ? String(program.submissionId).slice(0, 8) : '—'),
-        ...fact('Phiên bản', versionText),
-        ...fact('Điểm', gradeText),
+        ...(coding
+          ? [...fact('Mã yêu cầu', String(program.codingStudioRequestId || '—').slice(0, 8)), ...fact('Ngôn ngữ', c.language === 'blockly' ? 'Blockly' : c.language === 'python' ? 'Python' : '—'),
+            ...fact('SHA-256', c.sourceSha256 ? String(c.sourceSha256).slice(0, 12) : '—'), ...fact('Instructor', reviewText(c.instructorReview))]
+          : [...fact('Mã bài nộp', program.submissionId ? String(program.submissionId).slice(0, 8) : '—'), ...fact('Phiên bản', versionText), ...fact('Điểm', gradeText)]),
         ...fact('Robot', robotName(program)),
         ...fact('Mô phỏng', simulationText(c.simulation)),
         ...fact('Phê duyệt', c.approvedBy || '—'),
@@ -135,22 +138,25 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   };
 
   // Search and filter act on the list already fetched (the whole approved queue); they never change what the server holds.
-  let query = '', classroomFilter = '';
+  let query = '', classroomFilter = '', sourceFilter = 'all';
   const searchBox = h('input', { type: 'search', class: 'op-search', placeholder: 'Tìm học sinh, mã, bài tập…', 'aria-label': 'Tìm chương trình đã duyệt', oninput: (e) => { query = e.target.value; paintPrograms(); } });
   const classroomSelect = h('select', { class: 'op-filter', 'aria-label': 'Lọc theo lớp', onchange: (e) => { classroomFilter = e.target.value; paintPrograms(); } });
+  const sourceSelect = h('select', { class: 'op-filter', 'aria-label': 'Lọc theo nguồn chương trình', 'data-testid': 'source-filter', onchange: (e) => { sourceFilter = e.target.value; paintPrograms(); } },
+    h('option', { value: 'all' }, 'Tất cả nguồn'), h('option', { value: 'assignment' }, 'Assignment'), h('option', { value: 'coding_studio' }, 'Coding Studio'));
   const programHost = h('div', {}), countLine = h('div', { class: 'faint', 'aria-live': 'polite', 'data-testid': 'program-count' });
   const matches = (p) => {
     const c = p.context || {};
     if (classroomFilter && c.classroomName !== classroomFilter) return false;
+    if (!matchesSource(p, sourceFilter)) return false;
     const q = query.trim().toLowerCase();
-    return !q || [c.studentName, c.studentCode, c.assignmentTitle, c.courseTitle, c.classroomName].some((v) => String(v || '').toLowerCase().includes(q));
+    return !q || [c.studentName, c.studentCode, c.assignmentTitle, c.programTitle, c.courseTitle, c.classroomName].some((v) => String(v || '').toLowerCase().includes(q));
   };
   const ranCard = (run) => {
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
     const [label, tone] = EXECUTION_STATES[run.state] || [run.state, 'bad'];
     const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
-    return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '' },
-      h('div', { class: 'program-card-head' }, h('h3', {}, run.assignmentTitle || 'Chương trình'), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
+    return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '', 'data-source': sourceOf(run) },
+      h('div', { class: 'program-card-head' }, h('h3', {}, titleOf(run)), sourceBadge(h, run), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', run.studentName ? `${run.studentName}${run.studentCode ? ` · ${run.studentCode}` : ''}` : '—'),
         ...fact('Lớp', run.className || '—'),
@@ -188,9 +194,9 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...others.map((r) => r.className)].filter(Boolean))].sort();
     if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
     const shown = programs.filter(matches);
-    const shownOthers = (tab === 'ran' ? ran : others).filter((r) => matches({ context: { ...r, classroomName: r.className } }));
+    const shownOthers = (tab === 'ran' ? ran : others).filter((r) => matches({ sourceType: r.sourceType, context: { ...r, classroomName: r.className } }));
     // repaint only when something on screen changes, and keep what the Operator had opened
-    const key = JSON.stringify([tab, query, classroomFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), shownOthers, supported, preflight, posed()]);
+    const key = JSON.stringify([tab, query, classroomFilter, sourceFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), shownOthers, supported, preflight, posed()]);
     if (key === paintedKey && programHost.childElementCount) return;
     paintedKey = key;
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
@@ -232,7 +238,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect), runNote, countLine, programHost);
+      tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect, sourceSelect), runNote, countLine, programHost);
     paintPrograms();
   }
 
@@ -248,7 +254,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const view = { id, viewer: null, closed: false, telemetry: {}, timer: null, replay: null, replayTimer: null };
     const replayButton = h('button', { class: 'ghost', hidden: true, onclick: () => (view.replay && !view.replay.done ? endReplay() : beginReplay()) }, 'Phát lại');
     page.replaceChildren(h('div', { class: 'execution-view' },
-      title(h, program.context?.assignmentTitle || 'Thực thi chương trình',
+      title(h, titleOf(program) === 'Chương trình' ? 'Thực thi chương trình' : titleOf(program),
         `${program.context?.studentName || '—'} · ${robotName(program)} · lượt ${id.slice(0, 8)}`, modeBadge(h, program), badge),
       h('div', { class: 'execution-main' },
         h('section', { class: 'execution-stage' }, h('div', { class: 'execution-stage-bar' }, source, camera), holder, outside),

@@ -12,6 +12,8 @@ const { RememberedSession } = require('./remembered-session');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
 const { VlaDemo } = require('./vla-demo');
+const { AiTask } = require('./ai-task');
+const { ModelSync } = require('./ai-model-sync');
 const { EdgeRobotRuntime } = require('./robot-runtime');
 const { EdgeSupervisor } = require('./edge-supervisor');
 const { DeviceProvisioning } = require('./device-provisioning');
@@ -681,6 +683,74 @@ app.whenReady().then(() => {
     allows: (robotId) => binding.allows(robotId),
     log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
   programs = loadPrograms();
+  // AI Task: planning in the VLA environment; the robot only through the station agent's safety parts, under the same arbiter (ai-task.js)
+  const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
+  // closed-loop rollout: the panel owns the live cameras, so the main process asks it for fresh frames once per block of actions and takes exactly the answer to that request
+  const frameRequests = new Map();
+  const requestFrames = (seq) => new Promise((resolve, reject) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return reject(new Error('no_window'));
+    const timer = setTimeout(() => { frameRequests.delete(seq); reject(new Error('no_frames')); }, 12_000);
+    frameRequests.set(seq, { resolve, timer });
+    mainWindow.webContents.send('ai:rollout-need', seq);
+  });
+  const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog, frames: requestFrames });
+  const modelSync = new ModelSync({ auth: operatorAuth, python: vla.python, dir: vla.dir, log: stationLog, autoVerify: true, robotId: () => { try { return binding.current()?.binding?.robotId || null; } catch { return null; } } });
+  const aiProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('ai:progress', progress); };
+  app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); modelSync.cancel(); });
+  registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
+  registerHandle('ai:detect', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.detect(request); });   // read only: camera frame in, boxes out
+  registerHandle('ai:verify', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.verifyPlacement(request); });   // read only: a fresh frame in, "is the bulb in the chosen hole" out
+  registerHandle('ai:detect-stop', async () => { await operatorAuth.assertAuthorized(); return { stopped: aiTask.stopDetect() }; });
+  // Models of this school: read from the server, matched with this computer. Read only apart from the one-at-a-time download the Operator asks for.
+  registerHandle('ai:models', async (options) => { await operatorAuth.assertAuthorized(); return modelSync.refresh({ force: options?.force === true }); });
+  registerHandle('ai:model-verify', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.verifyLocal(String(repo || '')); });
+  registerHandle('ai:model-download', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.download(String(repo || '')); });
+  registerHandle('ai:plan', async (request) => {
+    await operatorAuth.assertAuthorized();
+    if (request?.method === 'act' || request?.method === 'smolvla') await modelSync.assertAllowed(String(request.model || ''));   // the school must still allow it, and these exact bytes must be here
+    return aiTask.makePlan(request, aiProgress);
+  });
+  registerHandle('ai:cancel', async () => { await operatorAuth.assertAuthorized(); return aiTask.cancel(); });
+  registerHandle('ai:pose', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); return aiTask.readPose(); });
+  // Calibration points. The station binding is verified once, when calibration begins; each point then re-checks only the Operator (one round trip) before the
+  // robot is read. The timing of each phase is returned so a slow click can be traced to its cause.
+  let calibrationBound = false;
+  registerHandle('ai:calibration-begin', async () => { await operatorAuth.assertAuthorized(); await requireStationConsistent(); calibrationBound = true; const reset = aiTask.resetCalibrationPoints(); aiTask.warmPoseReader(); return reset; });
+  registerHandle('ai:calibration-point', async (pixel, index) => {
+    const started = Date.now();
+    await operatorAuth.assertAuthorized();
+    if (!calibrationBound) throw new Error('calibration_not_started');
+    const checkedAt = Date.now();
+    const point = await aiTask.addCalibrationPoint(pixel, Number.isInteger(index) ? index : null);
+    return { ...point, timing: { checkMs: checkedAt - started, readMs: Date.now() - checkedAt } };
+  });
+  registerHandle('ai:calibration-undo', async () => { await operatorAuth.assertAuthorized(); return aiTask.undoCalibrationPoint(); });
+  registerHandle('ai:calibration-reset', async () => { await operatorAuth.assertAuthorized(); return aiTask.resetCalibrationPoints(); });
+  registerHandle('ai:offsets-get', async () => { await operatorAuth.assertAuthorized(); return aiTask.graspOffsets(); });
+  registerHandle('ai:offsets-save', async (offsets) => { await operatorAuth.assertAuthorized(); return aiTask.saveGraspOffsets(offsets); });
+  registerHandle('ai:calibration-save', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.saveCalibration(request); });
+  registerHandle('ai:rollout-frames', (seq, frames, meta) => {      // answers a request the main process made itself; nothing to start or move
+    const pending = frameRequests.get(seq);
+    if (!pending || !frames || typeof frames !== 'object') return { accepted: false };
+    frameRequests.delete(seq); clearTimeout(pending.timer);
+    const clean = {};
+    for (const [slot, url] of Object.entries(frames).slice(0, 3)) if (/^[a-z]{1,12}$/.test(slot) && typeof url === 'string' && url.startsWith('data:image/') && url.length < 3_000_000) clean[slot] = url;
+    const slotMeta = {};
+    for (const [slot, m] of Object.entries(meta && typeof meta === 'object' ? meta : {}).slice(0, 3)) if (clean[slot] && m && typeof m === 'object') slotMeta[slot] = { seq: Number.isFinite(m.seq) ? m.seq : null, ageMs: Number.isFinite(m.ageMs) ? m.ageMs : null, fps: Number.isFinite(m.fps) ? m.fps : null };
+    pending.resolve({ images: clean, meta: slotMeta });
+    return { accepted: true };
+  });
+  registerHandle('ai:start', async (planId, supported, options) => {
+    await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
+    if (programs?.status().running) throw new Error('program_already_running');
+    robotStation.disarmHardware();
+    const planModel = aiTask.planModel();
+    if (planModel) await modelSync.assertAllowed(planModel);        // disabled since the plan was made, or the account lost the right: nothing new starts
+    return aiTask.start(String(planId), { supported: supported === true, allows: (robotId) => binding.allows(robotId), durationS: options?.durationS });
+  });
+  registerHandle('ai:run-status', () => aiTask.runStatus());
+  registerHandle('ai:stop', () => ({ stopping: aiTask.stop() }));
   const edgeHome = (process.env.NODE_ENV === 'test' && process.env.VISTA_SETUP_TEST_EDGE_HOME) || app.getPath('home');
   simWorker = new SimWorker({ ...installedPaths(edgeHome), log: stationLog,
     identity: () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')).identity; } catch { return null; } } });
@@ -703,14 +773,14 @@ app.whenReady().then(() => {
     beforeSwitch: async () => { simWorker.stop(); detachLeLabView(); robotStation.disarmHardware(); await robotStation.stop().catch(() => {}); },
     // the station reads the new files at once; an Operator authorised for the previous school does not carry over
     afterSwitch: async () => { programs = loadPrograms(); operatorAuth.logout(); resetPair(); } });
-  registerHandle('program:status', () => (programs ? programs.status() : { enabled: false }));
+  registerHandle('program:status', () => ({ ...(programs ? programs.status() : { enabled: false }), aiRunning: aiTask.runStatus().running }));
   registerHandle('program:recording', () => (programs ? programs.recording() : { id: null, samples: [], truncated: false }));
   registerHandle('program:history', async () => {
     await operatorAuth.assertAuthorized();
     const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
     try {
-      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"'));   // other events never push runs out
-      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"') || line.includes('"ai_run_finished"'));   // other events never push runs out
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event === 'ai_run_finished') return [{ at: row.at || null, id: null, assignmentTitle: `AI Task (${row.method}): ${row.prompt}`, state: row.state, code: row.code || null, physical: true, durationMs: row.durationMs || null }]; if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, sourceType: program.sourceType === 'CODING_STUDIO' ? 'CODING_STUDIO' : 'ASSIGNMENT', programTitle: program.context?.programTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
   registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return binding.labSession(operatorAuth.handover()?.token); });
@@ -738,7 +808,7 @@ app.whenReady().then(() => {
     programs.start(String(id), { supported: supported === true });
     return programs.status();
   });
-  registerHandle('program:stop', () => ({ stopping: programs ? programs.stop() : false }));
+  registerHandle('program:stop', () => { const ai = aiTask.stop(); return { stopping: (programs ? programs.stop() : false) || ai }; });
   registerHandle('simulation:select-model', async () => {
     requireLocalSession();
     const result = await dialog.showOpenDialog(mainWindow, {

@@ -222,7 +222,7 @@ function pinCalibration({ pairFile, executionFile, role, name }) {
 }
 
 // ---- exclusive hardware ownership ---------------------------------------------------------------------------------------------------------------
-const OWNERS = Object.freeze({ NONE: 'NONE', LELAB_TELEOP: 'MANUAL_TELEOPERATION', LELAB_CALIBRATION: 'CALIBRATION', PHYSICAL_LESSON: 'PHYSICAL_LESSON_EXECUTION', APPROVED_PROGRAM: 'APPROVED_PROGRAM_EXECUTION' });
+const OWNERS = Object.freeze({ NONE: 'NONE', LELAB_TELEOP: 'MANUAL_TELEOPERATION', LELAB_CALIBRATION: 'CALIBRATION', PHYSICAL_LESSON: 'PHYSICAL_LESSON_EXECUTION', APPROVED_PROGRAM: 'APPROVED_PROGRAM_EXECUTION', AI_TASK: 'AI_TASK_EXECUTION' });
 
 /** One owner at a time. LeLab teleop/calibration and the VISTA Edge (physical connection, arming or a lesson) never overlap. */
 class HardwareArbiter {

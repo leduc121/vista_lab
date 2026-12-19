@@ -1,6 +1,8 @@
 import { mountTwinViewer, parseTwinFrame } from './twin-viewer.js';
 import { mountLoginRobot } from './login-robot.js';
 import { mountVlaDemo } from './vla-panel.js';
+import { mountAiTask } from './ai-panel.js';
+import * as cameraConfig from './camera-config.mjs';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
 import { overviewView, programsView, stopBar } from './operator-programs.js';
@@ -543,10 +545,12 @@ function operatorModelsView() {
     } catch (error) { list.replaceChildren(); notice.textContent = error.message.includes('not_available') ? 'The model registry is not available on this server yet.' : error.message.includes('not_authorized') ? 'This account cannot view the model registry of the configured school. Check the school bound to this station.' : `Model catalogue unavailable: ${error.message}`; }
     finally { loading = false; }
   };
-  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Chạy thử mô hình VLA trên observation mẫu (chỉ hiển thị, không điều khiển robot), và xem danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
+  const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Điều khiển SO-101 bằng câu lệnh: xem trước trên Digital Twin rồi Start. Kèm danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
   const demo = h('section', { class: 'op-tile vla-workspace' });
   mountVlaDemo({ h, bridge, host: demo, onDispose: (fn) => timers.push(fn) });
-  page.append(heading, demo, h('h2', {}, 'Danh mục model của trường'), notice, list);
+  const task = h('section', { class: 'op-tile vla-workspace' });
+  mountAiTask({ h, bridge, host: task, onDispose: (fn) => timers.push(fn) });
+  page.append(heading, task, h('details', { 'data-testid': 'vla-demo-details' }, h('summary', {}, 'Import model Hugging Face và demo suy luận SmolVLA'), demo), h('h2', {}, 'Danh mục model của trường'), notice, list);
   void refresh();
 }
 
@@ -556,7 +560,7 @@ function operatorHistoryView() {
   const load = async () => {
     notice.textContent = 'Loading local execution records…';
     try { const rows = await bridge.programHistory();
-      list.replaceChildren(...rows.map((row) => h('article', { class: 'program-card' }, h('div', { class: 'program-card-head' }, h('h3', {}, row.assignmentTitle || 'Approved program'), h('span', { class: `op-badge ${row.state === 'SUCCEEDED' ? 'ok' : 'warn'}` }, row.state || 'UNKNOWN')),
+      list.replaceChildren(...rows.map((row) => h('article', { class: 'program-card' }, h('div', { class: 'program-card-head' }, h('h3', {}, row.assignmentTitle || row.programTitle || 'Approved program'), h('span', { class: 'op-badge', 'data-source': row.sourceType === 'CODING_STUDIO' ? 'CODING_STUDIO' : 'ASSIGNMENT' }, row.sourceType === 'CODING_STUDIO' ? 'Coding Studio' : 'Assignment'), h('span', { class: `op-badge ${row.state === 'SUCCEEDED' ? 'ok' : 'warn'}` }, row.state || 'UNKNOWN')),
         h('dl', { class: 'program-summary' }, h('dt', {}, 'Execution'), h('dd', {}, row.id || '—'), h('dt', {}, 'Robot'), h('dd', {}, row.robotName || row.robotId || '—'), h('dt', {}, 'Student'), h('dd', {}, row.studentName || '—'), h('dt', {}, 'Date'), h('dd', {}, row.at ? new Date(row.at).toLocaleString() : '—'), h('dt', {}, 'Duration'), h('dd', {}, row.durationMs ? `${Math.round(row.durationMs / 1000)} s` : '—')),
         row.code || row.detail ? h('details', {}, h('summary', {}, 'Error/result details'), h('pre', {}, [row.code, row.detail].filter(Boolean).join('\n'))) : '')));
       notice.textContent = rows.length ? `Showing ${rows.length} recent local execution records. Server-side completion history is not exposed by the current Desktop contract.` : 'No completed execution records are available in this station log yet.';
@@ -888,7 +892,7 @@ async function robotControlStationView() {
       chip('Action guard', svc?.guard ? (svc.guard.installed ? `ĐANG BẬT · đã từ chối ${svc.guard.refusals} lệnh${svc.guard.lastRefusal ? ` (gần nhất: ${svc.guard.lastRefusal})` : ''}` : 'CHƯA CÀI — không điều khiển') : 'chưa chạy', svc?.guard?.installed ? (svc.guard.refusals ? 'warn' : 'ok') : svc?.state === 'RUNNING' ? 'bad' : ''),
       chip('Operator', status?.operator?.authorized ? (status.operator.expiresAt ? `đã xác thực · phiên làm mới tự động (token còn ${Math.max(0, Math.round((status.operator.expiresAt - Date.now()) / 60000))} phút)` : 'đã xác thực') : `CHƯA XÁC THỰC (${status?.operator?.reason || 'đăng nhập Operator'})`, status?.operator?.authorized ? 'ok' : 'bad'),
       chip('Quyền robot', owner),
-      chip('Camera', 'NOT CONNECTED'),
+      chip('Camera', cameraConfig.summary(cameraConfig.load(localStorage)), cameraConfig.load(localStorage).head ? '' : 'warn'),
       status?.lastRefusal ? chip('Từ chối', `${status.lastRefusal.gate}: ${status.lastRefusal.reason}`, 'bad') : ''
     );
     const view = stationView(status, shown);

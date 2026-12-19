@@ -1,0 +1,39 @@
+{
+ "evidence": "VERIFIED_SIMULATION",
+ "driver": "FakeDriver (no serial port, no motor)",
+ "station": "installed vista_edge agent, real commissioning limits, MuJoCo path check",
+ "runs": {
+  "good": {
+   "state": "COMPLETED",
+   "code": null,
+   "commands": 399,
+   "waypoints": 319,
+   "simulatedSeconds": 20.0,
+   "telemetrySamples": 399,
+   "torqueOff": true
+  },
+  "good+stop": {
+   "state": "STOPPED",
+   "code": "STOP_REQUESTED",
+   "commands": 40,
+   "waypoints": 319,
+   "torqueOff": true
+  },
+  "left": {
+   "state": "COMPLETED",
+   "code": null,
+   "commands": 418,
+   "waypoints": 338,
+   "simulatedSeconds": 20.9,
+   "telemetrySamples": 418,
+   "torqueOff": true
+  },
+  "left+stop": {
+   "state": "STOPPED",
+   "code": "STOP_REQUESTED",
+   "commands": 40,
+   "waypoints": 338,
+   "torqueOff": true
+  }
+ }
+}

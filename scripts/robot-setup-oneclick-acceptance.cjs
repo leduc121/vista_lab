@@ -118,19 +118,35 @@ async function main() {
 
 
   const stepStates = () => page.$$eval('[data-step]', (els) => Object.fromEntries(els.map((el) => [el.dataset.step, el.dataset.state])));
-  const open = async () => { await click(id('open-robot-setup')); await page.waitForSelector(id('connect')); };
+  // Current flow (1.0.0): there is one Operator sign-in. Robot Setup is opened from Devices & Station and has no password fields of its own.
+  const open = async () => {
+    await page.waitForSelector('input[type="password"], [data-k="devices"]');
+    if (await page.$('input[type="password"]')) {
+      await page.$eval('input[type="email"]', (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }, 'admin-both@example.test');
+      await page.$eval('input[type="password"]', (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }, f.PASSWORD);
+      await page.$$eval('button', (els) => els.find((b) => /Đăng nhập Operator/.test(b.textContent)).click());
+    }
+    await page.waitForSelector(`${id('connect')}, [data-k="devices"]`);      // a station without a valid binding goes straight to Robot Setup
+    if (!(await page.$(id('connect')))) {
+      await page.$eval('[data-k="devices"]', (el) => el.click());
+      await page.waitForFunction(() => [...document.querySelectorAll('button')].some((b) => /Thiết lập robot/.test(b.textContent)));
+      await page.$$eval('button', (els) => els.find((b) => /Thiết lập robot/.test(b.textContent)).click());
+    }
+    await page.waitForSelector(id('connect'));
+  };
   const screen = (name) => page.waitForSelector(`[data-screen="${name}"]`);
   const diskBinding = () => JSON.parse(fs.readFileSync(path.join(station.configDir, 'execution.json'), 'utf8'));
   const countCalls = (re) => backend.state.calls.filter((c) => re.test(c)).length;
-  const fill = async () => { await type('email', 'admin-both@example.test'); await type('password', f.PASSWORD); };
+  const fill = async () => { await page.waitForSelector(id('account')); };   // Setup works in the Operator session: no credentials to type
   const choose = async (robotId) => { await page.waitForSelector(id('resource')); await page.select(id('resource'), `${f.ORG_NEW}:${robotId}`); await page.waitForSelector(`${id('connect')}:not([disabled])`); };
 
   try {
     // -- Follower not detected: clear failure, nothing provisioned -------------------------------------------------------------------------
     await launch('WRONGSERIAL0001'); await open();
-    assert.equal(await page.$eval(id('connect'), (el) => el.disabled), true, 'no credentials, no click');
+    assert.match(await text(id('account')), /Đã đăng nhập/, 'Setup works in the Operator session');
+    assert.equal(await page.$('input[type="password"]'), null, 'Setup has no password field of its own');
     await shot('01-form');
-    await fill(); await click(id('connect'));
+    await fill();
     await choose(f.ROBOT_NEW); await shot('02-choose-resource');
     const devicesBefore = backend.state.devices.size;
     await click(id('connect')); await screen('failed');
@@ -143,7 +159,7 @@ async function main() {
     await quit();
 
     // -- the full run: confirmation, animated progress, ROBOT CONNECTED --------------------------------------------------------------------
-    await launch(); await open(); await fill(); await click(id('connect')); await choose(f.ROBOT_NEW);
+    await launch(); await open(); await fill(); await choose(f.ROBOT_NEW);
     await click(id('connect')); await screen('confirm');
     assert.match(await text('.rw-actions'), /Tạm ngưng/);
     assert.equal(backend.state.devices.get(f.DEVICE_OLD).status, 'active', 'nothing suspended before the person confirms');
@@ -151,11 +167,11 @@ async function main() {
     slow.ms = 200;
     await click(id('confirm')); await screen('running');
     await until(async () => (await stepStates()).identity === 'running' || (await stepStates()).binding === 'running', 'mid-run');
-    await shot('05-running'); assert.ok(await page.$('.rw-spinner'), 'spinner is shown');
+    await shot('05-running'); assert.ok(await page.$('.rw-loader .rw-swirl'), 'the loading swirl is shown');
     await page.waitForSelector('[data-screen="success"]', { timeout: 60000 }); slow.ms = 0;
-    assert.equal(await text(id('result-title')), 'ROBOT CONNECTED');
-    assert.equal(await text(id('model')), 'SO-101 Follower');
-    assert.equal(await text(id('station')), 'Connected'); assert.equal(await text(id('edge')), 'Online'); assert.equal(await text(id('configuration')), 'Verified');
+    assert.match(await text(id('result-title')), /^robot connected$/i);
+    assert.match(await text(id('resource')), /SO101 New · NEW-002/);      // school and robot of the account, as named on the Web
+    assert.match(await text(id('edge')), /online/i); assert.equal(await text(id('configuration')), 'Verified');
     assert.equal(diskBinding().boundRobotId, f.ROBOT_NEW); assert.equal('commissioning' in diskBinding(), false, 'physical execution stays off');
     assert.equal(station.calibrationBytes(), calibration);
     assert.equal(backend.state.devices.get(f.DEVICE_OLD).status, 'suspended');
@@ -167,7 +183,7 @@ async function main() {
 
     // -- run again: nothing is created, nothing changes -------------------------------------------------------------------------------------
     const devices = backend.state.devices.size, bytes = station.bytes();
-    await page.reload(); await open(); await fill(); await click(id('connect')); await choose(f.ROBOT_NEW); await click(id('connect')); await screen('success');
+    await page.reload(); await open(); await fill(); await choose(f.ROBOT_NEW); await click(id('connect')); await screen('success');
     assert.equal(backend.state.devices.size, devices); assert.deepEqual(station.bytes(), bytes); assert.equal(countCalls(/DELETE|revoke/), 0);
     pass('a second run reuses the identity, changes no file and creates no device');
     assert.deepEqual(errors, []); pass('no renderer errors');

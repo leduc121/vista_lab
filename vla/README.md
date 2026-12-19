@@ -38,3 +38,6 @@ These samples are part of the training data, so the numbers show that inputs and
 ## Test
     node --test tests/vla-demo.test.cjs         # wrapper, gates, no robot path
     node scripts/vla-demo-e2e.cjs out/          # real app: sign-in (local stand-in), import, three inferences; needs the environment above
+
+## AI Task
+`ai_worker.py` (plan: hybrid / ACT / SmolVLA) and `ai_execute.py` (station follower) are described in `docs/desktop/AI_VLA.md`. YOLO is optional: `pip install ultralytics` in this environment and set `VISTA_YOLO_WEIGHTS`.

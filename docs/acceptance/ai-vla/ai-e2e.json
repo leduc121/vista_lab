@@ -1,0 +1,38 @@
+{
+ "application": "dist/phase6-candidate/linux-unpacked/vista-lab-station",
+ "runs": [
+  {
+   "ms": 3916,
+   "error": "",
+   "preview": "Gắp khối đỏ và đặt vào khay | CÓ KẾ HOẠCH | Vật (bàn) | x 23.1 cm, y 3.5 cm → đặt x 25.7, y -10.0 cm | Quỹ đạo | 15.9 s · tối đa 30°/s · đầu gắp thấp nhất 15 mm | Chỉ xem trước, chưa chạy được robot thật: | Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file). | Chưa đọc tư thế thật của robot."
+  },
+  {
+   "ms": 216,
+   "error": "Chỉ hỗ trợ gắp (pick) và gắp-đặt (pick and place). (UNSUPPORTED_ACTION)",
+   "preview": ""
+  },
+  {
+   "ms": 8748,
+   "error": "",
+   "preview": "Gắp khối và đặt vào thùng | CÓ KẾ HOẠCH | Model | lichtphyz/act_v3_aug_desktop @ 4a34c2c774 | Suy luận | 0.388 s trên NVIDIA GeForce GTX 1650 · nạp 0.92 s · VRAM 284 MB · RAM 1389 MB | Quỹ đạo | 4.8 s · tối đa 30°/s · đầu gắp thấp nhất -5.4 mm · chậm lại 1.41× | Chỉ xem trước, chưa chạy được robot thật: | Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file). | Chưa đọc tư thế thật của robot. | Action dự đoán (100 bước)"
+  },
+  {
+   "ms": 29361,
+   "error": "",
+   "preview": "Gắp khối và đặt vào hộp | CÓ KẾ HOẠCH | Model | Elbarbary/so101_smolvla @ 3df582afb9 | Suy luận | 1.09 s trên NVIDIA GeForce GTX 1650 · nạp 20.72 s · VRAM 1277 MB · RAM 3731 MB | Quỹ đạo | 3.1 s · tối đa 30°/s · đầu gắp thấp nhất 44.7 mm · chậm lại 1.86× | Chỉ xem trước, chưa chạy được robot thật: | Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file). | Chưa đọc tư thế thật của robot. | Action dự đoán (50 bước)"
+  },
+  {
+   "ms": 334,
+   "error": "",
+   "preview": "Gắp khối đỏ, nhấc lên rồi đặt lại chỗ cũ | KHÔNG CHẠY ĐƯỢC |  | Không thấy vật red trong ảnh. (OBJECT_NOT_FOUND) |  | Chỉ xem trước, chưa chạy được robot thật: | Chưa đọc tư thế thật của robot. | Không có quỹ đạo để chạy."
+  }
+ ],
+ "runtime": "Môi trường AI sẵn sàng: LeRobot 0.6.2 · torch 2.11.0+cu130 · NVIDIA GeForce GTX 1650 · mỗi lần chỉ nạp một model.",
+ "live": "Trực tiếp · 4.0 FPS · 5 ms · 1 vật",
+ "stationLog": [
+  "{\"at\":\"2026-12-17T02:41:57.613Z\",\"event\":\"ai_plan\",\"method\":\"hybrid\",\"model\":null,\"refusal\":null,\"waypoints\":319,\"physicalReady\":false}",
+  "{\"at\":\"2026-12-17T02:42:15.995Z\",\"event\":\"ai_plan\",\"method\":\"act\",\"model\":\"lichtphyz/act_v3_aug_desktop\",\"refusal\":null,\"waypoints\":96,\"physicalReady\":false}",
+  "{\"at\":\"2026-12-17T02:42:49.468Z\",\"event\":\"ai_plan\",\"method\":\"smolvla\",\"model\":\"Elbarbary/so101_smolvla\",\"refusal\":null,\"waypoints\":63,\"physicalReady\":false}",
+  "{\"at\":\"2026-12-17T02:43:00.207Z\",\"event\":\"ai_plan\",\"method\":\"hybrid\",\"model\":null,\"refusal\":\"OBJECT_NOT_FOUND\",\"waypoints\":0,\"physicalReady\":false}"
+ ]
+}

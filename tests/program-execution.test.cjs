@@ -53,6 +53,16 @@ test('completion history records approved submission identity, hashes, duration,
   assert.equal(JSON.stringify(event).includes('print(secret)'), false);
 });
 
+test('completion history keeps the source and the title of a Coding Studio program (no Course or Assignment)', async () => {
+  const events = [];
+  const program = { id: ID, robotId: 'r', sourceType: 'CODING_STUDIO', submissionId: null, sourceSha256: 'a'.repeat(64), planSha256: 'b'.repeat(64), steps: [{ op: 'home' }], valid: true, context: { studentName: 'Student', programTitle: 'Wave the arm', assignmentTitle: null, courseTitle: null, robot: { name: 'SO-101' } } };
+  const { run, spawned } = rig({ list: [program], log: (event) => events.push(event), now: () => 1000 });
+  await run.list(); run.start(ID); const child = spawned.at(-1);
+  child.say({ type: 'result', state: 'COMPLETED', engine: 'fake-follower', physical: false }); child.emit('exit', 0);
+  const event = events.find((entry) => entry.event === 'program_finished');
+  assert.equal(event.program.sourceType, 'CODING_STUDIO'); assert.equal(event.program.context.programTitle, 'Wave the arm'); assert.equal(event.program.submissionId, null);
+});
+
 test('start is refused while Teleoperation holds the motors, and for anything that was not listed as a valid approved program', async () => {
   const { run, arbiter, spawned } = rig({ list: [{ id: ID, steps: [], valid: false }] });
   assert.throws(() => run.start(ID), /not_listed/);

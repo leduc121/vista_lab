@@ -17,13 +17,15 @@ const USABLE_OWNERSHIP = ['assigned', 'unconfirmed'];
  * The Operator's approved-programs queue: EVERY page of GET /devices/me/robot-executions (keyset cursor), not just the first. A class with more approvals
  * than one page used to show only the first ones. Rows repeated across pages are kept once; the page count is bounded so a misbehaving server cannot loop forever.
  */
+/** This station knows both kinds of approved program. A server (or Edge client) that does not know the parameter simply sends assignments, as before. */
+const QUEUE_SOURCES = 'ASSIGNMENT,CODING_STUDIO';
 const QUEUE_PAGE_SIZE = 50;
 const QUEUE_MAX_PAGES = 40;
 async function readApprovedQueue(request, url) {
   const seen = new Map();
   let cursor = null;
   for (let page = 0; page < QUEUE_MAX_PAGES; page += 1) {
-    const query = `limit=${QUEUE_PAGE_SIZE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const query = `limit=${QUEUE_PAGE_SIZE}&sources=${QUEUE_SOURCES}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
     const data = await request(`${url}?${query}`);
     for (const execution of data.executions || []) if (execution && execution.id && !seen.has(execution.id)) seen.set(execution.id, execution);
     cursor = data.nextCursor || null;
@@ -198,7 +200,7 @@ class StationApi {
         device = await this._request(`${base}/devices/me`, { token: accessToken });
       }
       return { state: 'active', device,
-        labSession: (operatorToken) => this._request(`${base}/devices/me/robot-executions/lab-session`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
+        labSession: (operatorToken) => this._request(`${base}/devices/me/robot-executions/lab-session?sources=${QUEUE_SOURCES}`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
         pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
     } catch (error) {
       this.deviceTokens?.delete(cacheKey);

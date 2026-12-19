@@ -25,7 +25,7 @@ HOME = Path(os.environ.get('VISTA_VLA_HOME') or Path.home() / '.local/share/vist
 REGISTRY = HOME / 'models.json'
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$')
 REVISION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_./-]{0,99}$')
-SUPPORTED = ('smolvla',)
+SUPPORTED = ('smolvla', 'act')
 MODEL_FILES = ['config.json', 'model.safetensors', 'policy_preprocessor*', 'policy_postprocessor*', 'train_config.json', 'README.md']
 PROCESSOR_FILES = ['*.json', '*.txt', '*.model']           # tokenizer + image processor of the backbone; its weights are inside the policy checkpoint
 MAX_MODEL_BYTES = 4 * 1024 ** 3
@@ -82,6 +82,11 @@ def check_contract(config, preprocessor):
     action = (config.get('output_features') or {}).get('action', {}).get('shape')
     if state != [6] or action != [6]:
         raise Refused('INCOMPATIBLE_SCHEMA', f'Cần state 6 giá trị và action 6 giá trị (SO-100/SO-101); checkpoint: state {state}, action {action}.')
+    if config.get('type') == 'act':
+        # ACT names its own cameras; ai_worker.py asks the operator for exactly those views
+        if not 1 <= len(visual_features(config)) <= 2:
+            raise Refused('INCOMPATIBLE_CAMERAS', 'Checkpoint ACT phải dùng 1 hoặc 2 camera.')
+        return
     rename = next((step.get('config', {}).get('rename_map') or {} for step in preprocessor.get('steps', []) if step.get('registry_name') == 'rename_observations_processor'), {})
     provided = {rename.get(f'observation.images.{camera}', f'observation.images.{camera}') for camera in samples()['cameras']}
     # LeRobot fills `empty_camera_N` itself (masked padding the checkpoint was trained with); every real camera must come from the sample
@@ -90,7 +95,7 @@ def check_contract(config, preprocessor):
         raise Refused('INCOMPATIBLE_CAMERAS', f"Checkpoint cần thêm ảnh mà mẫu không có: {', '.join(missing)}.")
 
 
-def import_model(repo, revision):
+def import_model(repo, revision, backbone_revision=None):
     if not REPO_RE.match(repo) or not REVISION_RE.match(revision) or '..' in revision:
         raise Refused('BAD_REPOSITORY', 'Nhập repository dạng owner/name và revision hợp lệ.')
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
@@ -112,23 +117,28 @@ def import_model(repo, revision):
     try:
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig   # noqa: F401  registers the "smolvla" config type
+        from lerobot.policies.act.configuration_act import ACTConfig   # noqa: F401
         PreTrainedConfig.from_pretrained(folder)          # a config written by another LeRobot version is refused now, not at the first run
     except ImportError:
         raise
     except Exception as error:
         raise Refused('INCOMPATIBLE_VERSION', f'Checkpoint được lưu bằng phiên bản LeRobot không tương thích ({type(error).__name__}).') from None
-    emit('progress', stage='Tải tokenizer và image processor của backbone…')
-    backbone = config.get('vlm_model_name')
-    if not backbone or not REPO_RE.match(backbone):
-        raise Refused('NOT_A_POLICY', 'config.json không khai báo backbone hợp lệ.')
-    backbone_info = HfApi().model_info(backbone)
-    backbone_folder = snapshot_download(backbone, revision=backbone_info.sha, allow_patterns=PROCESSOR_FILES)
+    backbone = backbone_revision = backbone_folder = None
+    if config['type'] == 'smolvla':
+        emit('progress', stage='Tải tokenizer và image processor của backbone…')
+        backbone = config.get('vlm_model_name')
+        if not backbone or not REPO_RE.match(backbone):
+            raise Refused('NOT_A_POLICY', 'config.json không khai báo backbone hợp lệ.')
+        if backbone_revision is not None and not re.fullmatch(r'[0-9a-f]{40}', backbone_revision):
+            raise Refused('BAD_REPOSITORY', 'Revision của backbone phải là commit 40 ký tự.')
+        backbone_revision = backbone_revision or HfApi().model_info(backbone).sha     # the school's pin when given, else the current commit
+        backbone_folder = str(snapshot_download(backbone, revision=backbone_revision, allow_patterns=PROCESSOR_FILES))
     emit('progress', stage='Tính checksum…')
     card = info.card_data
     record = {
         'repo': repo, 'revision': info.sha, 'path': str(folder), 'architecture': config['type'], 'license': (card.license if card else None) or 'unknown',
         'datasets': [d for d in ([card.datasets] if card and isinstance(card.datasets, str) else (card.datasets if card else None) or [])], 'sizeBytes': sizes['model.safetensors'], 'sha256': sha256(folder / 'model.safetensors'),
-        'backbone': backbone, 'backboneRevision': backbone_info.sha, 'backbonePath': str(backbone_folder), 'cameras': visual_features(config), 'chunkSize': config.get('chunk_size'),
+        'backbone': backbone, 'backboneRevision': backbone_revision, 'backbonePath': backbone_folder, 'cameras': visual_features(config), 'chunkSize': config.get('chunk_size'),
         'importedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
     }
     HOME.mkdir(parents=True, exist_ok=True)
@@ -160,6 +170,8 @@ def infer(repo, sample_id, prompt, seed, device):
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
     if device == 'cuda' and not torch.cuda.is_available():
         raise Refused('NO_GPU', 'Không có GPU CUDA.')
+    if record['architecture'] != 'smolvla':
+        raise Refused('UNSUPPORTED_ARCHITECTURE', 'Demo này chỉ chạy SmolVLA; chạy ACT ở mục AI Task.')
     folder = Path(record['path'])
     if not (folder / 'model.safetensors').is_file():
         raise Refused('MODEL_FILES_MISSING', 'File checkpoint không còn trên máy; hãy import lại.')
@@ -207,6 +219,7 @@ def main(argv=None):
     imp = sub.add_parser('import')
     imp.add_argument('--repo', required=True)
     imp.add_argument('--revision', default='main')
+    imp.add_argument('--backbone-revision', default=None)
     run = sub.add_parser('run')
     run.add_argument('--model', required=True)
     run.add_argument('--sample', required=True)
@@ -222,7 +235,7 @@ def main(argv=None):
         if args.command == 'status':
             return emit('result', runtime=runtime(), models=list(registry().values()), samples=samples())
         if args.command == 'import':
-            return import_model(args.repo, args.revision)
+            return import_model(args.repo, args.revision, args.backbone_revision)
         return infer(args.model, args.sample, args.prompt, args.seed, args.device)
     except Refused as error:
         emit('error', code=error.code, message=str(error))

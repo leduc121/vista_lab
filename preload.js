@@ -31,6 +31,37 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
     ipcRenderer.on('policy:frame', listener);
     return () => ipcRenderer.removeListener('policy:frame', listener);
   },
+  aiStatus: () => ipcRenderer.invoke('ai:status'),
+  aiModels: (options) => ipcRenderer.invoke('ai:models', options),
+  aiModelDownload: (repo) => ipcRenderer.invoke('ai:model-download', repo),
+  aiModelVerify: (repo) => ipcRenderer.invoke('ai:model-verify', repo),
+  aiPlan: (request) => ipcRenderer.invoke('ai:plan', request),
+  aiDetect: (request) => ipcRenderer.invoke('ai:detect', request),
+  aiVerify: (request) => ipcRenderer.invoke('ai:verify', request),
+  aiDetectStop: () => ipcRenderer.invoke('ai:detect-stop'),
+  aiCancel: () => ipcRenderer.invoke('ai:cancel'),
+  aiPose: () => ipcRenderer.invoke('ai:pose'),
+  aiCalibrationBegin: () => ipcRenderer.invoke('ai:calibration-begin'),
+  aiCalibrationPoint: (pixel, index) => ipcRenderer.invoke('ai:calibration-point', pixel, index),
+  aiCalibrationUndo: () => ipcRenderer.invoke('ai:calibration-undo'),
+  aiCalibrationReset: () => ipcRenderer.invoke('ai:calibration-reset'),
+  aiOffsetsGet: () => ipcRenderer.invoke('ai:offsets-get'),
+  aiOffsetsSave: (offsets) => ipcRenderer.invoke('ai:offsets-save', offsets),
+  aiCalibrationSave: (request) => ipcRenderer.invoke('ai:calibration-save', request),
+  aiStart: (planId, supported, options) => ipcRenderer.invoke('ai:start', planId, supported, options),
+  aiRolloutFrames: (seq, frames, meta) => ipcRenderer.invoke('ai:rollout-frames', seq, frames, meta),
+  onAiRolloutNeed: (callback) => {
+    const listener = (_event, seq) => callback(seq);
+    ipcRenderer.on('ai:rollout-need', listener);
+    return () => ipcRenderer.removeListener('ai:rollout-need', listener);
+  },
+  aiRunStatus: () => ipcRenderer.invoke('ai:run-status'),
+  aiStop: () => ipcRenderer.invoke('ai:stop'),
+  onAiProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('ai:progress', listener);
+    return () => ipcRenderer.removeListener('ai:progress', listener);
+  },
   vlaStatus: () => ipcRenderer.invoke('vla:status'),
   vlaImport: (repo, revision) => ipcRenderer.invoke('vla:import', repo, revision),
   vlaRun: (request) => ipcRenderer.invoke('vla:run', request),

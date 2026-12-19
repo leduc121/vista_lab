@@ -13,6 +13,7 @@
  */
 const { trustedBase } = require('./api');
 
+const { normalizeSyncModel } = require('./ai-model-sync');
 const REQUIRED = 'robot.control';
 
 const DEFAULT_OPERATOR_ROLES = Object.freeze(['instructor', 'school_admin']);
@@ -176,6 +177,45 @@ class OperatorAuth {
     const data = await response.json().catch(() => null);
     if (!Array.isArray(data)) throw new Error('model_catalogue_response_invalid');
     return { organizationId, items: data.map(normalizeSchoolModel).filter(Boolean) };
+  }
+
+  /**
+   * Active, ready models of this school with the pins a station needs to fetch and verify them (GET .../ai-models/sync). Read only; the token stays in main.
+   * Needs education.ai_model.view (an Instructor has it); it is independent of robot.control, which `assertAuthorized` already required for this Operator.
+   */
+  async getModelSync() {
+    await this.assertAuthorized();
+    const organizationId = this.verified?.organizationId;
+    if (!organizationId) throw new Error('model_sync_organization_missing');
+    const cfg = this.getConfig();
+    const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API');
+    let response;
+    try { response = await this.fetchImpl(`${base}/education-admin/organizations/${encodeURIComponent(organizationId)}/ai-models/sync`, { method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${this.session.token}` }, signal: AbortSignal.timeout(15000) }); }
+    catch { throw new Error('model_sync_unavailable'); }
+    if (response.status === 503) throw new Error('model_sync_not_available');
+    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 || response.status === 404 ? 'model_sync_not_authorized' : `model_sync_http_${response.status}`);
+    const data = await response.json().catch(() => null);
+    if (!data || data.organizationId !== organizationId || !Array.isArray(data.models)) throw new Error('model_sync_response_invalid');   // another school's answer is never accepted
+    return { organizationId, generatedAt: String(data.generatedAt || ''), models: data.models.map(normalizeSyncModel).filter(Boolean) };
+  }
+
+  /**
+   * Tell the server what this station computed for a downloaded checkpoint (POST .../ai-models/:id/verifications). Evidence about one file on one station; the server
+   * compares it with the registered pin and keeps the outcome per robot. Never carries the checkpoint.
+   */
+  async reportModelVerification(modelId, body) {
+    await this.assertAuthorized();
+    const organizationId = this.verified?.organizationId;
+    if (!organizationId || !/^[0-9a-f-]{36}$/i.test(String(modelId))) throw new Error('model_verification_invalid');
+    const cfg = this.getConfig();
+    const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API');
+    let response;
+    try {
+      response = await this.fetchImpl(`${base}/education-admin/organizations/${encodeURIComponent(organizationId)}/ai-models/${encodeURIComponent(modelId)}/verifications`, { method: 'POST', redirect: 'error',
+        headers: { Authorization: `Bearer ${this.session.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: body.revision, artifactSha256: body.artifactSha256, robotId: body.robotId, runtime: body.runtime }), signal: AbortSignal.timeout(15000) });
+    } catch { throw new Error('model_verification_unavailable'); }
+    if (!response.ok) throw new Error(`model_verification_http_${response.status}`);
+    return response.json().catch(() => ({}));
   }
 
   /** For the main process only: lets Robot Setup continue this verified session. */
