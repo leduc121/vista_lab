@@ -1,3 +1,13 @@
+# VISTA Lab Station 1.2.0 (candidate)
+
+## Changes since 1.1.0
+- Approved Programs shows two kinds of approved program: **Assignment** submissions and **Coding Studio** requests (programs a Student wrote on their own and an Instructor approved). A filter splits the queue (All / Assignments / Coding Studio) and the history; each item carries a source badge.
+- A Coding Studio item shows its own fields: program title and description, language (Python / Blockly), student and classroom, the Instructor's review and score, the source SHA-256, the MuJoCo simulation result, the robot and who approved it. Assignment-only fields are not shown (no "undefined"/"null").
+- The same gates apply to both kinds: preview, Digital Twin, pose preflight, Operator confirmation, claim, Start, STOP, telemetry, result, Return to Rest. The Operator cannot edit an approved program.
+- Compatible both ways: the station asks the server for `sources=ASSIGNMENT,CODING_STUDIO`; a server or Edge client that does not know it sends Assignment programs only. An older Desktop never asks, so it never receives a Coding Studio program.
+- New result text for an approval the Instructor withdrew after approving (`REVIEW_REVOKED`).
+- Vision + FK/IK, ACT, SmolVLA, camera setup and calibration are unchanged from 1.1.0.
+
 # VISTA Lab Station 1.1.0 (candidate)
 
 ## Changes since 1.0.0

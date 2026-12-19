@@ -96,6 +96,7 @@ async function main() {
       await page.click(q(`ai-method-${method}`));
       await page.select(q('ai-source'), sample);
       await sleep(400);
+      if (method === 'hybrid') await page.select(q('ai-detector'), 'color');   // the colour samples; with the halogen weights present the panel defaults to YOLO
       await page.$eval(q('ai-prompt'), (el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }, prompt);
     };
     const plan = async (shot) => {
@@ -105,15 +106,27 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('[data-testid="ai-task-preview"] h3') || document.querySelector('[data-testid="ai-error"]').textContent, { timeout: 10 * 60000 });
       const result = { ms: Date.now() - began, error: await text('ai-error'), preview: await page.$eval(q('ai-task-preview'), (el) => el.innerText.split('\n').slice(0, 24).join(' | ')) };
       await sleep(3500);   // let the twin play into the motion before the picture
+      if (!result.error && /CÓ KẾ HOẠCH/.test(result.preview)) {   // a plan with a trajectory (a refused plan has nothing to play): the real Digital Twin must play the plan to its end on its own, with no further click
+        await page.waitForFunction(() => [...document.querySelectorAll('.ai-twin-note')].some((n) => /hết/.test(n.textContent)), { timeout: 120000 });
+        result.twinPlayedToEnd = true;
+      }
       if (shot) { await page.$eval(q('ai-task-preview'), (el) => el.closest('.op-tile').scrollIntoView()); await page.screenshot({ path: path.join(out, shot) }); }
-      assert.equal(await page.$eval(q('ai-start'), (el) => el.disabled), true, 'Start must stay locked for a sample observation');
+      if (!result.error) {
+        // Run in real mode on a sample observation must plan, explain why it cannot run the robot, and start nothing
+        await page.waitForFunction(() => !document.querySelector('[data-testid="ai-run-button"]').disabled, { timeout: 60000 });
+        await page.click(q('ai-mode-real')); await page.click(q('ai-run-button')); await sleep(600);
+        await page.waitForFunction(() => !document.querySelector('[data-testid="ai-run-button"]').disabled, { timeout: 10 * 60000 });
+        assert.equal(await page.$eval(q('ai-stop'), (el) => el.disabled), true, 'a sample observation must never start the robot');
+        assert.match(await text('ai-error'), /camera|robot|Không thấy vật/i, `the refusal must be explained; error="${await text('ai-error')}" hint="${await text('ai-start-hint')}"`);
+        await page.click(q('ai-mode-sim'));
+      }
       record.runs.push(result);
       return result;
     };
 
     await choose('hybrid', 'table', 'Move the red block into the tray.');
     let r = await plan('ai-hybrid.png');
-    assert.equal(r.error, ''); assert.match(r.preview, /CÓ KẾ HOẠCH/); assert.ok(await page.$(`${q('ai-twin')} canvas`), 'no twin');
+    assert.equal(r.error, ''); assert.equal(r.twinPlayedToEnd, true, 'the Twin must play the plan to its end'); assert.match(r.preview, /CÓ KẾ HOẠCH/); assert.ok(await page.$(`${q('ai-twin')} canvas`), 'no twin');
     console.log(`PASS hybrid ${r.ms} ms: ${r.preview.slice(0, 220)}`);
 
     await choose('hybrid', 'table', 'Throw the red block.');
@@ -143,11 +156,21 @@ async function main() {
 
     await page.click(q('ai-method-hybrid'));
     await page.select(q('ai-source'), '');
+    // Nothing is chosen for the Operator: pick the Head camera from the list, then the Wrist camera (view-only in this method).
+    await page.waitForFunction((sel) => [...(document.querySelector(sel)?.options || [])].some((o) => o.value && o.value !== '__missing'), { timeout: 20000 }, q('ai-camera-head'));
+    const firstCamera = (id) => page.$eval(q(id), (select) => [...select.options].find((o) => o.value && o.value !== '__missing')?.value);
+    await page.select(q('ai-camera-head'), await firstCamera('ai-camera-head'));
+    await sleep(1500);
+    await page.select(q('ai-camera-wrist'), await firstCamera('ai-camera-wrist'));
     await sleep(2500);
     const lit = await page.$eval(q('ai-canvas-top'), (c) => c.getContext('2d').getImageData(320, 240, 1, 1).data.reduce((a, b) => a + b, 0));
     assert.ok(lit > 0, 'no live camera preview');
+    // The Wrist camera is shown beside the Head camera for the Operator to watch the jaws; it is view-only (never part of the plan request).
+    const wristShown = await page.$(q('ai-canvas-wrist'));
+    assert.ok(wristShown, `no Wrist camera view in the hybrid panel: ${await page.$eval(q('ai-cameras'), (c) => c.innerText)}`);
+    console.log('PASS Wrist camera view beside the Head camera (view-only)');
     // Live detection: starts with the camera, stays at 3-5 FPS or less, stops when the method changes (the detector child must be gone).
-    const detectors = () => { try { return Number(require('node:child_process').execSync("pgrep -fc '[a]i_worker.py detect-stream' || true", { encoding: 'utf8' }).trim() || 0); } catch { return 0; } };
+    const detectors = () => { try { return Number(require('node:child_process').execSync(`pgrep -fc '[${path.join(ROOT, 'vla')[0]}]${path.join(ROOT, 'vla').slice(1)}/ai_worker.py detect-stream' || true`, { encoding: 'utf8' })   /* only this test's own workers: an installed Desktop running elsewhere is not counted */.trim() || 0); } catch { return 0; } };
     await page.waitForFunction(() => /FPS/.test(document.querySelector('[data-testid="ai-live"]')?.textContent || ''), { timeout: 60000 });
     await sleep(4000);
     const liveText = await text('ai-live'); record.live = liveText;
