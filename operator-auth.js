@@ -199,6 +199,25 @@ class OperatorAuth {
     return { organizationId, generatedAt: String(data.generatedAt || ''), models: data.models.map(normalizeSyncModel).filter(Boolean) };
   }
 
+  /**
+   * Tell the server what this station computed for a downloaded checkpoint (POST .../ai-models/:id/verifications). Evidence about one file on one station; the server
+   * compares it with the registered pin and keeps the outcome per robot. Never carries the checkpoint.
+   */
+  async reportModelVerification(modelId, body) {
+    await this.assertAuthorized();
+    const organizationId = this.verified?.organizationId;
+    if (!organizationId || !/^[0-9a-f-]{36}$/i.test(String(modelId))) throw new Error('model_verification_invalid');
+    const cfg = this.getConfig();
+    const base = trustedBase(String(cfg.educationApi || '').replace(/\/+$/, ''), '/api/v1', 'VISTA_EDUCATION_API');
+    let response;
+    try {
+      response = await this.fetchImpl(`${base}/education-admin/organizations/${encodeURIComponent(organizationId)}/ai-models/${encodeURIComponent(modelId)}/verifications`, { method: 'POST', redirect: 'error',
+        headers: { Authorization: `Bearer ${this.session.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: body.revision, artifactSha256: body.artifactSha256, robotId: body.robotId, runtime: body.runtime }), signal: AbortSignal.timeout(15000) });
+    } catch { throw new Error('model_verification_unavailable'); }
+    if (!response.ok) throw new Error(`model_verification_http_${response.status}`);
+    return response.json().catch(() => ({}));
+  }
+
   /** For the main process only: lets Robot Setup continue this verified session. */
   handover() { return this.isAuthorized() ? { ...this.session } : null; }
 
