@@ -15,8 +15,8 @@ const smol = () => row({ id: 'm2', name: 'Smol' }, { type: 'smolvla', huggingFac
 function fixture({ models = [row()], syncError = null, registry = {}, present = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vista-sync-'));
   fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify(registry));
-  const state = { models, syncError, spawns: [], present };
-  const auth = { getModelSync: async () => { if (state.syncError) throw new Error(state.syncError); return { organizationId: 'org', models: state.models.map(normalizeSyncModel).filter(Boolean) }; } };
+  const state = { models, syncError, spawns: [], present, reports: [], reportError: null, disk: SUM };
+  const auth = { reportModelVerification: async (id, body) => { if (state.reportError) throw new Error(state.reportError); state.reports.push({ id, ...body }); return {}; }, getModelSync: async () => { if (state.syncError) throw new Error(state.syncError); return { organizationId: 'org', models: state.models.map(normalizeSyncModel).filter(Boolean) }; } };
   const spawn = (cmd, args, opts) => {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => {};
     state.spawns.push({ cmd, args, opts });
@@ -30,7 +30,7 @@ function fixture({ models = [row()], syncError = null, registry = {}, present = 
     return child;
   };
   const logs = [];
-  const sync = new ModelSync({ auth, python: '/vla/python', dir: '/vla', home, spawn, log: (e) => logs.push(e), exists: () => state.present, now: () => 1_000_000 });
+  const sync = new ModelSync({ auth, python: '/vla/python', dir: '/vla', home, spawn, log: (e) => logs.push(e), exists: () => state.present, now: () => 1_000_000, robotId: () => state.robotId === undefined ? 'robot-1' : state.robotId, hashFile: async () => state.disk });
   return { sync, state, home, logs };
 }
 const localRecord = (over = {}) => ({ repo: 'team/act-x', revision: REV, sha256: SUM, path: '/cache/act-x', architecture: 'act', ...over });
@@ -97,6 +97,7 @@ test('download: never fetches what is already here, runs the importer at the pin
 
   const f = fixture({ models: [smol()] });
   f.state.importResult = { repo: 'team/smol', revision: REV, sha256: SUM, path: '/cache/smol', backbonePath: '/cache/bb', architecture: 'smolvla' };
+  f.state.importWrites = true;
   const first = f.sync.download('team/smol');
   await new Promise((r) => setImmediate(r));
   assert.equal(await code(f.sync.download('team/smol')), 'DOWNLOAD_BUSY');
@@ -129,4 +130,53 @@ test('download: refuses a model the server does not list (no arbitrary repositor
   assert.equal(await code(f.sync.download('team/act-x')), 'REPOSITORY_UNAVAILABLE');
   const g = fixture({ syncError: 'model_sync_unavailable' });
   assert.equal(await code(g.sync.download('team/act-x')), 'MODEL_SYNC_UNAVAILABLE');
+});
+
+test('download verifies the file ON DISK, compares it with the server pin and reports it; checksum, runtime and physical stay three separate facts', async () => {
+  const f = fixture();
+  f.state.importResult = { repo: 'team/act-x', revision: REV, sha256: SUM, path: '/cache/act-x', architecture: 'act' };
+  f.state.importWrites = true;
+  const view = await f.sync.download('team/act-x');
+  assert.deepEqual(f.state.reports, [{ id: 'm1', revision: REV, artifactSha256: SUM, robotId: 'robot-1', runtime: 'NOT_TESTED' }]);
+  assert.deepEqual({ ...view.models[0].verification, at: undefined }, { checksum: 'VERIFIED', reported: true, reportError: null, at: undefined, runtime: 'NOT_TESTED', physical: 'NOT_VERIFIED' });
+});
+
+test('the importer saying "matches" is not trusted: if the bytes on disk hash differently the checkpoint is removed and the mismatch is reported', async () => {
+  const f = fixture();
+  f.state.importResult = { repo: 'team/act-x', revision: REV, sha256: SUM, path: '/cache/act-x', architecture: 'act' };
+  f.state.importWrites = true;
+  f.state.disk = 'e'.repeat(64);
+  assert.equal(await code(f.sync.download('team/act-x')), 'INTEGRITY_MISMATCH');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home, 'models.json'), 'utf8')), {});
+  assert.equal(f.state.reports.length, 1);
+  assert.equal(f.state.reports[0].artifactSha256, 'e'.repeat(64));
+});
+
+test('a checkpoint of another revision than the registered one is refused even when its hash matches', async () => {
+  const f = fixture();
+  f.state.importResult = { repo: 'team/act-x', revision: BREV, sha256: SUM, path: '/cache/act-x', architecture: 'act' };
+  f.state.importWrites = true;
+  assert.equal(await code(f.sync.download('team/act-x')), 'INTEGRITY_MISMATCH');
+  assert.equal(f.state.reports.length, 0);          // the existing revision check fires before anything is reported as verified
+});
+
+test('when the server cannot be told, the local verdict stands and is shown as not reported; no robot bound means not reported either', async () => {
+  const f = fixture({ registry: { 'team/act-x': localRecord() } });
+  f.state.reportError = 'model_verification_http_503';
+  const view = await f.sync.download('team/act-x');                 // ready but unverified: verify runs and the report fails
+  assert.equal(view.models[0].verification.checksum, 'VERIFIED');
+  assert.equal(view.models[0].verification.reported, false);
+  assert.equal(view.models[0].verification.reportError, 'model_verification_http_503');
+  const g = fixture({ registry: { 'team/act-x': localRecord() } });
+  g.state.robotId = null;
+  assert.equal((await g.sync.verifyLocal('team/act-x')).models[0].verification.reportError, 'no_robot_bound');
+});
+
+test('a model that was only synced (metadata) has no verification; a changed pin invalidates an older verdict', async () => {
+  const f = fixture({ registry: { 'team/act-x': localRecord() } });
+  assert.equal((await f.sync.refresh()).models[0].verification, null);
+  await f.sync.verifyLocal('team/act-x');
+  assert.equal((await f.sync.refresh()).models[0].verification.checksum, 'VERIFIED');
+  f.state.models = [row({ checksumSha256: 'f'.repeat(64) })];
+  assert.equal((await f.sync.refresh({ force: true })).models[0].verification, null);
 });

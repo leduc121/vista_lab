@@ -13,6 +13,7 @@ const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const HF_ID = /^[A-Za-z0-9][\w.-]{0,95}\/[A-Za-z0-9][\w.-]{0,95}$/;
 const FILE = /^[\w.-]{1,120}\.(json|safetensors)$/;
@@ -21,6 +22,16 @@ const SHA64 = /^[0-9a-f]{64}$/;
 const TYPES = ['act', 'smolvla'];
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const FRESH_MS = 60_000;
+/** SHA-256 of a file on disk, streamed (a checkpoint can be hundreds of MB: never read whole into memory). */
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.once('error', reject);
+    stream.once('end', () => resolve(hash.digest('hex')));
+  });
+}
 const fail = (code, message) => new Error(`ai:${code}:${message}`);
 
 const COLOUR = /^[a-z]{3,16}$/;
@@ -52,8 +63,10 @@ function normalizeSyncModel(row) {
 }
 
 class ModelSync {
-  constructor({ auth, python, dir, home = process.env.VISTA_VLA_HOME || path.join(os.homedir(), '.local/share/vista-vla'), spawn = childProcess.spawn, now = Date.now, log = () => {}, exists = fs.existsSync, readFile = (f) => fs.readFileSync(f, 'utf8') }) {
-    Object.assign(this, { auth, python, dir, home, spawn, now, log, exists, readFile });
+  constructor({ auth, python, dir, home = process.env.VISTA_VLA_HOME || path.join(os.homedir(), '.local/share/vista-vla'), spawn = childProcess.spawn, now = Date.now, log = () => {}, exists = fs.existsSync, robotId = () => null, hashFile = sha256File, autoVerify = false, readFile = (f) => fs.readFileSync(f, 'utf8') }) {
+    Object.assign(this, { auth, python, dir, home, spawn, now, log, exists, robotId, hashFile, autoVerify, readFile });
+    this._verifying = new Set();
+    this.verifications = new Map();   // repo -> { checksum, reported, at, runtime, error } : what THIS station computed and told the server
     this.last = null;            // { at, organizationId, models, error }
     this.job = null;             // { repo, child, startedAt, stage }
     this.errors = new Map();     // repo -> { code, message }
@@ -76,6 +89,61 @@ class ModelSync {
     } catch (error) { this.log(`registry-tasks.json was not written: ${error.message}`); }
   }
 
+  /** Only a verdict about the very bytes now on disk counts: a different revision or hash since then means "not verified". */
+  _verification(model, registry) {
+    const v = this.verifications.get(model.repo);
+    const local = registry[model.repo];
+    if (!v || !local || v.revision !== local.revision || v.revision !== model.revision || v.artifactSha256 !== model.checksumSha256) return null;
+    return { checksum: v.checksum, reported: v.reported, reportError: v.reportError || null, at: v.at, runtime: v.runtime, physical: 'NOT_VERIFIED' };
+  }
+
+  /**
+   * Hash the checkpoint that is ACTUALLY on disk (not the number the importer wrote down), compare it and the commit with what the server registered, and tell the
+   * server. A match is "checksum verified" and nothing more: the runtime check is NOT_TESTED here and the physical task is never verified by a hash. A mismatch removes the
+   * local record so the checkpoint cannot run. A server that cannot be reached leaves the local verdict standing and marks it "not reported".
+   */
+  async verify(repo, model) {
+    const local = this._registry()[repo];
+    const file = local?.path ? path.join(local.path, 'model.safetensors') : null;
+    if (!local || !file || !this.exists(file)) throw fail('MODEL_NOT_READY', 'Chưa có checkpoint trên máy để xác minh.');
+    let actual;
+    try { actual = await this.hashFile(file); } catch { throw fail('VERIFY_FAILED', 'Không đọc được checkpoint để tính SHA-256.'); }
+    const checksum = local.revision !== model.revision ? 'REVISION_MISMATCH' : actual === model.checksumSha256 ? 'VERIFIED' : 'CHECKSUM_MISMATCH';
+    const entry = { checksum, revision: local.revision, artifactSha256: actual, runtime: 'NOT_TESTED', reported: false, at: new Date(this.now()).toISOString() };
+    const robotId = this.robotId();
+    if (!robotId) entry.reportError = 'no_robot_bound';
+    else if (typeof this.auth.reportModelVerification !== 'function') entry.reportError = 'not_supported';
+    else {
+      try { await this.auth.reportModelVerification(model.id, { revision: local.revision, artifactSha256: actual, robotId, runtime: 'NOT_TESTED' }); entry.reported = true; }
+      catch (error) { entry.reportError = String(error?.message || error).replace(/^Error: /, '').slice(0, 80); }
+    }
+    this.verifications.set(repo, entry);
+    this.log({ event: 'ai_model_verified', repo, checksum, reported: entry.reported });
+    if (checksum !== 'VERIFIED') { this._forget(repo); throw fail('INTEGRITY_MISMATCH', 'Checksum hoặc revision của checkpoint trên máy không khớp với server. Đã bỏ checkpoint này, không dùng để chạy.'); }
+    return entry;
+  }
+
+  /** Once per model and revision per run, a checkpoint that is already on disk but not yet verified here is hashed in the background (streamed) and reported. */
+  _verifyInBackground() {
+    const registry = this._registry();
+    for (const m of this.last?.models || []) {
+      const key = `${m.repo}@${m.revision}`;
+      if (this._verifying.has(key) || this._state(m, registry) !== 'ready' || this._verification(m, registry)) continue;
+      this._verifying.add(key);
+      this.verify(m.repo, m).catch((error) => this.log({ event: 'ai_model_verify_failed', repo: m.repo, code: String(error.message).split(':')[1] || 'VERIFY_FAILED' }));
+    }
+  }
+
+  /** Operator action: re-check a checkpoint that is already here (also reports the result when the first report could not be sent). */
+  async verifyLocal(repo) {
+    const view = await this.refresh({ force: true });
+    if (view.error) throw fail('MODEL_SYNC_UNAVAILABLE', 'Không đồng bộ được danh sách model của trường.');
+    const model = (this.last?.models || []).find((m) => m.repo === repo);
+    if (!model) throw fail('MODEL_NOT_ALLOWED', 'Model này không có trong danh sách được phép của trường.');
+    await this.verify(repo, model);
+    return this.view();
+  }
+
   /** ready / not_downloaded / downloading / incompatible / error, for one synced model. */
   _state(model, registry) {
     if (this.job?.repo === model.repo) return 'downloading';
@@ -96,6 +164,7 @@ class ModelSync {
       const data = await this.auth.getModelSync();
       this.last = { at: this.now(), organizationId: data.organizationId, models: data.models, error: null };
       this._writeTasks(data.models);
+      if (this.autoVerify) this._verifyInBackground();
     } catch (error) {
       this.last = { at: this.now(), organizationId: null, models: [], error: String(error.message || error).replace(/^Error: /, '') };
     }
@@ -104,7 +173,7 @@ class ModelSync {
 
   view() {
     const registry = this._registry();
-    const models = (this.last?.models || []).map((m) => ({ ...m, state: this._state(m, registry), error: this.errors.get(m.repo) || null,
+    const models = (this.last?.models || []).map((m) => ({ ...m, state: this._state(m, registry), error: this.errors.get(m.repo) || null, verification: this._verification(m, registry),
       progress: this.job?.repo === m.repo ? this.job.stage : null }));
     return { syncedAt: this.last ? new Date(this.last.at).toISOString() : null, error: this.last?.error || null, models, downloading: this.job?.repo || null };
   }
@@ -128,7 +197,7 @@ class ModelSync {
     if (view.error) throw fail('MODEL_SYNC_UNAVAILABLE', 'Không đồng bộ được danh sách model của trường.');
     const model = view.models.find((m) => m.repo === repo);
     if (!model) throw fail('MODEL_NOT_ALLOWED', 'Model này không có trong danh sách được phép của trường.');
-    if (model.state === 'ready') return this.view();                 // already here and verified: nothing is fetched again
+    if (model.state === 'ready') { if (!model.verification) await this.verify(repo, model).catch(() => {}); return this.view(); }   // already here: nothing is fetched again
     if (!this.exists(this.python)) throw fail('RUNTIME_MISSING', 'Môi trường AI chưa cài; không thể tải model.');
     this.errors.delete(repo);
     this.job = { repo, startedAt: this.now(), stage: 'Bắt đầu tải…' };
@@ -141,6 +210,7 @@ class ModelSync {
         this._forget(repo);
         throw fail('INTEGRITY_MISMATCH', 'Checksum của checkpoint đã tải không khớp với server. Đã bỏ checkpoint này, không dùng để chạy.');
       }
+      await this.verify(repo, model);                                 // hash of the file on disk, compared with the server's pin and reported
       this.log({ event: 'ai_model_download_finished', repo, revision: model.revision });
     } catch (error) {
       this.errors.set(repo, { code: String(error.message).split(':')[1] || 'DOWNLOAD_FAILED', message: String(error.message).split(':').slice(2).join(':') || error.message });
@@ -189,4 +259,4 @@ class ModelSync {
   cancel() { if (this.job?.child) { try { this.job.child.kill('SIGTERM'); } catch { /* gone */ } return true; } return false; }
 }
 
-module.exports = { ModelSync, normalizeSyncModel };
+module.exports = { ModelSync, normalizeSyncModel, sha256File };

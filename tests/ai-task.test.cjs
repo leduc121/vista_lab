@@ -10,7 +10,7 @@ const { AiTask, PLAN_VALID_MS } = require('../ai-task');
 const { HardwareArbiter, OWNERS } = require('../lelab-policy');
 
 const trajectory = [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }, { t: 0.05, joints: [1, 0, 0, 0, 0], gripper: 10, phase: 'home' }];
-function rig({ blockers = [], checkFails = false, foldFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
+function rig({ extra = {}, frames = null, pick = null, blockers = [], checkFails = false, foldFails = false, commissioned = true, poseOf = null, poseDelayMs = 0 } = {}) {
   let poseCount = 0;
   const calls = []; let clock = 1_000_000; const arbiter = new HardwareArbiter();
   const servePose = (child) => {
@@ -32,13 +32,14 @@ function rig({ blockers = [], checkFails = false, foldFails = false, commissione
       poseDelayMs ? setTimeout(answer, poseDelayMs) : answer();
     }
     if (mode === 'calibrate') reply({ type: 'result', calibration: { rmsMm: 1, checkMm: 2 } });
-    if (mode === 'plan') reply({ type: 'result', trajectory, tableZ: 0, physicalBlockers: blockers });
+    if (mode === 'plan') reply({ type: 'result', trajectory, tableZ: 0, physicalBlockers: blockers, pick, ...extra });
     if (mode === 'fold-path') reply(foldFails ? { type: 'error', code: 'NO_UNFOLD_PATH', message: 'không tìm được đường mở' } : { type: 'result', path: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], qUp: [0, 0, 0, 0, 0] }, foldFails ? 1 : 0);
     if (mode === 'check') reply(checkFails ? { type: 'error', code: 'BELOW_TABLE', message: 'under the table' } : { type: 'result', ok: true, robotId: 'robot-1' }, checkFails ? 1 : 0);
     return child;
   };
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-task-'));
   const task = new AiTask({ python: '/vla/python', dir: '/app/vla', workDir, arbiter, spawn, exists: () => true, now: () => clock, env: { PATH: '/bin', HOME: '/h', SECRET: 'x' },
+    frames,
     station: () => (commissioned ? { python: '/station/python', agentDir: '/agent', commissioning: '/c.json', modelDir: '/m' } : null) });
   const request = { method: 'hybrid', prompt: 'pick up the red block', images: { top: 'data:image/png;base64,AA==' }, imageSource: 'camera', state: [9, 9, 9, 9, 9, 9], stateSource: 'robot' };
   return { task, calls, arbiter, request, advance: (ms) => { clock += ms; } };
@@ -227,4 +228,106 @@ test('the planner gets the arm\'s verified range and a collision-free way out of
   assert.ok(plan.trajectory.length > 0, 'the preview is still made');
   assert.match(plan.physicalBlockers.join(' '), /không tìm được đường mở/);
   assert.equal(bad.calls.filter((c) => c.mode === 'plan').pop().child.input.fold, undefined);
+});
+
+test('heights saved in grasp-offsets.json count as measured: no second blocker for the same numbers, and only the missing one is still asked', async () => {
+  const halogen = 'Pick up the halogen bulb and place it in the egg tray.';
+  for (const [fileHeights, blocked] of [[{ grasp: true, place: true }, false], [{ grasp: true, place: false }, true], [{ grasp: false, place: false }, true]]) {
+    const r = rig({ pick: { method: 'reference', fileHeights } });
+    await r.task.readPose();
+    const plan = await r.task.makePlan({ ...r.request, prompt: halogen });
+    assert.equal(plan.physicalBlockers.some((b) => /Chiều cao/.test(b)), blocked, JSON.stringify(fileHeights));
+  }
+  const r = rig({ pick: { method: 'reference', fileHeights: { grasp: true, place: false } } });       // the panel supplies the other one
+  await r.task.readPose();
+  const plan = await r.task.makePlan({ ...r.request, prompt: halogen, settings: { graspHeight: 0.03, placeHeight: 0.07 } });
+  assert.ok(!plan.physicalBlockers.some((b) => /Chiều cao/.test(b)));
+});
+
+const emitLine = (child, message) => child.stdout.emit('data', Buffer.from(`${JSON.stringify(message)}\n`));
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const lines = (child) => child.written.split('\n').filter(Boolean).map((l) => (l.startsWith('{') ? JSON.parse(l) : l));
+
+test('ACT / SmolVLA run closed-loop: the model is loaded once, every block of actions gets fresh frames and the arm pose, and nothing is replayed or sent home between blocks', async () => {
+  const asked = [];
+  const r = rig({ extra: { model: { repo: 'o/act' } }, frames: async (seq) => { asked.push(seq); return { top: `data:image/png;base64,T${seq}`, wrist: `data:image/png;base64,W${seq}` }; } });
+  await r.task.readPose();
+  const { planId } = await r.task.makePlan({ ...r.request, method: 'act', model: 'o/act' });
+  assert.throws(() => r.task.start(planId, { supported: true }), /BAD_DURATION/);                   // a rollout always has a time budget
+  assert.throws(() => r.task.start(planId, { supported: true, durationS: 500 }), /BAD_DURATION/);
+  assert.equal(r.task.start(planId, { supported: true, durationS: 20 }).running, true);
+  const policy = r.calls.find((c) => c.mode === 'rollout-server');
+  assert.equal(policy.python, '/vla/python');
+  assert.deepEqual(lines(policy.child)[0], { op: 'open', model: 'o/act', prompt: 'pick up the red block', device: 'auto', commissioning: '/c.json' });
+  assert.equal(r.calls.some((c) => c.mode === 'rollout'), false);                                  // the robot is not touched while the model loads
+  assert.equal(r.task.runStatus().last.rollout.stage, 'loading');
+  emitLine(policy.child, { type: 'ready', fps: 30, fpsSource: 'default', block: 100, device: 'cpu', jointOrder: 'assumed' });
+  await settle();
+  const runner = r.calls.find((c) => c.mode === 'rollout');
+  assert.equal(runner.python, '/station/python');
+  assert.deepEqual(runner.args.slice(runner.args.indexOf('--duration'), runner.args.indexOf('--duration') + 2), ['--duration', '20']);
+  assert.ok(runner.args.includes('--confirm-physical'));
+  const pose = { 'shoulder_pan.pos': 1, 'shoulder_lift.pos': 2, 'elbow_flex.pos': 3, 'wrist_flex.pos': 4, 'wrist_roll.pos': 5, 'gripper.pos': 6 };
+  for (const seq of [1, 2, 3]) {
+    emitLine(runner.child, { type: 'need', seq, pose, elapsed: seq });
+    await settle();
+    const step = lines(policy.child).filter((m) => m.op === 'step').at(-1);
+    assert.equal(step.seq, seq);
+    assert.deepEqual(step.state, [1, 2, 3, 4, 5, 6]);                                              // the measured pose, in the dataset's joint order
+    assert.equal(step.images.top, `data:image/png;base64,T${seq}`);                                  // a frame asked for AFTER this need, never the one of the last block
+    emitLine(policy.child, { type: 'chunk', seq, trajectory: trajectory, inferenceSeconds: 0.37, info: { timeStretch: 1.2 } });
+    await settle();
+    assert.equal(lines(runner.child).filter((m) => m.op === 'actions').at(-1).seq, seq);
+  }
+  assert.deepEqual(asked, [1, 2, 3]);
+  assert.equal(r.calls.filter((c) => c.mode === 'rollout-server').length, 1);                       // loaded once
+  assert.equal(r.calls.filter((c) => c.mode === 'rollout').length, 1);                              // one run for the whole task: no restart per chunk
+  const status = r.task.runStatus().last.rollout;
+  assert.equal(status.chunks, 3); assert.equal(status.fps, 30); assert.equal(status.block, 100);
+  assert.equal(r.task.stop(), true);
+  assert.equal(runner.child.written.endsWith('STOP\n'), true);
+  emitLine(runner.child, { type: 'result', state: 'COMPLETED', code: 'DURATION_REACHED', endReason: 'DURATION', commands: 40, steps: 30 });
+  runner.child.emit('close', 0);
+  const last = r.task.runStatus().last;
+  assert.equal(last.state, 'COMPLETED');
+  assert.equal(last.rollout.endReason, 'DURATION');
+  assert.equal(last.rollout.taskCompletion, 'UNVERIFIED');                                         // running out of time is not "the task is done"
+  assert.equal(lines(policy.child).at(-1).op, 'close');
+  assert.equal(r.arbiter.owner, 'NONE');
+});
+
+test('a rollout that cannot get fresh camera frames, or whose model fails, tells the runner to stop with the reason instead of reusing an old frame', async () => {
+  for (const [frames, expected] of [[async () => { throw Object.assign(new Error('no'), { code: 'NO_CAMERA_FRAMES' }); }, 'NO_CAMERA_FRAMES'], [async () => ({ top: 'data:image/png;base64,A' }), 'STALE_OBSERVATION']]) {
+    const r = rig({ extra: { model: { repo: 'o/act' } }, frames });
+    await r.task.readPose();
+    const { planId } = await r.task.makePlan({ ...r.request, method: 'act', model: 'o/act' });
+    r.task.start(planId, { supported: true, durationS: 10 });
+    const policy = r.calls.find((c) => c.mode === 'rollout-server');
+    emitLine(policy.child, { type: 'ready', fps: 30, fpsSource: 'default', block: 100, device: 'cpu' });
+    await settle();
+    const runner = r.calls.find((c) => c.mode === 'rollout');
+    emitLine(runner.child, { type: 'need', seq: 1, pose: {} });
+    await settle();
+    if (expected === 'STALE_OBSERVATION') { emitLine(policy.child, { type: 'error', seq: 1, code: 'STALE_OBSERVATION', message: 'same frame' }); await settle(); }
+    const sent = lines(runner.child).filter((m) => m.op === 'error').at(-1);
+    assert.equal(sent.code, expected);
+    assert.equal(lines(runner.child).some((m) => m.op === 'actions'), false);
+    emitLine(runner.child, { type: 'result', state: 'FAILED', code: expected, commands: 2 });
+    runner.child.emit('close', 0);
+    assert.equal(r.task.runStatus().last.code, expected);
+  }
+});
+
+test('Stop while the model is still loading ends the run without ever starting the runner', async () => {
+  const r = rig({ extra: { model: { repo: 'o/act' } }, frames: async () => ({}) });
+  await r.task.readPose();
+  const { planId } = await r.task.makePlan({ ...r.request, method: 'act', model: 'o/act' });
+  r.task.start(planId, { supported: true, durationS: 10 });
+  assert.equal(r.task.stop(), true);
+  emitLine(r.calls.find((c) => c.mode === 'rollout-server').child, { type: 'ready', fps: 30, block: 100 });
+  await settle();
+  assert.equal(r.calls.some((c) => c.mode === 'rollout'), false);
+  assert.equal(r.task.runStatus().last.state, 'STOPPED');
+  assert.equal(r.task.runStatus().running, false);
+  assert.equal(r.arbiter.owner, 'NONE');
 });

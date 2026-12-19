@@ -14,7 +14,7 @@ async function load() {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {}, media = null } = {}) {
+async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {}, media = null, models = [], schoolModels = [], samples = [] } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div></body>', { pretendToBeVisual: true, url: 'http://localhost/' });
   const { window } = dom;
   for (const [k, v] of Object.entries(storage)) window.localStorage.setItem(k, v);
@@ -22,15 +22,18 @@ async function mount({ calibration = null, commissioned = true, plan = { planId:
   if (media) { window.HTMLMediaElement.prototype.play = async () => {}; Object.defineProperty(window.navigator, 'mediaDevices', { value: media, configurable: true }); }
   window.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: () => () => ({ width: 10 }), set: () => true });
   window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/jpeg;base64,AA==';
+  let stored = { gap: { phai_anh_mm: 0, len_anh_mm: 0, hieu_chinh_robot_x_mm: 0, hieu_chinh_robot_y_mm: 0, cao_di_chuyen_mm: null, cao_tiep_can_mm: null, cao_tcp_so_voi_ban_mm: null, cao_nang_vat_mm: null, cao_tcp_khi_tha_so_voi_ban_mm: null }, phai_sang_trai: null, trai_sang_phai: null };
   const calls = { point: 0, undo: 0, reset: 0, begin: 0, save: [], plan: 0, start: [], pose: 0 };
-  const status = { runtime: { ready: true, lerobot: '0', torch: '0', gpu: 'x' }, models: [], samples: [], tasks: {}, calibration, yolo: false, robot: { commissioned } };
+  const status = { runtime: { ready: true, lerobot: '0', torch: '0', gpu: 'x' }, models, samples, tasks: {}, calibration, yolo: false, robot: { commissioned } };
   const bridge = {
-    aiStatus: async () => status, aiModels: async () => ({ models: [] }), onAiProgress: () => () => {}, aiRunStatus: async () => ({ running: false }), aiDetect: async () => ({ detections: [] }), aiDetectStop: async () => ({}),
+    aiStatus: async () => status, aiModels: async () => ({ models: schoolModels }), onAiProgress: () => () => {}, onAiRolloutNeed: (cb) => { calls.need = cb; return () => {}; }, aiRolloutFrames: async (seq, frames) => { (calls.frames ||= []).push([seq, frames]); return { accepted: true }; }, aiRunStatus: async () => ({ running: false }), aiDetect: async () => ({ detections: [] }), aiDetectStop: async () => ({}),
     aiPose: async () => { calls.pose += 1; return { pose: [0, 0, 0, 0, 0, 0] }; },
     aiCalibrationBegin: async () => { calls.begin += 1; return {}; },
     aiCalibrationPoint: async (pixel, index) => { calls.point += 1; (calls.args ||= []).push([pixel, index]); await wait(pointDelay); if (pointFails) throw new Error('ai:DUPLICATE_POINT:Robot chưa di chuyển'); return { points: calls.point, timing: { checkMs: 10, readMs: 20 } }; },
     aiCalibrationUndo: async () => { calls.undo += 1; return {}; }, aiCalibrationReset: async () => { calls.reset += 1; return {}; },
     aiCalibrationSave: async (r) => { calls.save.push(r); status.calibration = { points: 5, rmsMm: 2.1, checkMm: 3.2, hasTray: true, zSpreadMm: 28, report: [{ label: '1', xyzMm: [200, 10, 5], tiltDeg: 10, errMm: 1 }, { label: '2', xyzMm: [210, -40, 30], tiltDeg: 40, errMm: 9 }, { label: '3', xyzMm: [180, 0, 8], tiltDeg: 12, errMm: 2 }, { label: '4', xyzMm: [190, 30, 7], tiltDeg: 11, errMm: 2 }, { label: 'K', xyzMm: [195, 5, 6], tiltDeg: 9, errMm: 3 }] }; return { calibration: { rmsMm: 2.1, checkMm: 3.2, zSpreadMm: 28 } }; },
+    aiOffsetsGet: async () => ({ offsets: structuredClone(stored), reference: { gap: { cao_tcp_so_voi_ban_mm: 50 } } }),
+    aiOffsetsSave: async (data) => { (calls.offsets ||= []).push(structuredClone(data)); stored = structuredClone(data); return { offsets: stored }; },
     aiPlan: async () => { calls.plan += 1; await wait(20); return plan; }, aiStart: async (id, s) => { calls.start.push([id, s]); return {}; }, aiStop: async () => ({}), aiCancel: async () => ({}),
   };
   const { h } = (() => { const document = window.document, Node = window.Node;
@@ -312,4 +315,71 @@ test('cameras: exposure is set per camera, applied to that camera only, and rest
   assert.deepEqual(again.applied, [['a1', 120]]);                                                                 // re-applied on open, only for the camera that has a value
   assert.equal(second.$('ai-exposure-head').value, '120'); assert.equal(second.$('ai-exposure-wrist').value, '');
   second.dispose();
+});
+
+test('the grasp offsets and the five heights are edited in the setup, saved once, and the reference values are only shown', async () => {
+  const ui = await mount();
+  await flush();
+  const type = (id, value) => { const el = ui.$(id); el.value = value; el.dispatchEvent(new ui.window.Event('change', { bubbles: true })); };
+  assert.ok(ui.$('ai-height-cao_di_chuyen_mm'));
+  assert.equal(ui.$('ai-height-cao_di_chuyen_mm').value, '');                        // nothing of another robot is filled in
+  assert.match(ui.$('ai-offsets').textContent, /repo tham chiếu: 50/);
+  type('ai-height-cao_di_chuyen_mm', '170'); type('ai-height-cao_tiep_can_mm', '110'); type('ai-height-cao_tcp_so_voi_ban_mm', '60');
+  type('ai-height-cao_nang_vat_mm', '220'); type('ai-height-cao_tcp_khi_tha_so_voi_ban_mm', '90'); type('ai-offset-phai_anh_mm', '4');
+  click(ui.window, ui.$('ai-offsets-save')); await flush();
+  assert.equal(ui.calls.offsets.length, 1);
+  const saved = ui.calls.offsets[0].gap;
+  assert.deepEqual([saved.cao_di_chuyen_mm, saved.cao_tiep_can_mm, saved.cao_tcp_so_voi_ban_mm, saved.cao_nang_vat_mm, saved.cao_tcp_khi_tha_so_voi_ban_mm, saved.phai_anh_mm], [170, 110, 60, 220, 90, 4]);
+  assert.equal(ui.calls.plan, 0);                                                    // saving never plans or runs anything
+  ui.dispose();
+});
+
+test('the three methods share the live cameras: tabs keep the stream, ACT/SmolVLA are live by default (never a silent sample), and the schema picks the cameras', async () => {
+  const media = fakeMedia(CAMS);
+  const act = { repo: 'shraavb/act_pick_place_cube', type: 'act', state: 'ready', cameras: ['observation.images.front'] };
+  const smol = { repo: 'Elbarbary/so101_smolvla', type: 'smolvla', state: 'ready', cameras: ['observation.images.empty_camera_0', 'observation.images.top', 'observation.images.wrist'] };
+  const samples = [{ id: 'a1', for: 'act', label: 'Mẫu ACT', prompt: 'x', previews: { front: 'data:image/jpeg;base64,AA==' } }, { id: 's1', for: 'smolvla', label: 'Mẫu Smol', prompt: 'y', previews: { top: 'data:image/jpeg;base64,AA==' } }];
+  const ui = await mount({ media, models: [act, smol], schoolModels: [act, smol], samples });
+  await pick(ui, 'ai-camera-head', 'b2');
+  assert.deepEqual(media.opened, ['b2']);
+  click(ui.window, ui.$('ai-method-act')); await wait(250);
+  assert.equal(ui.$('ai-source').value, '');                                  // live camera, not the first sample
+  assert.match(ui.host.textContent, /LIVE/);
+  assert.ok(ui.$('ai-canvas-front'));                                         // the checkpoint's slot name
+  assert.equal(ui.$('ai-canvas-wrist'), null);                                // a front-only model needs no Wrist camera
+  click(ui.window, ui.$('ai-method-smolvla')); await wait(250);
+  assert.equal(ui.$('ai-source').value, '');
+  assert.ok(ui.$('ai-canvas-top'));
+  assert.ok(ui.$('ai-canvas-wrist'));                                         // SmolVLA's schema has a wrist camera: it is asked for (not chosen yet, so reported)
+  assert.match(ui.host.textContent, /chưa chọn Wrist Camera/);
+  click(ui.window, ui.$('ai-method-hybrid')); await wait(250);
+  assert.deepEqual(media.opened, ['b2']);                                     // one open for three tabs: the stream was never closed and reopened
+  ui.dispose();
+});
+
+test('the phase list shows, per phase, how high the tool point and the lowest point of the whole gripper are above the table', async () => {
+  const trajectory = [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 1, phase: 'start' }, { t: 1, joints: [0, 0, 0, 0, 0], gripper: 1, phase: 'across' }, { t: 2, joints: [0, 0, 0, 0, 0], gripper: 1, phase: 'descend' }];
+  const stationCheck = { ok: true, clearance: { across: { toolMm: 76.3, lowestMm: 69.7, index: 3 }, descend: { toolMm: 30, lowestMm: 24.1, index: 9 } } };
+  const ui = await mount({ calibration: { points: 5, rmsMm: 2, hasTray: true }, plan: { planId: 'p', trajectory, physicalBlockers: [], detections: [], stationCheck } });
+  typeOf(ui.window, ui.$('ai-prompt'), 'Pick up the red block.'); click(ui.window, ui.$('ai-plan')); await flush();
+  assert.match(ui.$('ai-clearance-across').textContent, /TCP 76.3 mm · ngàm 69.7 mm/);
+  assert.match(ui.$('ai-clearance-descend').textContent, /ngàm 24.1 mm/);
+  ui.dispose();
+});
+
+test('ACT / SmolVLA have a time budget (not shown for the hybrid pipeline), the real run sends it, and the panel answers each request of the closed loop with fresh frames', async () => {
+  const media = fakeMedia(CAMS);
+  const act = { repo: 'o/act', type: 'act', state: 'ready', cameras: ['observation.images.top', 'observation.images.wrist'] };
+  const ui = await mount({ media, models: [act], schoolModels: [act], samples: [] });
+  await pick(ui, 'ai-camera-head', 'b2');
+  assert.equal(ui.$('ai-duration-label').style.display, 'none');
+  click(ui.window, ui.$('ai-method-act')); await wait(250);
+  assert.notEqual(ui.$('ai-duration-label').style.display, 'none');
+  assert.equal(ui.$('ai-duration').value, '30');
+  assert.equal(typeof ui.calls.need, 'function');
+  ui.calls.need(7); await wait(30);
+  assert.equal(ui.calls.frames.length, 1);
+  assert.equal(ui.calls.frames[0][0], 7);                                       // the answer carries the request's own number
+  assert.ok(Object.keys(ui.calls.frames[0][1]).length >= 1);
+  ui.dispose();
 });

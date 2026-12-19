@@ -8,13 +8,14 @@
 const childProcess = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { OWNERS } = require('./lelab-policy');
 const { telemetrySample } = require('./program-execution');
 
 const PLAN_VALID_MS = 5 * 60_000;
 const POSE_VALID_MS = 2 * 60_000;
-const TIMEOUT_MS = { status: 60_000, plan: 10 * 60_000, calibrate: 60_000, verify: 60_000, detect: 60_000, fold: 120_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
+const TIMEOUT_MS = { offsets: 30_000, 'offsets-save': 30_000, status: 60_000, plan: 10 * 60_000, calibrate: 60_000, verify: 60_000, detect: 60_000, fold: 120_000, pose: 30_000, check: 60_000, detectFrame: 15_000 };
 const IDLE_DETECT_MS = 15_000;
 const MAX_DETECT_IMAGE = 2_000_000;
 const METHODS = ['hybrid', 'act', 'smolvla'];
@@ -24,6 +25,11 @@ const shortText = (value, max) => (typeof value === 'string' && value.length <= 
 /** Measured heights of the real object and tray (metres above the table). Anything else, or a value outside a plausible range, is dropped: the planner keeps its default. */
 const HALOGEN_PROMPT = /halogen|bóng đèn|bulb/i;
 const POSE_SERVER_IDLE_MS = 90_000;
+const ROLLOUT_MAX_S = 120;            // the station's own limit for one run (2400 waypoints at 20 Hz)
+const ROLLOUT_LOAD_MS = 5 * 60_000;   // loading the checkpoint, once
+const ROLLOUT_FRAMES_MS = 10_000;     // one fresh camera frame per slot
+const ROLLOUT_STEP_MS = 30_000;       // one observation -> one block of actions
+const ARM_ORDER = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 const MAX_CALIBRATION_POINTS = 5, MIN_POINT_GAP_PX = 20, MIN_POINT_MOVE_DEG = 1.5;
 const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3] };   // metres above the table: only 'a positive number the arm can reach'
 function cleanSettings(value) {
@@ -37,8 +43,8 @@ function cleanSettings(value) {
 }
 
 class AiTask {
-  constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now }) {
-    Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now });
+  constructor({ python, dir, workDir, station, arbiter, log = () => {}, env = process.env, spawn = childProcess.spawn, exists = fs.existsSync, now = Date.now, frames = null }) {
+    Object.assign(this, { python, dir, workDir, station, arbiter, log, env, spawn, exists, now, frames });     // frames(seq): the live camera frames of the panel, asked for once per block of actions
     this.detector = null; this.detecting = null; this.detectIdle = null;
     this.planner = null; this.runner = null; this.pose = null; this.plan = null; this.points = []; this.poseServer = null; this.sample = null; this.last = null; this.stopping = false;
   }
@@ -145,6 +151,14 @@ class AiTask {
     const image = typeof request?.image === 'string' && request.image.startsWith('data:image/') && request.image.length <= MAX_DETECT_IMAGE ? request.image : null;
     if (!image) throw fail('BAD_IMAGE', 'Ảnh kiểm tra không hợp lệ.');
     return this._worker('verify', { image, place: this.lastPlace });
+  }
+
+  /** The halogen pick's grasp offsets (grasp-offsets.json, this robot's own): read, and save. The next Preview/Run reads the file again, so a change applies at once. */
+  graspOffsets() { return this._worker('offsets', {}); }
+
+  saveGraspOffsets(offsets) {
+    if (!offsets || typeof offsets !== 'object' || Array.isArray(offsets)) throw fail('BAD_REQUEST', 'Offset gắp không hợp lệ.');
+    return this._worker('offsets-save', { offsets });
   }
 
   async status() {
@@ -256,16 +270,20 @@ class AiTask {
         stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
       } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
     }
-    if (!request.sample && HALOGEN_PROMPT.test(prompt) && (input.settings?.preset || !(input.settings?.graspHeight && input.settings?.placeHeight))) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
+    // the grasp/drop heights are measured numbers of THIS robot: typed in the panel, or saved in grasp-offsets.json (the pick then reports it); only the simulation preset is not enough
+    const fromFile = result.pick?.fileHeights || {};
+    const typed = (key) => !input.settings?.preset && Boolean(input.settings?.[key]);
+    if (!request.sample && HALOGEN_PROMPT.test(prompt) && !((fromFile.grasp || typed('graspHeight')) && (fromFile.place || typed('placeHeight')))) blockers.push('Chiều cao kẹp/thả chưa nhập: kế hoạch chỉ để mô phỏng. Nhập số đo thật rồi Preview lại để chạy robot.');
     if (!station) blockers.push('Máy này chưa thiết lập robot.');
     if (!result.trajectory) blockers.push('Không có quỹ đạo để chạy.');
-    this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null } : null;
-    this.log({ event: 'ai_plan', method, model: result.model?.repo || null, refusal: result.refusal?.code || null, waypoints: result.trajectory?.length || 0, physicalReady: Boolean(this.plan && !blockers.length) });
+    this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null,
+      tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null } : null;
+    this.log({ event: 'ai_plan', method, model: result.model?.repo || null, refusal: result.refusal?.code || null, pick: result.pick || null, waypoints: result.trajectory?.length || 0, physicalReady: Boolean(this.plan && !blockers.length) });
     return { ...result, planId: this.plan ? planId : null, stationCheck, physicalBlockers: blockers };
   }
 
   /** Physical run of the last plan. `supported`: the Operator confirmed the arm is supported (same meaning as for an approved program). */
-  start(planId, { supported = false, allows = () => true } = {}) {
+  start(planId, { supported = false, allows = () => true, durationS = null } = {}) {
     this._idle();
     this._stopPoseServer();
     const plan = this.plan, station = this._station();
@@ -273,6 +291,12 @@ class AiTask {
     if (this.now() - plan.at > PLAN_VALID_MS || !this.pose || this.now() - this.pose.at > PLAN_VALID_MS) throw fail('PLAN_EXPIRED', 'Kế hoạch đã quá 5 phút: đọc tư thế và lập lại.');
     if (plan.blockers.length || !plan.file || !station) throw fail('NOT_READY', plan.blockers.join(' ') || 'Chưa đủ điều kiện chạy robot thật.');
     if (!allows(plan.robotId)) throw fail('RESOURCE_NOT_BOUND', 'Robot của trạm không khớp Resource đã gắn.');
+    if (plan.method !== 'hybrid') {        // ACT / SmolVLA run closed-loop: one chunk is never the whole task
+      const seconds = Number(durationS);
+      if (!Number.isFinite(seconds) || seconds <= 0 || seconds > ROLLOUT_MAX_S) throw fail('BAD_DURATION', `Nhập thời gian chạy tối đa trong (0, ${ROLLOUT_MAX_S}] giây.`);
+      if (typeof this.frames !== 'function') throw fail('NO_CAMERA_FEED', 'Màn hình AI chưa cung cấp được ảnh camera trực tiếp.');
+      return this._startRollout(plan, station, seconds);
+    }
     this.arbiter.acquire(OWNERS.AI_TASK, 'AI task');
     this.plan = null; this.pose = null;       // one plan, one run; the arm will have moved
     this.sample = null; this.stopping = false;
@@ -308,11 +332,132 @@ class AiTask {
     return this.runStatus();
   }
 
+  /**
+   * Closed-loop rollout of a learned policy (LeRobot's rollout, not a single replayed chunk). Two children: the policy server (checkpoint loaded once, VLA environment, no robot)
+   * and the runner (station agent, the robot). The runner says "I need actions" with the arm's measured pose; the panel supplies fresh camera frames; the policy answers one block;
+   * the runner checks it like a plan and runs it, then asks again. Ends at the time budget, STOP, or any refusal; the arm is never sent home between blocks.
+   */
+  /** A model's own start pose from `<VISTA_VLA_HOME>/initial-poses.json` ({ "owner/name": [pan, lift, elbow, wristFlex, wristRoll, gripper] }, degrees in THIS robot's convention). Anything malformed is ignored. */
+  _initialPose(repo) {
+    try {
+      const home = this.env.VISTA_VLA_HOME || path.join(os.homedir(), '.local/share/vista-vla');
+      const pose = JSON.parse(fs.readFileSync(path.join(home, 'initial-poses.json'), 'utf8'))[repo];
+      return Array.isArray(pose) && pose.length === 6 && pose.every((v) => Number.isFinite(v) && Math.abs(v) <= 200) ? pose : null;
+    } catch { return null; }
+  }
+
+  _startRollout(plan, station, durationS) {
+    this.arbiter.acquire(OWNERS.AI_TASK, 'AI task');
+    this.plan = null; this.pose = null; this.sample = null; this.stopping = false;
+    const startedAt = this.now();
+    const rollout = { chunks: 0, inferenceSeconds: 0, lastInferenceSeconds: null, timeStretch: null, fps: null, fpsSource: null, block: null, durationS, stage: 'loading' };
+    this.last = { state: 'RUNNING', prompt: plan.prompt, method: plan.method, startedAt, rollout };
+    let result = null, ended = false, policy = null, runner = null, aborted = null;
+    const chunkLog = [], traceFile = path.join(this.workDir, 'rollout-runner-trace.json');
+    const finish = (code) => {
+      if (ended) return;
+      ended = true;
+      this.runner = null; this.stopping = false; this.rolloutPolicy = null;
+      try { policy?.stdin.write(`${JSON.stringify({ op: 'close' })}\n`); } catch { /* gone */ }
+      const kill = setTimeout(() => { try { policy?.kill('SIGTERM'); } catch { /* gone */ } }, 1500); kill.unref?.();
+      this.arbiter.release(OWNERS.AI_TASK);
+      const state = result?.state || 'FAILED';
+      this.last = { ...this.last, state, code: result ? result.code || null : (aborted?.code || `PROCESS_EXIT_${code}`), commands: result?.commands ?? null, detail: result?.detail || aborted?.message || null,
+        durationMs: this.now() - startedAt, rollout: { ...rollout, stage: 'ended', endReason: result?.endReason || aborted?.code || null, steps: result?.steps ?? null, waitSeconds: result?.waitSeconds ?? null,
+          taskCompletion: 'UNVERIFIED' } };      // the end of the budget is not the end of the task: only the camera check after the run says anything about the task
+      try {      // the evidence of this run, whatever its end: what the model asked for, what the robot did (read with the runner's own trace)
+        let runnerTrace = null;
+        try { runnerTrace = JSON.parse(fs.readFileSync(traceFile, 'utf8')); fs.rmSync(traceFile, { force: true }); } catch { /* the runner never wrote one */ }
+        fs.writeFileSync(path.join(this.workDir, 'last-rollout-trace.json'), JSON.stringify({ at: new Date(startedAt).toISOString(), model: plan.model, prompt: plan.prompt, durationS, state, code: this.last.code, rollout: this.last.rollout,
+          chunks: chunkLog, joins: runnerTrace?.outcome?.joins ?? null, trace: runnerTrace?.trace ?? null }));
+      } catch { /* the evidence is a help, never a reason to fail the stop */ }
+      this.log({ event: 'ai_run_finished', ...this.last });
+    };
+    // the policy server: JSON lines, replies matched by seq
+    const waiting = new Map();
+    let ready = null, loadFailed = null;
+    try {
+      policy = this.spawn(this.python, [path.join(this.dir, 'ai_worker.py'), 'rollout-server'], { env: this._childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (error) { finish('spawn'); throw error; }
+    this.rolloutPolicy = policy;
+    let pbuf = '';
+    policy.stdout.on('data', (chunk) => {
+      pbuf += chunk.toString('utf8');
+      for (let i = pbuf.indexOf('\n'); i >= 0; i = pbuf.indexOf('\n')) {
+        const line = pbuf.slice(0, i); pbuf = pbuf.slice(i + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        if (m.type === 'ready') ready?.resolve(m);
+        else if (m.type === 'chunk' || (m.type === 'error' && m.seq !== undefined)) waiting.get(m.seq)?.(m);
+        else if (m.type === 'error') { loadFailed = m; ready?.reject(fail(m.code || 'POLICY_FAILED', m.message || 'Không nạp được model.')); }
+      }
+    });
+    policy.stderr.on('data', () => {});
+    policy.stdin.on?.('error', () => {});
+    policy.once('close', () => { ready?.reject(fail('POLICY_STOPPED', 'Tiến trình model đã dừng.')); for (const resolve of waiting.values()) resolve({ type: 'error', code: 'POLICY_STOPPED', message: 'Tiến trình model đã dừng.' }); });
+    const readyPromise = new Promise((resolve, reject) => { ready = { resolve, reject }; });
+    readyPromise.catch(() => {});
+    const loadTimer = setTimeout(() => ready?.reject(fail('TIMEOUT', 'Quá thời gian nạp model.')), ROLLOUT_LOAD_MS);
+    policy.stdin.write(`${JSON.stringify({ op: 'open', model: plan.model, prompt: plan.prompt, device: 'auto', commissioning: station.commissioning })}\n`);
+
+    const send = (message) => { try { runner.stdin.write(`${JSON.stringify(message)}\n`); } catch { /* the runner ended: its close handler finishes */ } };
+    const answer = async (need) => {
+      const seq = need.seq;
+      try {
+        const got = await Promise.race([this.frames(seq), new Promise((_, reject) => setTimeout(() => reject(fail('NO_CAMERA_FRAMES', 'Không lấy được ảnh camera mới: giữ màn hình AI mở trong lúc robot chạy.')), ROLLOUT_FRAMES_MS))]);
+        const frames = got && got.images ? got.images : got, frameMeta = got && got.meta ? got.meta : {};
+        const state = ARM_ORDER.map((joint) => need.pose?.[`${joint}.pos`]);
+        const reply = await new Promise((resolve) => {
+          const timer = setTimeout(() => { waiting.delete(seq); resolve({ type: 'error', code: 'POLICY_TIMEOUT', message: 'Model không trả lời kịp.' }); }, ROLLOUT_STEP_MS);
+          waiting.set(seq, (m) => { clearTimeout(timer); waiting.delete(seq); resolve(m); });
+          policy.stdin.write(`${JSON.stringify({ op: 'step', seq, images: frames, frames: frameMeta, state })}\n`);
+        });
+        if (reply.type === 'chunk') {
+          chunkLog.push({ seq, atS: need.elapsed, state, frames: reply.frames ?? frameMeta, stateZ: reply.stateZ, inferenceSeconds: reply.inferenceSeconds, timeStretch: reply.info?.timeStretch ?? null, first: reply.raw?.[0], last: reply.raw?.at(-1),
+            gripperMin: reply.raw ? Math.min(...reply.raw.map((r) => r[5])) : null, gripperMax: reply.raw ? Math.max(...reply.raw.map((r) => r[5])) : null, raw: reply.raw });
+          rollout.cameras = reply.frames ?? frameMeta; rollout.stateZ = reply.stateZ ?? null;
+          rollout.chunks += 1; rollout.inferenceSeconds = Math.round((rollout.inferenceSeconds + reply.inferenceSeconds) * 1000) / 1000; rollout.lastInferenceSeconds = reply.inferenceSeconds; rollout.timeStretch = reply.info?.timeStretch ?? null;
+          send({ op: 'actions', seq, trajectory: reply.trajectory });
+        } else { aborted = { code: reply.code, message: reply.message }; send({ op: 'error', code: reply.code, message: reply.message }); }
+      } catch (error) { aborted = { code: error.code || 'POLICY_FAILED', message: error.message }; send({ op: 'error', code: aborted.code, message: aborted.message }); }
+    };
+    readyPromise.then((info) => {
+      clearTimeout(loadTimer);
+      Object.assign(rollout, { fps: info.fps, fpsSource: info.fpsSource, block: info.block, stage: 'running', device: info.device, loadSeconds: info.loadSeconds, jointOrder: info.jointOrder, temporalEnsemble: info.temporalEnsemble });
+      if (this.stopping) { result = { state: 'STOPPED', code: 'STOP_REQUESTED', endReason: 'STOP', commands: 0 }; return finish('stopped-while-loading'); }
+      const extra = ['--confirm-physical', '--trace-file', traceFile, '--duration', String(durationS), '--inference-timeout', String(ROLLOUT_STEP_MS / 1000 + ROLLOUT_FRAMES_MS / 1000)];
+      if (plan.tableZ !== null && plan.tableZ !== undefined) extra.push('--table-z', String(plan.tableZ));
+      if (plan.tablePlane) extra.push('--table-plane', JSON.stringify(plan.tablePlane));
+      const initial = this._initialPose(plan.model);
+      if (initial) { extra.push('--initial-pose', JSON.stringify(initial)); rollout.initialPose = initial; }
+      runner = this.spawn(station.python, this._execArgs('rollout', station, extra), { env: { PATH: this.env.PATH, HOME: this.env.HOME, LANG: this.env.LANG || 'C.UTF-8', PYTHONUNBUFFERED: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      this.runner = runner;
+      let buffer = '';
+      runner.stdout.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
+          const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+          let m; try { m = JSON.parse(line); } catch { continue; }
+          if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample;
+          else if (m.type === 'need') void answer(m);
+          else if (m.type === 'result') result = m;
+          else if (m.type === 'error') result = { state: 'FAILED', code: m.code, detail: m.message };
+        }
+      });
+      runner.stderr.on('data', () => {});
+      runner.stdin.on?.('error', () => {});
+      runner.once('error', () => finish('error'));
+      runner.once('close', finish);
+      this.log({ event: 'ai_run_started', method: plan.method, rollout: { durationS, fps: info.fps, fpsSource: info.fpsSource, block: info.block } });
+    }, (error) => { clearTimeout(loadTimer); aborted = { code: error.code || 'POLICY_FAILED', message: error.message }; finish('policy'); });
+    this.log({ event: 'ai_run_started', method: plan.method, rollout: { durationS, loading: true } });
+    return this.runStatus();
+  }
+
   /** The model the pending plan was made with (null for Vision + FK/IK): the Desktop asks the server again whether it may still run before Start. */
   planModel() { return this.plan?.model || null; }
 
   runStatus() {
-    return { running: Boolean(this.runner), stopping: this.stopping, last: this.last, sample: this.sample, ageMs: this.sample ? Math.max(0, this.now() - this.sample.receivedAt) : null };
+    return { running: Boolean(this.runner || this.rolloutPolicy), stopping: this.stopping, last: this.last, sample: this.sample, ageMs: this.sample ? Math.max(0, this.now() - this.sample.receivedAt) : null };
   }
 
   /**
@@ -381,6 +526,7 @@ class AiTask {
 
   /** Never gated. */
   stop() {
+    if (!this.runner && this.rolloutPolicy) { this.stopping = true; return true; }      // still loading the model: nothing has moved; the run ends as soon as it is ready
     if (!this.runner) return false;
     this.stopping = true;
     try { this.runner.stdin.write('STOP\n'); } catch { this.runner.kill('SIGTERM'); }

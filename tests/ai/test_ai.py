@@ -1,5 +1,7 @@
 import base64
 import json
+import pathlib
+import tempfile
 import os
 import subprocess
 import sys
@@ -15,6 +17,7 @@ import ai_execute   # noqa: E402
 import ai_worker    # noqa: E402
 import language     # noqa: E402
 import motion       # noqa: E402
+import ref_pick     # noqa: E402
 import limits       # noqa: E402
 import scene        # noqa: E402
 import vision       # noqa: E402
@@ -602,6 +605,338 @@ class ModelTasks(unittest.TestCase):
                 ai_worker.HOME = old
 
 
+class CalibratedGrasp(unittest.TestCase):
+    """The grasp has the posture and the jaw opening the calibration and this follower's gripper give it; nothing is opened "as wide as possible"."""
+    RANGE = (1287, 2795)             # a follower's gripper calibration: range_min is the closed stop
+
+    def setUp(self):
+        motion.set_gripper_range(self.RANGE)
+
+    def tearDown(self):
+        motion.set_gripper_range(None)
+
+    def test_opening_is_a_few_counts_above_the_closed_stop_and_grows_only_for_a_wider_object(self):
+        span = self.RANGE[1] - self.RANGE[0]
+        small = motion.gripper_settings(None)
+        self.assertAlmostEqual(small['gripperOpen'], 100 * 200 / span, places=3)
+        self.assertAlmostEqual(small['gripperWide'], 100 * 260 / span, places=3)
+        self.assertAlmostEqual(small['gripperClosed'], 100 * 5 / span, places=3)
+        self.assertLess(small['gripperWide'], 25)                                             # never anywhere near the 60 % of the old default
+        wide = motion.gripper_settings(25)['gripperWide']                                     # a 25 mm object: its width + 7.5 mm clearance on each side
+        self.assertAlmostEqual(wide, 100 * ((25 + 15 - 3) / 0.107) / span, places=2)
+        self.assertGreater(wide, small['gripperWide']); self.assertLess(wide, 40)
+        motion.set_gripper_range(None)
+        self.assertEqual(motion.gripper_settings(25), {})                                     # no calibration: nothing is made up
+
+    def test_a_plan_never_opens_beyond_the_calibrated_opening_and_relieves_before_opening_wide(self):
+        settings = motion.gripper_settings(None)
+        points = motion.pick_place((0.25, 0.0), (0.25, -0.10), start_gripper=settings['gripperClosed'], **settings)
+        self.assertLessEqual(max(p['gripper'] for p in points), settings['gripperWide'] + 0.01)
+        self.assertAlmostEqual(min(p['gripper'] for p in points if p['phase'] == 'grasp'), settings['gripperClosed'], places=2)
+        release = [p['gripper'] for p in points if p['phase'] == 'release']
+        self.assertTrue(any(abs(g - settings['gripperOpen']) < 0.01 for g in release))                  # relief first ...
+        self.assertLess(release.index(min(release, key=lambda g: abs(g - settings['gripperOpen']))), len(release) - 1)
+        self.assertAlmostEqual(release[-1], settings['gripperWide'], places=2)                          # ... then the wide opening
+
+    def test_the_jaws_are_held_at_the_calibration_roll_from_above_the_object_to_the_drop(self):
+        roll = 35.0
+        points = motion.pick_place((0.25, 0.0), (0.25, -0.10), roll=roll, **motion.gripper_settings(None))
+        phases = [p['phase'] for p in points]
+        first = len(phases) - 1 - phases[::-1].index('approach')        # the move that turns the jaws to the calibration roll ends here; from here on it is held
+        last = len(phases) - 1 - phases[::-1].index('retreat')
+        self.assertGreater(last - first, 20)
+        for p in points[first:last + 1]:
+            self.assertAlmostEqual(p['joints'][4], roll, delta=0.05, msg=p['phase'])
+        free = motion.pick_place((0.25, 0.0), (0.25, -0.10), **motion.gripper_settings(None))     # without calibration joints the roll is whatever the IK chooses
+        self.assertGreater(max(abs(p['joints'][4] - roll) for p in free[first:]), 1.0)
+
+    def test_a_roll_the_servo_cannot_reach_is_refused_and_inconsistent_calibration_rolls_too(self):
+        with self.assertRaises(motion.PlanRefused) as out:
+            motion.pick_place((0.25, 0.0), None, roll=400.0)
+        self.assertEqual(out.exception.code, 'ROLL_OUT_OF_RANGE')
+        self.assertAlmostEqual(motion.calibration_roll([{'joints': [0, 0, 0, 0, 83.87]}, {'joints': [0, 0, 0, 0, 83.96]}]), 83.915, places=2)
+        with self.assertRaises(motion.PlanRefused) as out:
+            motion.calibration_roll([{'joints': [0, 0, 0, 0, 10.0]}, {'joints': [0, 0, 0, 0, 40.0]}])
+        self.assertEqual(out.exception.code, 'ROLL_INCONSISTENT')
+        self.assertIsNone(motion.calibration_roll([{'pixel': [1, 1]}]))
+
+
+class ReferencePick(unittest.TestCase):
+    """The halogen pick of the reference station: tip TCP, grasp-offsets.json, held roll, vertical descent, its gripper values and sequence; none of the old pick."""
+    START = [-4.79, -100.35, 95.65, 80.0, 83.5]
+    RANGE = (1287, 2795)
+
+    TOUCHES = [{"pixel": [118.6, 94.1], "joints": [-36.26, 81.19, -67.25, 37.8, 83.87]}, {"pixel": [528.0, 89.4], "joints": [22.55, 75.21, -47.65, 14.33, 83.87]}, {"pixel": [36.7, 457.4], "joints": [-98.33, 26.51, 43.52, -23.65, 83.87]}, {"pixel": [533.6, 392.5], "joints": [65.01, -4.09, 77.89, -23.56, 83.87]}, {"pixel": [321.9, 265.4], "joints": [-12.0, -32.4, 96.53, -5.63, 83.96], "check": True}]      # 4 corners and a check point of a real touch session (this arm's own FK joints, pixels in the 640x480 Head image)
+
+    def setUp(self):
+        motion.set_gripper_range(self.RANGE)
+        self.cal = ref_pick.calibration_of(self.TOUCHES)
+        self.pixel = [200.0, 190.0]
+
+    def tearDown(self):
+        motion.set_gripper_range(None)
+
+    def plan(self, offsets=None, place=None, **heights):
+        aim = ref_pick.target(self.cal, self.pixel, offsets or {k: 0.0 for k in ref_pick.SET_KEYS})
+        spec = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': self.cal['tableZ']}
+        settings = motion.gripper_settings(None)
+        return aim, motion.pick_place(aim['selected'], place, start_joints=self.START, start_gripper=3.0, reference_pick=spec, **{'graspHeight': 0.05, **heights}, tableZ=self.cal['tableZ'], roll=83.87, **settings), settings
+
+    def test_the_five_heights_are_saved_once_applied_to_the_plan_and_unset_ones_keep_the_reference_formula(self):
+        import tempfile
+        height_of = lambda points, phase, last=True: [ref_pick.tip(p['joints'])[2] for p in points if p['phase'] == phase][-1 if last else 0] - self.cal['tableZ']
+        _, plain, _ = self.plan()
+        _, set_, _ = self.plan(travelHeight=0.12, hoverHeight=0.09, graspHeight=0.06, liftHeight=0.16)
+        self.assertNotIn('hover', [p['phase'] for p in plain])                                  # no hover height saved: the reference's own two-level sequence
+        self.assertAlmostEqual(height_of(set_, 'move_above') * 1000, 120.0, delta=4.0)
+        self.assertAlmostEqual(height_of(set_, 'hover') * 1000, 90.0, delta=4.0)
+        self.assertAlmostEqual(height_of(set_, 'descend') * 1000, 60.0, delta=4.0)
+        self.assertAlmostEqual(height_of(set_, 'lift_object') * 1000, 160.0, delta=4.0)
+        for kwargs in ({'hoverHeight': 0.25, 'travelHeight': 0.12}, {'hoverHeight': 0.04, 'travelHeight': 0.12}, {'liftHeight': 0.06}):
+            with self.assertRaises(motion.PlanRefused) as out:
+                self.plan(**kwargs)
+            self.assertEqual(out.exception.code, 'BAD_HEIGHTS')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'grasp-offsets.json'
+            saved = ref_pick.write_offsets(path, {'gap': {'cao_di_chuyen_mm': 170, 'cao_tiep_can_mm': 110, 'cao_tcp_so_voi_ban_mm': 60, 'cao_nang_vat_mm': 220, 'cao_tcp_khi_tha_so_voi_ban_mm': 90}})
+            self.assertEqual([saved['gap'][k] for k in ref_pick.HEIGHT_KEYS], [170.0, 110.0, 60.0, 220.0, 90.0])
+            chosen = ref_pick.choose_offsets(saved, 'phai_sang_trai')
+            self.assertEqual([chosen[k] for k in ref_pick.HEIGHT_KEYS], [170.0, 110.0, 60.0, 220.0, 90.0])
+            self.assertEqual({ref_pick.HEIGHT_SETTING[k] for k in ref_pick.HEIGHT_KEYS}, {'travelHeight', 'hoverHeight', 'graspHeight', 'liftHeight', 'placeHeight'})
+            self.assertTrue(all(v is None for k, v in ref_pick.read_offsets(Path(tmp) / 'none.json')['gap'].items() if k in ref_pick.HEIGHT_KEYS))   # nothing of another robot is built in
+            with self.assertRaises(motion.PlanRefused):
+                ref_pick.write_offsets(path, {'gap': {'cao_nang_vat_mm': -5}})
+            with self.assertRaises(motion.PlanRefused):
+                ref_pick.write_offsets(path, {'gap': {'cao_nang_vat_mm': 900}})
+
+    def test_the_pick_takes_the_least_loaded_posture_the_reference_allows_and_the_tilt_can_be_set(self):
+        import load
+        import tempfile
+        aim = ref_pick.target(self.cal, self.pixel, {k: 0.0 for k in ref_pick.SET_KEYS})
+        spec = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': self.cal['tableZ']}
+        _, chosen, _ = self.plan()
+        descend = [p for p in chosen if p['phase'] == 'descend'][-1]
+        report = {}
+        _, forced_vertical, _ = self.plan(jawTilt=0.0)
+        vertical = [p for p in forced_vertical if p['phase'] == 'descend'][-1]
+        self.assertLessEqual(ref_pick.tilt_deg(descend['joints']), ref_pick.LOWER_TILT_MAX_DEG)                # the reference's own allowance
+        self.assertLessEqual(load.peak(descend['joints']), load.peak(vertical['joints']) + 1e-6)             # never more load than the vertical posture asks
+        spec2 = {**spec}
+        motion.pick_place(aim['selected'], None, start_joints=self.START, start_gripper=3.0, reference_pick=spec2, graspHeight=0.05, tableZ=self.cal['tableZ'], roll=83.87, **motion.gripper_settings(None))
+        self.assertIn(spec2['posture']['jawTiltDeg'], ref_pick.TILT_CANDIDATES)
+        self.assertTrue(all('peakLoadNm' in c for c in spec2['posture']['candidates']))                       # the candidates and their loads are reported for the Preview
+        self.assertAlmostEqual(ref_pick.tilt_deg(self.plan(jawTilt=15.0)[1][[p['phase'] for p in self.plan(jawTilt=15.0)[1]].index('descend')]['joints']), 15.0, delta=3.0)
+        saved = ref_pick.write_offsets(Path(tempfile.mkdtemp()) / 'o.json', {'gap': {ref_pick.TILT_KEY: 12}})
+        self.assertEqual(ref_pick.choose_offsets(saved, None)[ref_pick.TILT_KEY], 12.0)
+        for bad in (-1, 40):
+            with self.assertRaises(motion.PlanRefused):
+                ref_pick.write_offsets(Path(tempfile.mkdtemp()) / 'o.json', {'gap': {ref_pick.TILT_KEY: bad}})
+
+    def test_gravity_load_follows_the_urdf_masses(self):
+        import load
+        folded = load.torques([0, -100, 95, 80, 0])
+        stretched = load.torques([0, 58, -69, 90, 0])
+        self.assertLess(abs(folded[1]), abs(stretched[1]))                                                    # an arm held out loads the shoulder more than one folded at rest
+        self.assertAlmostEqual(float(load.torques([0, 0, 0, 0, 0])[0]), 0.0, delta=1e-4)                      # the base joint turns about the vertical: no gravity torque
+
+    def test_the_tip_of_the_fixed_jaw_is_the_tcp_and_the_homography_is_fitted_to_it(self):
+        point = self.TOUCHES[0]['joints']
+        frame = motion.fk(point)
+        want = np.asarray(frame.position) + np.asarray(frame.rotation) @ ref_pick.FIXED_JAW_TIP_IN_TOOL_M
+        self.assertLess(float(np.linalg.norm(ref_pick.tip(point) - want)), 1e-9)
+        self.assertGreater(float(np.linalg.norm(ref_pick.tip(point) - frame.position)), 0.005)        # not the gripper-frame origin
+        for touch in self.TOUCHES[:4]:
+            self.assertLess(float(np.linalg.norm(ref_pick.project(self.cal['matrix'], touch['pixel']) - ref_pick.tip(touch['joints'])[:2])), 1e-6)    # each touch maps to ITS tip position
+        self.assertGreater(self.cal['validationMm'], 0.0)                                           # the check point is held out and reported
+
+    def test_without_a_configured_travel_height_the_arm_travels_high_over_the_table_then_goes_straight_down_over_the_object(self):
+        height = lambda p: ref_pick.tip(p['joints'])[2] - self.cal['tableZ']
+        aim, points, _ = self.plan(travelHeight=0.08)                                         # the reference's floor, as configured
+        _, high, _ = self.plan()                                                              # nothing configured: the default
+        floor = [height(p) for p in points if p['phase'] == 'move_above']
+        raised = [height(p) for p in high if p['phase'] == 'move_above']
+        self.assertAlmostEqual(min(floor) * 1000, 80.0, delta=4.0)
+        self.assertGreater(min(raised), min(floor) + 0.01)                                     # above the reference's 80 mm open-table height: as high as keeps the jaws nearest vertical for the descent
+        self.assertLessEqual(max(raised) * 1000, 250.0 + 4.0)                                 # never above the reference's own carry clearance (grasp 50 + 200)
+        self.assertGreaterEqual(min(raised), max(raised) - 0.012)                              # the height is kept while moving sideways: it does not sink
+        down = [p for p in high if p['phase'] == 'descend']
+        xy = [ref_pick.tip(p['joints'])[:2] for p in down]
+        self.assertLess(max(float(np.linalg.norm(v - xy[0])) for v in xy) * 1000, 3.0)         # straight down: the xy stays put
+        self.assertGreater((height(down[0]) - height(down[-1])) * 1000, 40.0)                 # and the descent starts from the travel height
+        self.assertLess(min(height(p) for p in high if p['phase'] == 'lift_up' ) * 1000, 250.0)
+
+    def test_the_descent_keeps_every_joint_away_from_its_limit_and_the_posture_is_chosen_for_that_margin(self):
+        lo, hi = motion.LIMITS_DEG[:, 0], motion.LIMITS_DEG[:, 1]
+        for pixel in ([200.0, 190.0], [120.0, 250.0], [330.0, 300.0]):
+            self.pixel = pixel
+            aim = ref_pick.target(self.cal, pixel, {k: 0.0 for k in ref_pick.SET_KEYS})
+            spec = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': self.cal['tableZ']}
+            try:
+                points = motion.pick_place(aim['selected'], None, start_joints=self.START, start_gripper=3.0, reference_pick=spec, graspHeight=0.05, tableZ=self.cal['tableZ'], roll=83.87, **motion.gripper_settings(None))
+            except motion.PlanRefused:
+                continue                                                                          # a position this arm cannot reach is refused, never planned on a limit
+            q = np.array([p['joints'] for p in points if p['phase'] in ('descend', 'grasp')])
+            margin = float(np.min(np.minimum(q - lo, hi - q)[:, :4]))
+            self.assertGreaterEqual(margin, limits.COMPENSATION_DEG - 0.5, (pixel, margin))        # room for the runner's sag compensation, from the first step of the descent to the grasp
+            report = spec['posture']['candidates']
+            chosen = [c for c in report if c['tiltDeg'] == spec['posture']['jawTiltDeg']][0]
+            enough = [c['tiltDeg'] for c in report if c['peakLoadNm'] is not None and c['minMarginDeg'] >= limits.COMPENSATION_DEG]
+            self.assertEqual(chosen['tiltDeg'], min(enough))                                       # the jaws as near vertical as the margin allows: never leaned back for a bigger margin
+
+    def test_a_bigger_joint_margin_never_leans_the_jaws_back(self):
+        seeds = [np.array([40.0, 40.0, -40.0, 80.0, 83.87])]
+        tilt, _ = ref_pick.choose_tilt([0.22, 0.2], [0.0092, 0.1192], seeds, 83.87, 0.0, {0.0: limits.COMPENSATION_DEG + 0.5, 10.0: 30.0, 20.0: 40.0})
+        self.assertEqual(tilt, 0.0)
+
+    def test_a_jaw_pinned_on_the_wrist_limit_loses_to_one_with_room_even_when_it_loads_the_arm_more(self):
+        seeds = [np.array([40.0, 40.0, -40.0, 80.0, 83.87])]
+        report = ref_pick.choose_tilt([0.22, 0.2], [0.0092, 0.1192], seeds, 83.87, 0.0, {10.0: 0.0, 20.0: 14.0})
+        self.assertEqual(report[0], 20.0)
+        self.assertEqual([c['minMarginDeg'] for c in report[1]], [0.0, 14.0])
+
+    def test_a_configured_travel_height_is_used_exactly_and_the_default_is_reported_as_default(self):
+        spec = {}
+        aim = ref_pick.target(self.cal, self.pixel, {k: 0.0 for k in ref_pick.SET_KEYS})
+        spec = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': self.cal['tableZ']}
+        settings = motion.gripper_settings(None)
+        for travel, source in ((0.10, 'configured'), (None, 'default')):
+            spec = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': self.cal['tableZ']}
+            motion.pick_place(aim['selected'], None, start_joints=self.START, start_gripper=3.0, reference_pick=spec, graspHeight=0.05, **({'travelHeight': travel} if travel else {}), tableZ=self.cal['tableZ'], roll=83.87, **settings)
+            self.assertEqual(spec['heightSource']['travel'], source)
+            if travel:
+                self.assertEqual(spec['heightsMm']['travel'], 100.0)
+
+    def test_the_sequence_the_values_and_the_pose_are_those_of_the_reference(self):
+        aim, points, settings = self.plan()
+        phases = [p['phase'] for p in points]
+        order = [x for x in dict.fromkeys(phases)]
+        for name in ('wrist_prepare', 'open', 'lift_up', 'align', 'move_above', 'descend', 'grasp', 'lift_object', 'hold'):
+            self.assertIn(name, phases)
+        self.assertLess(phases.index('wrist_prepare'), phases.index('lift_up'))
+        self.assertLess(phases.index('lift_up'), phases.index('move_above'))                 # the lift is finished before anything moves sideways
+        self.assertLess(max(i for i, n in enumerate(phases) if n == 'lift_up'), min(i for i, n in enumerate(phases) if n == 'move_above'))
+        self.assertLess(phases.index('move_above'), phases.index('descend'))
+        self.assertLess(phases.index('descend'), phases.index('grasp'))
+        self.assertNotIn('lift0', phases[:phases.index('grasp')])                               # nothing of the old pick: no fold path, no approach line
+        self.assertNotIn('approach', phases[:phases.index('grasp')])
+        down = [p for p in points if p['phase'] == 'descend'][-1]
+        tip = ref_pick.tip(down['joints'])
+        self.assertLess(float(np.linalg.norm(tip[:2] - aim['xy'])), 0.003)
+        self.assertAlmostEqual(float(tip[2]), self.cal['tableZ'] + 0.05, delta=0.003)           # the TCP height is above the table the TOUCHES measured
+        self.assertLessEqual(ref_pick.tilt_deg(down['joints']), 25.0)
+        for p in points[len(phases) - 1 - phases[::-1].index('align'):phases.index('lift_object') + 1]:
+            self.assertAlmostEqual(p['joints'][4], 83.87, delta=0.05)                            # the roll of the calibration, from the turn above the table to the lift
+        span = self.RANGE[1] - self.RANGE[0]
+        self.assertAlmostEqual(max(p['gripper'] for p in points[:phases.index('grasp')]), 100 * 260 / span, delta=0.1)     # +260 counts, never the old 60 %
+        self.assertAlmostEqual([p for p in points if p['phase'] == 'grasp'][-1]['gripper'], 100 * 5 / span, delta=0.05)     # closed to +5 counts
+        hold = [p for p in points if p['phase'] == 'hold']
+        self.assertGreaterEqual(len(hold), int(2.0 / motion.DT))                                  # held 2 s with the object
+
+    def test_the_pick_leaves_the_place_to_the_existing_code(self):
+        _, points, _ = self.plan(place=(0.30, -0.13))
+        phases = [p['phase'] for p in points]
+        for name in ('transfer', 'lower', 'release', 'retreat'):
+            self.assertIn(name, phases)
+        self.assertLess(phases.index('lift_object'), phases.index('transfer'))
+        self.assertEqual(points[-1]['joints'], self.START)
+
+    def test_offsets_use_the_reference_structure_choose_one_set_by_direction_and_none_are_built_in(self):
+        import tempfile
+        zero = {k: 0.0 for k in ref_pick.SET_KEYS}
+        stored = ref_pick.read_offsets('/nonexistent/grasp-offsets.json')
+        self.assertEqual(stored['gap'], {**zero, **{k: None for k in ref_pick.HEIGHT_KEYS}, ref_pick.TILT_KEY: None})                    # no file: all zero, nothing of another robot
+        self.assertEqual((stored['phai_sang_trai'], stored['trai_sang_phai']), (None, None))
+        base = ref_pick.target(self.cal, self.pixel, {**zero})
+        right = ref_pick.target(self.cal, self.pixel, {**zero, 'phai_anh_mm': 10.0})
+        self.assertAlmostEqual(float(np.linalg.norm(right['xy'] - base['xy'])) * 1000, 10.0, delta=0.05)
+        self.assertGreater(right['pixel'][0], base['pixel'][0] + 2.0)                              # "phai" is the right of the Head camera image
+        self.assertAlmostEqual(right['pixel'][1], base['pixel'][1], delta=0.5)
+        up = ref_pick.target(self.cal, self.pixel, {**zero, 'len_anh_mm': 10.0})
+        self.assertLess(up['pixel'][1], base['pixel'][1] - 2.0)
+        robot = ref_pick.target(self.cal, self.pixel, {**zero, 'hieu_chinh_robot_x_mm': 4.0, 'hieu_chinh_robot_y_mm': -3.0})
+        self.assertAlmostEqual(float(robot['xy'][0] - base['xy'][0]) * 1000, 4.0, delta=0.01)
+        self.assertAlmostEqual(float(robot['xy'][1] - base['xy'][1]) * 1000, -3.0, delta=0.01)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'grasp-offsets.json'
+            saved = ref_pick.write_offsets(path, {'gap': {'phai_anh_mm': 5, 'len_anh_mm': 6, 'cao_tcp_so_voi_ban_mm': 48},
+                                                  'phai_sang_trai': {'gap': {'phai_anh_mm': 17, 'len_anh_mm': 45.2, 'hieu_chinh_robot_x_mm': 1, 'hieu_chinh_robot_y_mm': 2}}})
+            self.assertEqual(saved, ref_pick.read_offsets(path))                                    # saved, and read back by the next plan
+            general = ref_pick.choose_offsets(saved, None)
+            self.assertEqual((general['set'], general['phai_anh_mm'], general['len_anh_mm'], general['cao_tcp_so_voi_ban_mm']), ('gap', 5.0, 6.0, 48.0))
+            own = ref_pick.choose_offsets(saved, 'phai_sang_trai')
+            self.assertEqual((own['set'], own['phai_anh_mm'], own['len_anh_mm'], own['hieu_chinh_robot_x_mm'], own['cao_tcp_so_voi_ban_mm']), ('phai_sang_trai', 17.0, 45.2, 1.0, 48.0))   # replaces the set, never added; height shared
+            self.assertEqual(ref_pick.choose_offsets(saved, 'trai_sang_phai')['set'], 'gap')       # no own set for that direction: the general one
+            path.write_text(json.dumps({'phai_sang_trai': {'gap': {'phai_anh_mm': 1}}}))
+            with self.assertRaises(motion.PlanRefused):                                             # an incomplete direction set is not guessed at
+                ref_pick.read_offsets(path)
+            path.write_text(json.dumps({'gap': {'phai_anh_mm': 'x'}}))
+            with self.assertRaises(motion.PlanRefused):
+                ref_pick.read_offsets(path)
+        self.assertEqual(ref_pick.direction_of([400, 100], [100, 100], 640), 'phai_sang_trai')
+        self.assertEqual(ref_pick.direction_of([100, 100], [400, 100], 640), 'trai_sang_phai')
+        self.assertIsNone(ref_pick.direction_of([100, 100], [200, 100], 640))
+        self.assertIsNone(ref_pick.direction_of([100, 100], None, 640))
+        self.assertEqual(ref_pick.REFERENCE_VALUES['gap']['hieu_chinh_robot_x_mm'], -24.4)         # kept only to compare in the Preview
+        with self.assertRaises(motion.PlanRefused) as out:                                          # a shifted point off the calibrated area is refused, not extrapolated
+            ref_pick.target(self.cal, self.pixel, {**zero, 'phai_anh_mm': 900.0})
+        self.assertEqual(out.exception.code, 'OUTSIDE_CALIBRATION')
+
+
+class SelfCollisionScan(unittest.TestCase):
+    """One mechanism for every method: the plan, the way out and the way back are judged by ai_execute.first_collision, after the model's error at the real rest pose is removed."""
+    PAIR, OTHER = ('gripper', 'shoulder'), ('lower_arm', 'wrist')
+
+    def scan(self, depth_by_pose):
+        poses = [{'shoulder_lift.pos': float(i)} for i in range(len(depth_by_pose))]
+        return ai_execute.first_collision(lambda pose: depth_by_pose[int(pose['shoulder_lift.pos'])], poses)
+
+    def test_a_contact_the_arm_really_has_at_rest_is_allowed_only_as_it_is_and_only_while_unbroken(self):
+        self.assertIsNone(self.scan([{self.PAIR: 0.003}, {self.PAIR: 0.003}, {self.PAIR: 0.0035}, {}, {}]))        # the same contact, not deeper (1 mm engine tolerance)
+        self.assertIsNone(self.scan([{self.PAIR: 0.003}, {}, {}, {self.PAIR: 0.003}]))                               # and the same on the way back into rest
+        self.assertEqual(self.scan([{}, {}, {self.PAIR: 0.003}, {self.PAIR: 0.003}]), (2, self.PAIR))                # but a plan that starts clear has no rest contact to be excused
+
+    def test_a_contact_that_grows_while_leaving_rest_is_a_collision_even_if_the_pair_never_separates(self):
+        self.assertEqual(self.scan([{self.PAIR: 0.003}, {self.PAIR: 0.0047}, {self.PAIR: 0.007}, {}]), (1, self.PAIR))
+        self.assertEqual(self.scan([{self.PAIR: 0.003}, {self.PAIR: 0.003}, {self.PAIR: 0.006}, {self.PAIR: 0.003}]), (2, self.PAIR))     # the middle of a path never inherits the allowance
+
+    def test_a_deeper_contact_on_the_way_back_is_a_collision(self):
+        self.assertEqual(self.scan([{}, {}, {self.PAIR: 0.006}, {self.PAIR: 0.003}]), (2, self.PAIR))
+        self.assertEqual(self.scan([{self.PAIR: 0.003}, {}, {}, {self.PAIR: 0.006}]), (3, self.PAIR))                # separated at the start, back in contact at the end: the end is not the rest pose
+
+    def test_a_separated_pair_that_overlaps_again_mid_path_is_a_collision(self):
+        self.assertEqual(self.scan([{self.PAIR: 0.003}, {}, {self.PAIR: 0.003}, {}, {}]), (2, self.PAIR))
+
+    def test_a_different_pair_overlapping_at_the_start_is_still_a_collision_and_shallow_contact_is_not(self):
+        self.assertEqual(self.scan([{self.PAIR: 0.003}, {self.PAIR: 0.003, self.OTHER: 0.006}, {}]), (1, self.OTHER))
+        self.assertIsNone(self.scan([{}, {self.OTHER: 0.0005}, {}]))
+
+    def test_the_model_error_at_the_real_rest_pose_is_found_and_removed_from_every_pose(self):
+        def depths(pose):                                    # the model overlaps wherever the elbow reads more than 90: a 6.6 degree error at a rest pose of 96.6
+            over = pose['elbow_flex.pos'] - 90.0
+            return {SelfCollisionScan.PAIR: over * 0.001} if over > 0 else {}
+        rest = {'shoulder_pan.pos': 0.0, 'shoulder_lift.pos': -100.0, 'elbow_flex.pos': 96.6, 'wrist_flex.pos': 80.0}
+        offset = ai_execute.rest_correction(depths, rest)
+        self.assertLess(offset['elbow_flex.pos'], -5.0)
+        self.assertGreater(offset['elbow_flex.pos'], -8.0)
+        self.assertEqual(offset['shoulder_pan.pos'], 0.0)                                                         # the smallest offsets, not a shift of everything
+        fix = ai_execute.corrected(depths, rest)
+        self.assertLessEqual(max(fix(rest).values(), default=0.0), ai_execute.OVERLAP_M)                                                                          # at the real rest pose the corrected model touches nothing
+        self.assertIsNone(ai_execute.first_collision(fix, ai_execute.line(rest, {**rest, 'elbow_flex.pos': 60.0})))
+        self.assertIsNotNone(ai_execute.first_collision(fix, ai_execute.line(rest, {**rest, 'elbow_flex.pos': 120.0})))     # folding further is still a collision
+        self.assertEqual(ai_execute.rest_correction(lambda pose: {}, rest), {})                                    # nothing overlaps: nothing is corrected
+        self.assertEqual(ai_execute.rest_correction(lambda pose: {SelfCollisionScan.PAIR: 0.03}, rest), {})       # no offset within the window explains it: nothing is invented
+
+    def test_the_check_uses_the_engines_depths_when_given_one(self):
+        class Engine:
+            def _depths(self, pose):
+                return {SelfCollisionScan.PAIR: 0.003} if pose['shoulder_lift.pos'] < 3 else {}
+            def check_path(self, *a, **k):
+                raise AssertionError('the per-waypoint check must not be used')
+        engine = Engine()
+        self.assertIs(ai_execute.depths_function(engine.check_path).__func__, Engine._depths)
+        self.assertIsNone(ai_execute.depths_function(lambda *a, **k: None))
+
+
 class FakeDriver:
     """A follower that follows its targets exactly. It is not a robot: results from it are software evidence only."""
 
@@ -625,6 +960,50 @@ class FakeDriver:
     def disconnect(self):
         self.connected = False
         self.disconnects += 1
+
+
+def station_python():
+    """The station's own interpreter (it has MuJoCo) and the SO-101 model, or None on a machine without them."""
+    import glob
+    root = Path.home() / '.local/share/vista-edge'
+    pythons, models = sorted(glob.glob(str(root / 'venv-physical*/bin/python'))), sorted(glob.glob(str(root / 'release-*/web/robot-edu/public/assets/so101')))
+    return (pythons[-1], models[-1]) if pythons and models and agent_dir() else None
+
+
+@unittest.skipUnless(station_python(), 'the station interpreter with MuJoCo is not installed on this machine')
+class GripperClearance(unittest.TestCase):
+    """The whole end of the arm (wrist motor, both jaws), not only the tool point, is held against the same table, and every phase reports its clearance."""
+
+    def check(self, table_z):
+        python, model = station_python()
+        profile = {'jointLimitsDeg': {j: [-180, 180] for j in ai_execute.ARM}, 'maxSpeedDegS': 360}
+        script = (
+            "import sys, json\nsys.path.insert(0, %r)\nsys.path.insert(0, %r)\nimport ai_execute as X\nfrom vista_edge.mujoco_engine import Engine\n"
+            "points = [{'t': i * 0.05, 'joints': [0, -20 + 0.5 * i, 40, 40, 0], 'gripper': 20, 'phase': 'a' if i < 6 else 'b'} for i in range(12)]\n"
+            "engine = Engine(%r)\nreport = {}\n"
+            "try:\n    X.check(X.actions_of({'waypoints': points}), %r, engine.check_path, table_z=%r, phases=[p['phase'] for p in points], report=report)\n    print(json.dumps({'ok': True, 'report': report}))\n"
+            "except X.Rejected as e:\n    print(json.dumps({'ok': False, 'codes': [c for c, _ in e.problems], 'report': report}))\n"
+        ) % (str(Path(ai_execute.__file__).parent), agent_dir(), model, profile, table_z)
+        out = subprocess.run([python, '-I', '-c', script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stderr[-800:])
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_every_phase_reports_how_high_the_tool_point_and_the_lowest_gripper_point_are_above_the_table(self):
+        result = self.check(-1.0)
+        self.assertTrue(result['ok'], result)
+        for phase in ('a', 'b'):
+            entry = result['report'][phase]
+            self.assertLess(entry['lowestMm'], entry['toolMm'] + 100)                      # reported in the same units, from the same table
+            self.assertGreater(entry['toolMm'], 500)
+
+    def test_the_whole_gripper_is_held_against_the_same_table_as_the_tool_point(self):
+        level = self.check(-1.0)['report']
+        lowest = min(e['lowestMm'] for e in level.values())
+        safe = self.check(-1.0 + (lowest - 10.0) / 1000.0)                                      # the lowest point of the gripper 10 mm above the table
+        self.assertTrue(safe['ok'], safe)
+        under = self.check(-1.0 + (lowest + 30.0) / 1000.0)                                     # the table 30 mm above the lowest point: past the same margin the tool point uses
+        self.assertFalse(under['ok'], under)
+        self.assertIn('GRIPPER_BELOW_TABLE', under['codes'])
 
 
 @unittest.skipUnless(agent_dir(), 'station agent (vista_edge) is not installed on this machine')
@@ -720,6 +1099,37 @@ class Execution(unittest.TestCase):
         self.assertIn(out['code'], ('NOT_AT_TARGET', 'TRACKING_ERROR'))
         self.assertTrue(all(a['gripper.pos'] >= 10.0 for a in driver.sent))     # it never closed (a close would go below the opened value)
 
+    def test_a_joint_the_load_holds_in_place_is_reported_as_stalled_and_not_pushed_for_seconds(self):
+        class Held(FakeDriver):
+            """The elbow gives out at one pose (the real arm, 2026-12-18: it stood 4.9 deg short and did not move when the goal went 6 deg further) while the other joints follow."""
+            def send_action(self, action):
+                self.sent.append(action)
+                for key, value in action.items():
+                    if key == 'elbow_flex.pos' and getattr(self, 'held', None) is not None:
+                        continue
+                    self.pose[key] = value
+                return action
+        trajectory = {'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])}
+        gates = ai_execute.gates_of(trajectory)
+        actions = ai_execute.actions_of(trajectory)
+        gate = min(gates)
+        driver = Held()
+        send = driver.send_action
+
+        def watch(action):
+            if action is actions[gate - 1] or len(driver.sent) >= gate:
+                if driver.held is None if hasattr(driver, 'held') else True:
+                    driver.held = driver.pose['elbow_flex.pos'] - 4.9
+                    driver.pose['elbow_flex.pos'] = driver.held
+            return send(action)
+        driver.held = None
+        driver.send_action = watch
+        out, _ = self.run_it(actions, driver=driver, gates=gates, table_z=0.0)
+        self.assertEqual(out['state'], 'FAILED')
+        self.assertEqual(out['code'], 'ARM_STALLED', out)
+        self.assertIn('elbow_flex', out['detail'])
+        self.assertTrue(all(a['gripper.pos'] >= 10.0 for a in driver.sent))     # the gripper never closed on a pose the arm did not reach
+
     def test_stop_ends_the_run_with_torque_off(self):
         stop, driver = threading.Event(), FakeDriver()
         send = driver.send_action
@@ -747,6 +1157,330 @@ class Execution(unittest.TestCase):
         for bad in ({}, {'waypoints': [{'joints': [0] * 5, 'gripper': float('nan')}] * 3}, {'waypoints': [{'joints': [0] * 4, 'gripper': 1}] * 3}):
             with self.assertRaises(ai_execute.Rejected):
                 ai_execute.actions_of(bad)
+
+
+class RealCheckpointCameras(unittest.TestCase):
+    """The real checkpoint shraavb/act_pick_place_cube (observation schema: ONE camera, `front`, plus the 6-value state): frames reach its observation, the Wrist camera is not needed,
+    and a missing camera is refused, never replaced by a sample. Frames here come from files; the app feeds the same slots from the live Head camera."""
+    REPO = 'shraavb/act_pick_place_cube'
+    STATE = [-4.79, -100.35, 95.65, 80.0, 83.5, 2.0]
+
+    def setUp(self):
+        record = ai_worker.registry().get(self.REPO)
+        if not record or not (Path(record['path']) / 'model.safetensors').is_file():
+            self.skipTest('checkpoint not imported on this machine')
+        self.record = record
+        self.known = ai_worker.known_tasks
+        ai_worker.known_tasks = lambda: {self.REPO: {'task': 'pick and place a cube', 'objects': (None,), 'destinations': ('box',), 'note': ''}}
+
+    def tearDown(self):
+        ai_worker.known_tasks = self.known
+
+    def frame(self, name):
+        from PIL import Image
+        import io, base64
+        buffer = io.BytesIO()
+        Image.open(ai_worker.SAMPLES / name).convert('RGB').resize((640, 480)).save(buffer, 'JPEG', quality=92)
+        return 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode()
+
+    def request(self, images, **extra):
+        return {'method': 'act', 'model': self.REPO, 'prompt': 'put the block in the box', 'images': images, 'imageSource': 'camera', 'state': self.STATE, 'stateSource': 'robot', **extra}
+
+    def plan(self, request):
+        task = ai_worker.parse_task(request['prompt'])
+        images, state, source, sample = ai_worker.observation(request)
+        return ai_worker.plan_policy(request, task, images, state, source, sample)
+
+    def test_the_schema_needs_front_only_and_the_frame_reaches_the_observation(self):
+        self.assertEqual([c for c in self.record['cameras']], ['observation.images.front'])
+        first = self.plan(self.request({'front': self.frame('a1-front.jpg')}))
+        second = self.plan(self.request({'front': self.frame('a3-front.jpg')}))
+        self.assertEqual(first['cameras'], ['front'])
+        self.assertEqual(first['observation']['front']['source'], 'camera')                       # live frames, not a sample
+        self.assertEqual(first['observation']['front']['role'], 'head')
+        self.assertNotEqual(first['observation']['front']['fingerprint'], second['observation']['front']['fingerprint'])
+        self.assertFalse(np.allclose(np.asarray(first['actions']), np.asarray(second['actions'])))     # another frame, another action: the image is really an input
+
+    def test_no_frame_is_refused_and_a_wrist_frame_is_not_substituted_or_needed(self):
+        with self.assertRaises(ai_worker.Refused) as out:
+            self.plan(self.request({}))
+        self.assertEqual(out.exception.code, 'NO_IMAGE')
+        with self.assertRaises(ai_worker.Refused) as out:
+            self.plan(self.request({'wrist': self.frame('a1-wrist.jpg')}))                     # the wrong camera is not taken for `front`
+        self.assertEqual(out.exception.code, 'MISSING_CAMERA')
+        both = self.plan(self.request({'front': self.frame('a1-front.jpg'), 'wrist': self.frame('a1-wrist.jpg')}))
+        self.assertEqual(list(both['observation']), ['front'])                                      # an extra Wrist frame never enters this model's observation
+
+
+class RealSmolVLACameras(RealCheckpointCameras):
+    """SmolVLA (Elbarbary/so101_smolvla): schema `top` + `wrist` (+ an empty placeholder camera). Both real frames are needed and both reach the model."""
+    REPO = 'Elbarbary/so101_smolvla'
+
+    def request(self, images, **extra):
+        return {**super().request(images), 'method': 'smolvla', **extra}
+
+    def test_the_schema_needs_front_only_and_the_frame_reaches_the_observation(self):
+        first = self.plan(self.request({'top': self.frame('s1-top.jpg'), 'wrist': self.frame('s1-wrist.jpg')}))
+        second = self.plan(self.request({'top': self.frame('s2-top.jpg'), 'wrist': self.frame('s1-wrist.jpg')}))
+        self.assertEqual(first['cameras'], ['top', 'wrist'])
+        self.assertEqual({k: v['role'] for k, v in first['observation'].items()}, {'top': 'head', 'wrist': 'wrist'})
+        self.assertTrue(all(v['source'] == 'camera' for v in first['observation'].values()))
+        self.assertFalse(np.allclose(np.asarray(first['actions']), np.asarray(second['actions'])))    # the Head frame changes the answer
+
+    def test_no_frame_is_refused_and_a_wrist_frame_is_not_substituted_or_needed(self):
+        with self.assertRaises(ai_worker.Refused) as out:
+            self.plan(self.request({'top': self.frame('s1-top.jpg')}))                                # this model needs the Wrist camera: refused, not filled in
+        self.assertEqual(out.exception.code, 'MISSING_CAMERA')
+        self.assertIn('wrist', str(out.exception))
+        with self.assertRaises(ai_worker.Refused) as out:
+            self.plan(self.request({}))
+        self.assertEqual(out.exception.code, 'NO_IMAGE')
+
+
+class Rollout(unittest.TestCase):
+    profile = Execution.profile
+    setUpClass = Execution.setUpClass
+    """The closed-loop executor: ask for a block, run it, ask again; never home between blocks; ends at the time budget or STOP."""
+
+    def block(self, joint_delta=2.0, rows=6, origin=0.0):
+        base = {'joints': [0.0] * 5, 'gripper': 10.0, 'phase': 'policy'}
+        return [{**base, 't': 0.05 * i, 'joints': [origin + joint_delta * i / rows] + [0.0] * 4} for i in range(rows)]
+
+    def rollout_it(self, answer, duration=5.0, stop=None, driver=None, **kw):
+        import queue
+        driver, inbox, needs, ticks, stop = driver or FakeDriver(), queue.Queue(), [], [0.0], stop or threading.Event()
+
+        def send(need):
+            needs.append(need)
+            reply = answer(need, len(needs))
+            if reply is not None:
+                inbox.put(reply)
+        out = ai_execute.rollout(driver=driver, profile=self.profile, path_check=lambda *a, **k: None, stop=stop, inbox=inbox, send=send, clock=lambda: ticks[0],
+                                 sleep=lambda s: ticks.__setitem__(0, ticks[0] + s), duration_s=duration, inference_timeout_s=kw.pop('timeout', 2.0), **kw)
+        return out, driver, needs
+
+    def test_blocks_are_chained_from_the_measured_pose_and_the_run_ends_at_the_budget_not_as_a_finished_task(self):
+        out, driver, needs = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'], 'trajectory': self.block(1.0 * n)}, duration=3.0, return_to_start=False)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertEqual(out['endReason'], 'DURATION')
+        self.assertGreater(out['chunks'], 1)                         # one block never ends the run
+        self.assertEqual([n['seq'] for n in needs], list(range(1, len(needs) + 1)))
+        self.assertEqual(driver.disconnects, 1)
+
+    def test_the_arm_is_not_sent_home_between_blocks(self):
+        out, driver, needs = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'], 'trajectory': self.block(3.0, origin=need['pose']['shoulder_pan.pos'])}, duration=2.0, return_to_start=False)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertGreater(driver.pose['shoulder_pan.pos'], 5.0)     # it keeps going from where the last block ended; it stays where the last block left it
+        self.assertGreater(needs[-1]['pose']['shoulder_pan.pos'], 0.0)
+
+    def test_it_returns_to_the_start_pose_once_at_the_end_when_asked(self):
+        out, driver, _ = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'], 'trajectory': self.block(10.0)}, duration=2.0, return_to_start=True)
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertAlmostEqual(driver.pose['shoulder_pan.pos'], 0.0, places=2)
+
+    def test_a_model_initial_pose_is_reached_from_rest_through_the_checked_transit_before_the_policy_is_asked(self):
+        out, driver, needs = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'], 'trajectory': self.block(0.0, origin=need['pose']['shoulder_pan.pos'])}, duration=40.0,
+                                             return_to_start=True, initial_pose=[10.0, 0.0, 0.0, 0.0, 0.0, 10.0])
+        self.assertEqual(out['state'], 'COMPLETED', out)
+        self.assertEqual(out['initialPose'], 'REACHED')
+        self.assertAlmostEqual(needs[0]['pose']['shoulder_pan.pos'], 10.0, delta=0.6)       # the first observation is taken AT the initial pose
+        self.assertAlmostEqual(driver.pose['shoulder_pan.pos'], 0.0, places=2)             # and the arm still returns to rest once, at the end
+
+    def test_an_initial_pose_outside_the_joint_limits_is_refused_before_anything_is_sent(self):
+        out, driver, needs = self.rollout_it(lambda need, n: None, duration=5.0, initial_pose=[400.0, 0.0, 0.0, 0.0, 0.0, 10.0])
+        self.assertEqual(out['state'], 'FAILED', out)
+        self.assertEqual((driver.sent, needs), ([], []))
+
+    def test_a_stale_answer_is_never_run(self):
+        out, driver, _ = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'] - 1, 'trajectory': self.block(20.0)}, duration=5.0, timeout=0.5)
+        self.assertEqual(out['code'], 'POLICY_TIMEOUT')
+        self.assertEqual(out['chunks'], 0)
+        self.assertEqual(driver.pose['shoulder_pan.pos'], 0.0)
+
+    def test_no_answer_holds_the_arm_and_times_out(self):
+        out, driver, _ = self.rollout_it(lambda need, n: None, duration=60.0, timeout=1.0)
+        self.assertEqual((out['state'], out['code']), ('FAILED', 'POLICY_TIMEOUT'))
+        self.assertEqual(driver.disconnects, 1)
+        self.assertEqual(driver.pose['shoulder_pan.pos'], 0.0)
+
+    def test_a_policy_error_ends_the_run_with_its_code(self):
+        out, _, _ = self.rollout_it(lambda need, n: {'op': 'error', 'code': 'STALE_OBSERVATION', 'message': 'same frame'})
+        self.assertEqual((out['state'], out['code']), ('FAILED', 'STALE_OBSERVATION'))
+
+    def test_a_block_outside_the_joint_limits_is_refused_before_anything_is_sent(self):
+        out, driver, _ = self.rollout_it(lambda need, n: {'op': 'actions', 'seq': need['seq'], 'trajectory': self.block(400.0)})
+        self.assertEqual(out['state'], 'FAILED', out)
+        self.assertEqual(driver.sent, [])
+
+    def test_a_block_that_hits_the_table_is_refused(self):
+        refused = lambda *a, **k: (_ for _ in ()).throw(ai_execute.Rejected('SELF_COLLISION', 'x'))
+        import queue
+        driver, inbox, stop = FakeDriver(), queue.Queue(), threading.Event()
+        inbox.put({'op': 'actions', 'seq': 1, 'trajectory': self.block(2.0)})
+        out = ai_execute.rollout(driver=driver, profile=self.profile, path_check=refused, stop=stop, inbox=inbox, send=lambda n: None, duration_s=5.0, inference_timeout_s=1.0)
+        self.assertEqual(out['state'], 'FAILED', out)
+        self.assertEqual(driver.sent, [])
+
+    def test_stop_ends_the_run_and_turns_torque_off(self):
+        stop = threading.Event()
+        out, driver, _ = self.rollout_it(lambda need, n: stop.set(), duration=60.0, stop=stop)
+        self.assertEqual(out['state'], 'STOPPED', out)
+        self.assertEqual(driver.disconnects, 1)
+
+    def test_the_duration_is_bounded(self):
+        for bad in (0.0, 500.0):
+            out, driver, _ = self.rollout_it(lambda need, n: None, duration=bad)
+            self.assertEqual(out['code'], 'BAD_DURATION')
+            self.assertFalse(driver.connected)
+
+
+class RolloutServer(unittest.TestCase):
+    """The policy side of the closed loop, with a fake checkpoint: loaded once, one fresh observation per block, select_action called the way LeRobot's rollout calls it."""
+
+    class Config:
+        n_action_steps, chunk_size, temporal_ensemble_coeff = 4, 100, None
+
+    class FakePolicy:
+        def __init__(self, config):
+            import torch
+            self.config, self.calls, self.resets, self.torch = config, 0, 0, torch
+
+        def reset(self):
+            self.resets += 1
+
+        def select_action(self, observation):
+            self.calls += 1
+            return self.torch.full((1, 6), float(self.calls))
+
+    class Identity:
+        def reset(self):
+            pass
+
+        def __call__(self, value):
+            return value
+
+    def serve(self, requests, config=None, record=None):
+        import contextlib
+        import io
+        policy = self.FakePolicy(config or self.Config())
+        loads, batches = [], []
+
+        class Pre(self.Identity):
+            def __call__(this, batch):
+                batches.append(batch)
+                return batch
+        record = record or {'architecture': 'act', 'cameras': ['observation.images.top', 'observation.images.wrist'], 'datasets': [], 'path': '/x'}
+        lines = [json.dumps({'op': 'open', 'model': 'o/act', 'device': 'cpu'}), *[json.dumps(r) for r in requests], json.dumps({'op': 'close'})]
+        out, original = io.StringIO(), (sys.stdin, ai_worker.load_policy, ai_worker.registry)
+        sys.stdin = io.StringIO('\n'.join(lines) + '\n')
+        ai_worker.registry = lambda: {'o/act': record}
+        ai_worker.load_policy = lambda rec, device: (loads.append(device) or (policy, Pre(), self.Identity(), 'cpu', 0.1))
+        try:
+            with contextlib.redirect_stdout(out):
+                code = ai_worker.rollout_server()
+        finally:
+            sys.stdin, ai_worker.load_policy, ai_worker.registry = original
+        return code, [json.loads(l) for l in out.getvalue().splitlines() if l.startswith('{')], policy, loads, batches
+
+    def frame(self, value):
+        from PIL import Image
+        import io
+        buffer = io.BytesIO()
+        Image.fromarray(np.full((48, 64, 3), value, dtype=np.uint8)).save(buffer, 'PNG')
+        return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
+
+    def step(self, seq, value):
+        return {'op': 'step', 'seq': seq, 'state': [0, 0, 0, 0, 0, 10], 'images': {'top': self.frame(value), 'wrist': self.frame(value + 1)}}
+
+    def test_the_checkpoint_is_loaded_once_and_every_block_gets_its_own_fresh_observation(self):
+        code, out, policy, loads, batches = self.serve([self.step(1, 10), self.step(2, 90)])
+        ready = out[0] if out[0]['type'] == 'ready' else next(o for o in out if o['type'] == 'ready')
+        chunks = [o for o in out if o['type'] == 'chunk']
+        self.assertEqual((code, len(loads), policy.resets), (0, 1, 1))
+        self.assertEqual((ready['block'], ready['fps'], ready['fpsSource'], ready['cameras']), (4, 30.0, 'default', ['top', 'wrist']))
+        self.assertEqual([c['seq'] for c in chunks], [1, 2])
+        self.assertEqual(policy.calls, 8)                          # n_action_steps per observation, the network's queue is consumed exactly once per block
+        self.assertEqual(len(batches), 2)
+        self.assertNotEqual(chunks[0]['fingerprints'], chunks[1]['fingerprints'])
+        self.assertEqual(batches[0]['observation.images.top'].shape, (3, 480, 640))
+        self.assertEqual(batches[0]['observation.state'].tolist(), [0, 0, 0, 0, 0, 10])
+
+    def with_frames(self, step, top, wrist):
+        return {**step, 'frames': {'top': {'seq': top, 'ageMs': 12, 'fps': 29.9}, 'wrist': {'seq': wrist, 'ageMs': 8, 'fps': 30.0}}}
+
+    def test_a_camera_whose_frame_counter_did_not_move_is_refused_but_identical_looking_pictures_are_not(self):
+        _, out, policy, _, _ = self.serve([self.with_frames(self.step(1, 10), 5, 7), self.with_frames(self.step(2, 10), 6, 8), self.with_frames(self.step(3, 10), 6, 9)])
+        self.assertEqual([o['type'] for o in out if o['type'] in ('chunk', 'error')], ['chunk', 'chunk', 'error'])     # the 2nd has the same pixels as the 1st and is accepted
+        error = next(o for o in out if o['type'] == 'error')
+        self.assertEqual(error['code'], 'STALE_OBSERVATION')
+        self.assertIn('top', error['message'])
+        self.assertEqual(policy.calls, 8)
+        self.assertEqual([c['frames']['top']['seq'] for c in out if c['type'] == 'chunk'], [5, 6])      # the freshness evidence is carried with every block
+
+    def stats_folder(self, low, high, mean, std):
+        from safetensors.numpy import save_file
+        folder = pathlib.Path(tempfile.mkdtemp())
+        save_file({f'observation.state.{k}': np.array(v, dtype=np.float32) for k, v in (('min', low), ('max', high), ('mean', mean), ('std', std))}, str(folder / 'policy_preprocessor_step_3_normalizer_processor.safetensors'))
+        return folder
+
+    def test_a_state_outside_what_the_checkpoint_was_trained_on_is_reported_and_refused(self):
+        folder = self.stats_folder([-30, -91, -75, 31, -29, 0], [21, 55, 97, 88, 48, 60], [-2, -35, 36, 74, -1, 8], [12, 52, 51, 12, 10, 15])
+        record = {'architecture': 'act', 'cameras': ['observation.images.top', 'observation.images.wrist'], 'datasets': [], 'path': str(folder)}
+        inside = ai_worker.state_compatibility(record, [4, -90, 90, 72, 4, 0.5])
+        self.assertEqual((inside['checked'], inside['outside']), (True, []))
+        rest = ai_worker.state_compatibility(record, [-3.6, -105.2, 98.5, 75.9, 94.9, 1.6])          # this robot's rest pose: the wrist roll reads 95 where the dataset's robot read 4
+        self.assertEqual(rest['outside'], ['wrist_roll'])
+        self.assertIn('wrist_roll = 94.9', ai_worker.incompatible_text(rest))
+        step = self.step(1, 10); step['state'] = [-3.6, -105.2, 98.5, 75.9, 94.9, 1.6]
+        _, out, policy, _, _ = self.serve([step], record=record)
+        self.assertEqual(next(o for o in out if o['type'] == 'error')['code'], 'STATE_OUT_OF_DISTRIBUTION')
+        self.assertEqual(policy.calls, 0)                                                              # nothing is asked of the network
+
+    def test_a_checkpoint_without_statistics_is_not_judged(self):
+        report = ai_worker.state_compatibility({'path': str(tempfile.mkdtemp())}, [0, 0, 0, 0, 90, 0])
+        self.assertEqual((report['checked'], report['outside']), (False, []))
+
+    def test_a_missing_camera_or_a_bad_state_is_refused_not_guessed(self):
+        bad = self.step(1, 10); del bad['images']['wrist']
+        worse = self.step(2, 50); worse['state'] = [0, 0, 0, 0, 0]
+        _, out, policy, _, _ = self.serve([bad, worse])
+        self.assertEqual([o['code'] for o in out if o['type'] == 'error'], ['MISSING_CAMERA', 'BAD_STATE'])
+        self.assertEqual(policy.calls, 0)
+
+    def test_temporal_ensembling_asks_for_one_action_per_observation(self):
+        config = self.Config(); config.temporal_ensemble_coeff, config.n_action_steps = 0.01, 1
+        _, out, policy, _, _ = self.serve([self.step(1, 10)], config=config)
+        self.assertEqual(next(o for o in out if o['type'] == 'ready')['block'], 1)
+        self.assertEqual(policy.calls, 1)
+
+    def test_a_dataset_that_orders_the_joints_differently_is_refused(self):
+        original = ai_worker.policy_meta
+        import huggingface_hub
+        real = huggingface_hub.hf_hub_download
+        folder = pathlib.Path(tempfile.mkdtemp())
+        (folder / 'info.json').write_text(json.dumps({'fps': 25, 'features': {'observation.state': {'names': ['gripper.pos', 'shoulder_pan.pos', 'shoulder_lift.pos', 'elbow_flex.pos', 'wrist_flex.pos', 'wrist_roll.pos']}}}))
+        huggingface_hub.hf_hub_download = lambda *a, **k: str(folder / 'info.json')
+        try:
+            _, out, _, _, _ = self.serve([], record={'architecture': 'act', 'cameras': ['observation.images.top'], 'datasets': ['o/data'], 'path': '/x'})
+        except ai_worker.Refused as error:
+            self.assertEqual(error.code, 'JOINT_ORDER_MISMATCH')
+        else:
+            self.fail('a different joint order must be refused')
+        finally:
+            huggingface_hub.hf_hub_download = real
+
+    def test_the_dataset_fps_and_matching_joint_order_are_used_and_reported(self):
+        import huggingface_hub
+        real = huggingface_hub.hf_hub_download
+        folder = pathlib.Path(tempfile.mkdtemp())
+        (folder / 'info.json').write_text(json.dumps({'fps': 25, 'features': {'observation.state': {'names': ['shoulder_pan.pos', 'shoulder_lift.pos', 'elbow_flex.pos', 'wrist_flex.pos', 'wrist_roll.pos', 'gripper.pos']}}}))
+        huggingface_hub.hf_hub_download = lambda *a, **k: str(folder / 'info.json')
+        try:
+            _, out, _, _, _ = self.serve([], record={'architecture': 'act', 'cameras': ['observation.images.top'], 'datasets': ['o/data'], 'path': '/x'})
+        finally:
+            huggingface_hub.hf_hub_download = real
+        ready = next(o for o in out if o['type'] == 'ready')
+        self.assertEqual((ready['fps'], ready['fpsSource'], ready['jointOrder']), (25.0, 'dataset', 'dataset'))
 
 
 class LiveDetection(unittest.TestCase):

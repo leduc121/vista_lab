@@ -685,8 +685,16 @@ app.whenReady().then(() => {
   programs = loadPrograms();
   // AI Task: planning in the VLA environment; the robot only through the station agent's safety parts, under the same arbiter (ai-task.js)
   const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
-  const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog });
-  const modelSync = new ModelSync({ auth: operatorAuth, python: vla.python, dir: vla.dir, log: stationLog });
+  // closed-loop rollout: the panel owns the live cameras, so the main process asks it for fresh frames once per block of actions and takes exactly the answer to that request
+  const frameRequests = new Map();
+  const requestFrames = (seq) => new Promise((resolve, reject) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return reject(new Error('no_window'));
+    const timer = setTimeout(() => { frameRequests.delete(seq); reject(new Error('no_frames')); }, 12_000);
+    frameRequests.set(seq, { resolve, timer });
+    mainWindow.webContents.send('ai:rollout-need', seq);
+  });
+  const aiTask = new AiTask({ python: vla.python, dir: vla.dir, workDir: path.join(app.getPath('userData'), 'ai'), station: readExecution, arbiter: robotStation.arbiter, log: stationLog, frames: requestFrames });
+  const modelSync = new ModelSync({ auth: operatorAuth, python: vla.python, dir: vla.dir, log: stationLog, autoVerify: true, robotId: () => { try { return binding.current()?.binding?.robotId || null; } catch { return null; } } });
   const aiProgress = (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('ai:progress', progress); };
   app.on('before-quit', () => { aiTask.cancel(); aiTask.stop(); aiTask.stopDetect(); modelSync.cancel(); });
   registerHandle('ai:status', async () => { await operatorAuth.assertAuthorized(); return aiTask.status(); });
@@ -695,6 +703,7 @@ app.whenReady().then(() => {
   registerHandle('ai:detect-stop', async () => { await operatorAuth.assertAuthorized(); return { stopped: aiTask.stopDetect() }; });
   // Models of this school: read from the server, matched with this computer. Read only apart from the one-at-a-time download the Operator asks for.
   registerHandle('ai:models', async (options) => { await operatorAuth.assertAuthorized(); return modelSync.refresh({ force: options?.force === true }); });
+  registerHandle('ai:model-verify', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.verifyLocal(String(repo || '')); });
   registerHandle('ai:model-download', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.download(String(repo || '')); });
   registerHandle('ai:plan', async (request) => {
     await operatorAuth.assertAuthorized();
@@ -717,15 +726,28 @@ app.whenReady().then(() => {
   });
   registerHandle('ai:calibration-undo', async () => { await operatorAuth.assertAuthorized(); return aiTask.undoCalibrationPoint(); });
   registerHandle('ai:calibration-reset', async () => { await operatorAuth.assertAuthorized(); return aiTask.resetCalibrationPoints(); });
+  registerHandle('ai:offsets-get', async () => { await operatorAuth.assertAuthorized(); return aiTask.graspOffsets(); });
+  registerHandle('ai:offsets-save', async (offsets) => { await operatorAuth.assertAuthorized(); return aiTask.saveGraspOffsets(offsets); });
   registerHandle('ai:calibration-save', async (request) => { await operatorAuth.assertAuthorized(); return aiTask.saveCalibration(request); });
-  registerHandle('ai:start', async (planId, supported) => {
+  registerHandle('ai:rollout-frames', (seq, frames, meta) => {      // answers a request the main process made itself; nothing to start or move
+    const pending = frameRequests.get(seq);
+    if (!pending || !frames || typeof frames !== 'object') return { accepted: false };
+    frameRequests.delete(seq); clearTimeout(pending.timer);
+    const clean = {};
+    for (const [slot, url] of Object.entries(frames).slice(0, 3)) if (/^[a-z]{1,12}$/.test(slot) && typeof url === 'string' && url.startsWith('data:image/') && url.length < 3_000_000) clean[slot] = url;
+    const slotMeta = {};
+    for (const [slot, m] of Object.entries(meta && typeof meta === 'object' ? meta : {}).slice(0, 3)) if (clean[slot] && m && typeof m === 'object') slotMeta[slot] = { seq: Number.isFinite(m.seq) ? m.seq : null, ageMs: Number.isFinite(m.ageMs) ? m.ageMs : null, fps: Number.isFinite(m.fps) ? m.fps : null };
+    pending.resolve({ images: clean, meta: slotMeta });
+    return { accepted: true };
+  });
+  registerHandle('ai:start', async (planId, supported, options) => {
     await operatorAuth.assertAuthorized();
     await requireStationConsistent();
     if (programs?.status().running) throw new Error('program_already_running');
     robotStation.disarmHardware();
     const planModel = aiTask.planModel();
     if (planModel) await modelSync.assertAllowed(planModel);        // disabled since the plan was made, or the account lost the right: nothing new starts
-    return aiTask.start(String(planId), { supported: supported === true, allows: (robotId) => binding.allows(robotId) });
+    return aiTask.start(String(planId), { supported: supported === true, allows: (robotId) => binding.allows(robotId), durationS: options?.durationS });
   });
   registerHandle('ai:run-status', () => aiTask.runStatus());
   registerHandle('ai:stop', () => ({ stopping: aiTask.stop() }));
@@ -758,7 +780,7 @@ app.whenReady().then(() => {
     const file = path.join(app.getPath('userData'), 'logs', 'robot-control-station.jsonl');
     try {
       const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.includes('"program_finished"') || line.includes('"ai_run_finished"'));   // other events never push runs out
-      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event === 'ai_run_finished') return [{ at: row.at || null, id: null, assignmentTitle: `AI Task (${row.method}): ${row.prompt}`, state: row.state, code: row.code || null, physical: true, durationMs: row.durationMs || null }]; if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, sourceType: program.sourceType === 'CODING_STUDIO' ? 'CODING_STUDIO' : 'ASSIGNMENT', programTitle: program.context?.programTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
+      return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event === 'ai_run_finished') return [{ at: row.at || null, id: null, assignmentTitle: `AI Task (${row.method}): ${row.prompt}`, state: row.state, code: row.code || null, physical: true, durationMs: row.durationMs || null }]; if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
   registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return binding.labSession(operatorAuth.handover()?.token); });

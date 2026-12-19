@@ -25,6 +25,17 @@ def span_from_calibration(calibration_file) -> dict[str, list[float]]:
     return out
 
 
+def gripper_range_from_commissioning(commissioning_file):
+    """(range_min, range_max) of the follower's gripper from its pinned calibration, in encoder counts; range_min is the closed stop. None without one."""
+    try:
+        record = json.loads(Path(commissioning_file).read_text())
+        gripper = json.loads(Path(record['calibrationFile']).read_text())['gripper']
+        low, high = int(gripper['range_min']), int(gripper['range_max'])
+        return (low, high) if 100 <= high - low <= ENCODER_STEPS else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def span_from_commissioning(commissioning_file) -> dict[str, list[float]] | None:
     """The span for the planner, which never opens a serial port. None when this machine has no readable commissioning (a simulation-only install)."""
     try:
@@ -51,3 +62,6 @@ def operating_limits(profile: dict, commissioning_file) -> dict[str, list[float]
 
 def planner_limits(span: dict[str, list[float]]) -> list[list[float]]:
     return [[span[j][0] + PLANNER_MARGIN_DEG, span[j][1] - PLANNER_MARGIN_DEG] for j in JOINTS]
+
+
+COMPENSATION_DEG = 8.0      # the most the runner adds to a goal to make up for the arm's sag (ai_execute.SAG_MAX_DEG): a planned joint closer than this to its limit cannot be compensated

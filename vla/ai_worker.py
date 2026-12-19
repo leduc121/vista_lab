@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE))
 import language   # noqa: E402
 import limits     # noqa: E402
 import motion     # noqa: E402
+import ref_pick   # noqa: E402
 import scene      # noqa: E402
 import vision     # noqa: E402
 from vla_demo import HOME, Refused, emit, registry, runtime, visual_features   # noqa: E402
@@ -130,6 +131,18 @@ def grip_tool_mm(target, matrix, profile):
     return [-(width / 2.0 + float(profile.get('clearanceMm', GRIP_CLEARANCE_MM))), 0.0, 0.0]
 
 
+def pick_report(target, object_xy, points, matrix):
+    """What the pick is made of, for the Preview and the log: the box and its centre (the object), the point the jaw tip is sent to (after the jaw offset), and every number between."""
+    grasp = next(p for p in points if p['phase'] == 'grasp')
+    frame = motion.fk(grasp['joints'])
+    tcp = np.asarray(frame.position, dtype=float)
+    back = np.linalg.inv(np.asarray(matrix, dtype=float)) @ np.array([tcp[0], tcp[1], 1.0])
+    x_axis = np.asarray(frame.rotation, dtype=float)[:2, 0]
+    return {'bbox': [round(float(v), 1) for v in target['bbox']], 'centerPixel': [round(float(v), 1) for v in target['center']], 'gripPixel': [round(float(back[0] / back[2]), 1), round(float(back[1] / back[2]), 1)],
+            'objectMm': [round(float(v) * 1000, 1) for v in object_xy], 'tcpMm': [round(float(v) * 1000, 1) for v in tcp], 'shiftMm': round(float(np.linalg.norm(tcp[:2] - object_xy)) * 1000, 1),
+            'jawAxisXY': [round(float(v), 3) for v in x_axis / max(np.linalg.norm(x_axis), 1e-9)], 'method': 'legacy', 'imageSize': [640, 480]}
+
+
 def image_offset(matrix, pixel, right_up_mm):
     """Move a table point by [right, up] millimetres as seen in the Head camera image around `pixel`."""
     u, v = pixel
@@ -207,10 +220,26 @@ def plan_hybrid(request, task, images, state, source, sample):
     object_xy = vision.project(calibration['matrix'], target['center'])[0]
     place_xy, place = place_target(task, target, on_table, calibration)
     profile = grasp_profile(task)
-    grip = grip_tool_mm(target, calibration['matrix'], profile)
+    halogen = task['object'].get('shape') == 'halogen'
+    reference = None
+    if halogen:       # the pick of the reference station (ref_pick.py); the old bbox-width grip_tool and image offsets are not used for it
+        try:
+            cal_tip = ref_pick.calibration_of(calibration['points'])
+            stored = ref_pick.read_offsets(HOME / 'grasp-offsets.json')
+            offsets = ref_pick.choose_offsets(stored, ref_pick.direction_of(target['center'], (place or {}).get('pixel'), width))
+            aim = ref_pick.target(cal_tip, target['center'], offsets)
+        except motion.PlanRefused as error:
+            return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
+        reference = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': cal_tip['tableZ']}
+        saved = {ref_pick.HEIGHT_SETTING[k]: offsets[k] / 1000.0 for k in ref_pick.HEIGHT_KEYS if offsets[k] is not None}      # the saved heights win over the panel's for the halogen pick; unset ones keep the reference's formulas
+        if offsets.get(ref_pick.TILT_KEY) is not None:
+            saved['jawTilt'] = offsets[ref_pick.TILT_KEY]
+        if saved:
+            request = {**request, 'settings': {**(request.get('settings') or {}), **saved}}
+    grip = [0.0, 0.0, 0.0] if halogen else grip_tool_mm(target, calibration['matrix'], profile)
     place_det = next((d for d in detections if place and place.get('pixel') is not None and (d.get('slot') == place['pixel'] or d.get('center') == place['pixel'])), None)
     vision.annotate(detections, calibration['matrix'], pick=target, place=place_det)       # every detector's output as one record: class, colour, bbox, polygon, pixel, robot x/y, role
-    if profile.get('pickImageMm'):
+    if profile.get('pickImageMm') and not halogen:
         object_xy = image_offset(calibration['matrix'], target['center'], profile['pickImageMm'])
     if profile.get('dropImageMm') and place_xy is not None and place and place.get('pixel'):
         place_xy = image_offset(calibration['matrix'], place['pixel'], profile['dropImageMm'])
@@ -218,13 +247,25 @@ def plan_hybrid(request, task, images, state, source, sample):
     try:
         settings = dict(request.get('settings') or {})
         settings.setdefault('tableZ', calibration.get('tableZ', 0.0))
-        for key in ('graspHeight', 'placeHeight', 'gripperOpen', 'approachHeight'):
+        for key in ('graspHeight', 'placeHeight', 'gripperOpen', 'gripperWide', 'gripperClosed', 'approachHeight'):
             if key in profile and settings.get(key) is None:
                 settings[key] = profile[key]
-        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), grip_tool=[v / 1000.0 for v in grip], fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
+        # The jaws open as far as THIS follower's calibration and THIS object need, not as wide as possible; the wrist roll is the one the camera calibration was taken with.
+        for key, value in motion.gripper_settings(None).items():
+            if settings.get(key) is None:
+                settings[key] = value
+        if settings.get('roll') is None:
+            settings['roll'] = motion.calibration_roll(calibration.get('points'))
+        points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), grip_tool=[v / 1000.0 for v in grip], reference_pick=reference, fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
     except motion.PlanRefused as error:
         return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
-    return {**result, 'target': target, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
+    pick = pick_report(target, object_xy, points, calibration['matrix'])
+    if halogen:
+        pick = {'bbox': [round(float(v), 1) for v in target['bbox']], 'centerPixel': [round(float(v), 1) for v in target['center']], 'gripPixel': [round(float(v), 1) for v in aim['pixel']],
+                'method': 'reference', 'offsetSet': offsets['set'], 'fileHeights': {'grasp': offsets['cao_tcp_so_voi_ban_mm'] is not None, 'place': offsets['cao_tcp_khi_tha_so_voi_ban_mm'] is not None}, 'heightsMm': reference.get('heightsMm'), 'heightSource': reference.get('heightSource'), 'posture': reference.get('posture'), 'dropHeightMm': round(float(settings.get('placeHeight', 0)) * 1000, 1), 'referenceOffsets': ref_pick.REFERENCE_VALUES.get(offsets['set'], ref_pick.REFERENCE_VALUES['gap']), 'selectedMm': [round(float(v) * 1000, 1) for v in aim['selected']], 'tipTargetMm': [round(float(v) * 1000, 1) for v in aim['xy']],
+                'shiftMm': round(float(np.linalg.norm(aim['xy'] - aim['selected'])) * 1000, 1), 'offsets': offsets, 'tableZmm': round(cal_tip['tableZ'] * 1000, 1),
+                'validationMm': None if cal_tip['validationMm'] is None else round(cal_tip['validationMm'], 1), 'imageSize': [width, height]}
+    return {**result, 'target': target, 'pick': pick, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
             'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'gripToolMm': [round(v, 1) for v in grip], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'tablePlane': calibration.get('tablePlane'), 'trajectory': points}
 
 
@@ -273,8 +314,8 @@ def rss_mb():
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
 
 
-def infer_policy(record, images, state, prompt, device, repeats=1):
-    """One real forward pass of the pinned checkpoint. Returns (actions, measurements)."""
+def load_policy(record, device):
+    """The pinned checkpoint on `device`, with its own pre/post processors (normalisation statistics included). Returns (policy, preprocessor, postprocessor, device, load_seconds)."""
     import torch
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import make_pre_post_processors
@@ -299,7 +340,14 @@ def infer_policy(record, images, state, prompt, device, repeats=1):
     policy = Policy.from_pretrained(folder, config=config, strict=True)
     policy.eval()
     preprocessor, postprocessor = make_pre_post_processors(policy.config, pretrained_path=str(folder), preprocessor_overrides=overrides)
-    load_seconds = time.monotonic() - started
+    return policy, preprocessor, postprocessor, device, time.monotonic() - started
+
+
+def infer_policy(record, images, state, prompt, device, repeats=1):
+    """One real forward pass of the pinned checkpoint. Returns (actions, measurements)."""
+    import torch
+
+    policy, preprocessor, postprocessor, device, load_seconds = load_policy(record, device)
     batch = {f'observation.images.{slot}': torch.from_numpy(image.copy()).permute(2, 0, 1).float() / 255 for slot, image in images.items()}
     batch['observation.state'] = torch.tensor(state, dtype=torch.float32)
     if record['architecture'] == 'smolvla':
@@ -323,6 +371,137 @@ def resized(image):
     return np.asarray(Image.fromarray(image).resize((640, 480)))
 
 
+JOINT_LABELS = [*motion.JOINT_NAMES, 'gripper']
+
+
+def training_state_range(record):
+    """What the checkpoint was trained on, from the normalisation statistics it carries (observation.state min / max / mean / std per joint), or None when it carries none.
+    A policy only knows the proprioception it was trained on: a robot whose joint zeros differ (another calibration) reads values the network never saw."""
+    folder = Path(record['path'])
+    for file in sorted(folder.glob('*normalizer_processor.safetensors')):
+        from safetensors.numpy import load_file
+        tensors = load_file(str(file))
+        if all(f'observation.state.{k}' in tensors for k in ('min', 'max', 'mean', 'std')):
+            return {k: tensors[f'observation.state.{k}'].astype(float).tolist() for k in ('min', 'max', 'mean', 'std')}
+    return None
+
+
+def state_compatibility(record, state):
+    """Is the measured state inside what the checkpoint was trained on? A joint counts as outside when it is beyond the training minimum or maximum by more than that joint's own
+    training standard deviation. Nothing here changes the state or the action: it tells the operator, and stops the run, instead of letting the network guess."""
+    stats = training_state_range(record)
+    if stats is None or state is None:
+        return {'checked': False, 'outside': [], 'joints': []}
+    joints, outside = [], []
+    for i, name in enumerate(JOINT_LABELS):
+        low, high, mean, std = stats['min'][i], stats['max'][i], stats['mean'][i], max(stats['std'][i], 1e-6)
+        value = float(state[i])
+        out = value < low - std or value > high + std
+        joints.append({'joint': name, 'value': round(value, 1), 'trainMin': round(low, 1), 'trainMax': round(high, 1), 'trainMean': round(mean, 1), 'z': round((value - mean) / std, 1), 'outside': out})
+        if out:
+            outside.append(name)
+    return {'checked': True, 'outside': outside, 'joints': joints}
+
+
+def incompatible_text(report):
+    bad = [j for j in report['joints'] if j['outside']]
+    return 'Tư thế robot nằm ngoài dải dữ liệu mà checkpoint đã học (calibration/tư thế khác robot đã thu dữ liệu): ' + '; '.join(
+        f"{j['joint']} = {j['value']} (đã học {j['trainMin']} … {j['trainMax']})" for j in bad)
+
+
+def policy_meta(record, policy):
+    """What the rollout must agree on with the checkpoint: the control rate it was trained at (from the dataset's own info.json when this machine has it, else LeRobot's default of
+    30), the joint order of the state/action vectors when the dataset names them, and how many actions one observation buys (n_action_steps; 1 with temporal ensembling)."""
+    fps, source, names = 30.0, 'default', None
+    if isinstance(record.get('fps'), (int, float)) and record['fps'] > 0:
+        fps, source = float(record['fps']), 'registry'
+    for dataset in record.get('datasets') or []:
+        try:
+            from huggingface_hub import hf_hub_download
+            info = json.loads(Path(hf_hub_download(dataset, 'meta/info.json', repo_type='dataset', local_files_only=True)).read_text())
+        except Exception:
+            continue
+        if isinstance(info.get('fps'), (int, float)) and info['fps'] > 0:
+            fps, source = float(info['fps']), 'dataset'
+        names = (info.get('features', {}).get('observation.state') or {}).get('names')
+        break
+    expected = [f'{j}.pos' for j in motion.JOINT_NAMES] + ['gripper.pos']
+    if names and list(names) != expected:
+        raise Refused('JOINT_ORDER_MISMATCH', f'Thứ tự khớp của dataset ({", ".join(map(str, names))}) khác thứ tự của robot ({", ".join(expected)}).')
+    config = policy.config
+    ensemble = getattr(config, 'temporal_ensemble_coeff', None) is not None
+    block = 1 if ensemble else max(1, int(getattr(config, 'n_action_steps', 1) or 1))
+    return {'fps': fps, 'fpsSource': source, 'jointOrder': 'dataset' if names else 'assumed', 'block': block, 'temporalEnsemble': ensemble, 'chunkSize': int(getattr(config, 'chunk_size', 0) or 0)}
+
+
+def rollout_server():
+    """The checkpoint loaded ONCE, then one request per block: {'op': 'step', 'seq', 'images', 'state'} -> the next block of actions, resampled for the runner. LeRobot's own rollout
+    calls policy.select_action every control tick and lets the policy's action queue (n_action_steps) decide when to run the network; here the same select_action is called
+    n_action_steps times on ONE observation, so the network runs once per block and never on an old frame. The runner asks again only when the block is used up."""
+    import hashlib
+    import torch
+    first = json.loads(sys.stdin.readline() or '{}')
+    repo = first.get('model')
+    record = registry().get(repo)
+    if first.get('op') != 'open' or not record or record['architecture'] not in ('act', 'smolvla'):
+        raise Refused('MODEL_NOT_IMPORTED', 'Chọn model đã import (ACT hoặc SmolVLA).')
+    motion.set_limits(limits.span_from_commissioning(first['commissioning']) if isinstance(first.get('commissioning'), str) else None)
+    motion.set_gripper_range(limits.gripper_range_from_commissioning(first['commissioning']) if isinstance(first.get('commissioning'), str) else None)
+    slots = [f.removeprefix('observation.images.') for f in record['cameras'] if 'empty_camera' not in f]
+    emit('progress', stage=f"Nạp {record['architecture'].upper()} một lần…")
+    policy, preprocessor, postprocessor, device, load_seconds = load_policy(record, first.get('device') or 'auto')
+    meta = policy_meta(record, policy)
+    prompt = ' '.join(str(first.get('prompt', '')).split()) if record['architecture'] == 'smolvla' else ''
+    policy.reset(); preprocessor.reset(); postprocessor.reset()
+    emit('ready', cameras=slots, device=device, loadSeconds=round(load_seconds, 2), **meta)
+    seen = {}
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+        except ValueError:
+            continue
+        if request.get('op') == 'close':
+            break
+        if request.get('op') != 'step':
+            continue
+        seq = request.get('seq')
+        try:
+            state = request.get('state')
+            if not isinstance(state, list) or len(state) != 6 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in state):
+                raise Refused('BAD_STATE', 'Tư thế robot phải có 6 số hữu hạn.')
+            compatibility = state_compatibility(record, state)
+            if compatibility['outside']:
+                raise Refused('STATE_OUT_OF_DISTRIBUTION', incompatible_text(compatibility))
+            images = {str(slot): decode(url) for slot, url in (request.get('images') or {}).items()}
+            missing = [s for s in slots if s not in images]
+            if missing:
+                raise Refused('MISSING_CAMERA', f"Model cần camera: {', '.join(slots)}. Thiếu: {', '.join(missing)}.")
+            prints = {s: hashlib.sha256(np.ascontiguousarray(images[s]).tobytes()).hexdigest()[:10] for s in slots}
+            frames = request.get('frames') if isinstance(request.get('frames'), dict) else {}
+            stale = [s for s in slots if isinstance(frames.get(s), dict) and isinstance(frames[s].get('seq'), int) and seen.get(s) == frames[s]['seq']]
+            if stale:        # the camera's own frame counter did not move since the last observation: that frame was already used (identical-looking pictures are NOT taken as stale)
+                raise Refused('STALE_OBSERVATION', f"Camera {', '.join(stale)} chưa có khung hình mới kể từ lần suy luận trước (bộ đếm khung của camera không tăng).")
+            seen.update({s: frames[s]['seq'] for s in slots if isinstance(frames.get(s), dict) and isinstance(frames[s].get('seq'), int)})
+            began = time.monotonic()
+            batch = {f'observation.images.{s}': torch.from_numpy(resized(images[s]).copy()).permute(2, 0, 1).float() / 255 for s in slots}
+            batch['observation.state'] = torch.tensor(state, dtype=torch.float32)
+            if record['architecture'] == 'smolvla':
+                batch['task'] = prompt
+            with torch.inference_mode():
+                observation = preprocessor(batch)
+                block = [postprocessor(policy.select_action(observation)).squeeze(0).cpu().float().numpy() for _ in range(meta['block'])]
+            points, info = motion.from_actions(np.stack(block), state, fps=meta['fps'])
+            emit('chunk', seq=seq, trajectory=points, info=info, inferenceSeconds=round(time.monotonic() - began, 3), fingerprints=prints, frames=frames, stateZ=[j['z'] for j in compatibility['joints']], actions=len(block),
+                 raw=[[round(float(v), 3) for v in row] for row in np.stack(block)])
+        except Refused as error:
+            emit('error', seq=seq, code=error.code, message=str(error))
+        except motion.PlanRefused as error:
+            emit('error', seq=seq, code=error.code, message=str(error))
+        except Exception as error:
+            emit('error', seq=seq, code='WORKER_FAILED', message=f'{type(error).__name__}: {str(error)[:200]}')
+    return 0
+
+
 def plan_policy(request, task, images, state, source, sample):
     repo = request.get('model')
     record = registry().get(repo)
@@ -339,7 +518,12 @@ def plan_policy(request, task, images, state, source, sample):
     emit('progress', stage=f"Nạp {record['architecture'].upper()} và suy luận…")
     actions, measured = infer_policy(record, {s: resized(images[s]) for s in slots}, state, prompt if request['method'] == 'smolvla' else '', request.get('device') or 'auto',
                                      repeats=max(1, min(10, int(request.get('repeats') or 1))))
-    result = {'model': {k: record[k] for k in ('repo', 'revision', 'architecture', 'license', 'sha256')}, 'trainedTask': known['task'], 'cameras': slots,
+    # what the checkpoint actually received, so the Preview can show it: per observation.images.<slot> the frame's source, size and a short fingerprint (a sample is never mixed in)
+    import hashlib
+    fed = {s: {'role': 'wrist' if s in ('wrist', 'handeye') else 'head', 'source': source['image'], 'size': [int(images[s].shape[1]), int(images[s].shape[0])],
+               'fingerprint': hashlib.sha256(np.ascontiguousarray(images[s]).tobytes()).hexdigest()[:10]} for s in slots}
+    compatibility = state_compatibility(record, state)
+    result = {'stateCompatibility': compatibility, 'model': {k: record[k] for k in ('repo', 'revision', 'architecture', 'license', 'sha256')}, 'trainedTask': known['task'], 'cameras': slots, 'observation': fed,
               'measurements': measured, 'actions': [[round(float(v), 3) for v in row] for row in actions]}
     try:
         points, info = motion.from_actions(actions, state)
@@ -351,6 +535,7 @@ def plan_policy(request, task, images, state, source, sample):
 def plan(request):
     started = time.monotonic()
     motion.set_limits(limits.span_from_commissioning(request['commissioning']) if isinstance(request.get('commissioning'), str) else None)   # this arm's verified range
+    motion.set_gripper_range(limits.gripper_range_from_commissioning(request['commissioning']) if isinstance(request.get('commissioning'), str) else None)   # and its gripper's
     method = request.get('method')
     if method not in ('hybrid', 'act', 'smolvla'):
         raise Refused('BAD_REQUEST', 'Chọn phương án: hybrid, act hoặc smolvla.')
@@ -365,8 +550,8 @@ def plan(request):
         blockers.append('Ảnh không lấy từ camera đang chạy (ảnh mẫu hoặc file).')
     if source['state'] != 'robot':
         blockers.append('Chưa đọc tư thế thật của robot.')
-    if method == 'hybrid' and (cal := load_calibration()) and cal.get('checkMm') is None:
-        blockers.append('Calibration chưa có điểm kiểm tra độc lập (K): ghi lại điểm kiểm tra trước khi chạy robot thật.')
+    if (result.get('stateCompatibility') or {}).get('outside'):
+        blockers.append(incompatible_text(result['stateCompatibility']))
     if result.get('trajectory'):
         result['summary'] = motion.summary(result['trajectory'])
         # a learned policy knows nothing about this table: once the station's camera calibration exists, its measured height bounds every method
@@ -485,11 +670,17 @@ def main(argv=None):
             return status()
         if command == 'detect-stream':
             return detect_stream()
+        if command == 'rollout-server':
+            return rollout_server()
         request = json.loads(sys.stdin.read() or '{}')
         if command == 'plan':
             return plan(request)
         if command == 'calibrate':
             return calibrate(request)
+        if command == 'offsets':
+            return emit('result', offsets=ref_pick.read_offsets(HOME / 'grasp-offsets.json'), reference=ref_pick.REFERENCE_VALUES)
+        if command == 'offsets-save':
+            return emit('result', offsets=ref_pick.write_offsets(HOME / 'grasp-offsets.json', request.get('offsets') or {}), reference=ref_pick.REFERENCE_VALUES)
         if command == 'verify':
             rgb = decode(request.get('image'))
             return emit('result', **scene.verify(rgb, request.get('place') or {}, load_calibration()))
