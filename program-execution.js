@@ -48,7 +48,7 @@ class ProgramExecution {
 
   _spawn(extra, onMessage) {
     const child = this.spawn(this.python, ['-m', 'vista_edge.robot_execution', '--identity', this.identity, ...(this.commissioning ? ['--commissioning', this.commissioning] : []), ...extra],
-      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', ...(this.modelDir ? { VISTA_SO101_MODEL_DIR: this.modelDir } : {}), PYTHONUNBUFFERED: '1', ...(extra.includes('--run') ? { VISTA_EXECUTION_TELEMETRY: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+      { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', ...(this.modelDir ? { VISTA_SO101_MODEL_DIR: this.modelDir } : {}), VISTA_QUEUE_SOURCES: 'ASSIGNMENT,CODING_STUDIO', PYTHONUNBUFFERED: '1', ...(extra.includes('--run') ? { VISTA_EXECUTION_TELEMETRY: '1' } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8');

@@ -17,8 +17,20 @@ const RESULT_TEXT = {
   ROBOT_BUSY: 'Robot đang chạy một chương trình khác. Đợi chương trình đó kết thúc rồi bấm chạy lại.',
   NOT_CLAIMABLE: 'Lệnh này không còn chờ chạy (đã thu hồi, đã chạy hoặc thiết bị khác đã nhận). Bấm Tải lại danh sách.',
   LAB_SESSION_REQUIRED: 'Lab Session của lệnh này đã kết thúc. Nhờ Instructor mở phiên mới và duyệt lại.',
+  REVIEW_REVOKED: 'Instructor đã đổi kết quả duyệt chương trình này (yêu cầu sửa hoặc từ chối) nên phê duyệt bị hủy. Robot không chạy.',
   CLAIM_REFUSED: 'Máy chủ từ chối giao chương trình này. Robot không chạy. Bấm Tải lại danh sách để xem trạng thái mới nhất.',
 };
+
+/** Where a program came from. Anything that is not explicitly a Coding Studio request is an Assignment submission, so an older server's rows keep their meaning. */
+export const SOURCE_LABELS = { ASSIGNMENT: 'Assignment', CODING_STUDIO: 'Coding Studio' };
+export const sourceOf = (item) => ((item?.sourceType || item?.context?.sourceType) === 'CODING_STUDIO' ? 'CODING_STUDIO' : 'ASSIGNMENT');
+/** The title the Operator sees: the assignment's, or the Student's own program title. Never "undefined". */
+export const titleOf = (item) => (sourceOf(item) === 'CODING_STUDIO' ? item?.context?.programTitle || item?.programTitle : item?.context?.assignmentTitle || item?.assignmentTitle) || 'Chương trình';
+const LANGUAGE_LABELS = { python: 'Python', blockly: 'Blockly' };
+const REVIEW_LABELS = { SUBMITTED: 'Đã nộp', UNDER_REVIEW: 'Đang xem xét', CHANGES_REQUESTED: 'Yêu cầu sửa', REVIEWED: 'Đã nhận xét', REJECTED: 'Từ chối' };
+export const reviewText = (review) => (review ? `${REVIEW_LABELS[review.status] || review.status}${review.score !== null && review.score !== undefined ? ` · ${review.score}/${review.scoreMax ?? 100}` : ''}` : '—');
+/** Filter value of the queue: 'all' | 'assignment' | 'coding_studio'. */
+export const matchesSource = (item, filter) => filter === 'all' || !filter || sourceOf(item).toLowerCase() === filter;
 
 /** One server execution of the Lab Session in the shape the "already run" card draws. */
 export const EXECUTION_STATES = { APPROVED: ['CHỜ CHẠY', 'warn'], CLAIMED: ['ĐÃ NHẬN', 'warn'], RUNNING: ['ĐANG CHẠY', 'warn'], COMPLETED: ['HOÀN THÀNH', 'ok'], STOPPED: ['ĐÃ DỪNG', 'warn'], FAILED: ['THẤT BẠI', 'bad'], TIMED_OUT: ['HẾT HẠN', 'bad'], CANCELLED: ['ĐÃ HỦY', 'bad'] };
@@ -26,6 +38,7 @@ export function sessionRun(execution) {
   const c = execution.context || {};
   return { id: execution.id, state: execution.state, physical: execution.physical === true, stepsDone: execution.stepsDone ?? null, code: execution.resultCode || null,
     at: execution.finishedAt || null, approvedAt: execution.createdAt || null, steps: execution.plan?.steps || null, source: execution.source || null,
+    sourceType: sourceOf(execution), programTitle: c.programTitle || null, language: c.language || null,
     studentName: c.studentName || null, studentCode: c.studentCode || null, className: c.classroomName || null, assignmentTitle: c.assignmentTitle || null,
     robotName: c.robot?.name || null, grade: c.grade || null };
 }
@@ -47,6 +60,23 @@ const short = (hash) => (typeof hash === 'string' ? hash.slice(0, 12) : '—');
 /** Label/value pairs of one approved program. */
 export function programFacts(program) {
   const c = program.context || {};
+  if (sourceOf(program) === 'CODING_STUDIO') {
+    return [
+      ['Mã lệnh', String(program.id || '—').slice(0, 8)],
+      ['Nguồn', 'Coding Studio — học sinh tự viết, không thuộc bài tập'],
+      ['Chương trình', c.programTitle || '—'],
+      ['Mô tả của học sinh', c.programDescription || '—'],
+      ['Ngôn ngữ', LANGUAGE_LABELS[c.language] || c.language || '—'],
+      ['Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'],
+      ['Lớp', c.classroomName || '—'],
+      ['Bản đã nộp', `bản sửa ${c.instructorReview?.revisionNumber ?? '—'} · mã nguồn SHA-256 ${short(c.sourceSha256)} · kế hoạch ${short(program.planSha256)} · nộp ${when(c.submittedAt)}`],
+      ['Nhận xét của Instructor', reviewText(c.instructorReview)],
+      ['Robot', c.robot ? `${c.robot.name} · ${c.robot.serialNo}${c.robot.model ? ` · ${c.robot.model}` : ''}` : program.robotId || '—'],
+      ['Mô phỏng', simulationText(c.simulation)],
+      ['Phê duyệt', c.approvedBy ? `${c.approvedBy} · ${when(c.approvedAt)} · bắt đầu trước ${when(program.startBefore)}` : '—'],
+      ['Chế độ', program.physical ? 'ROBOT THẬT — tay robot sẽ chuyển động' : 'Follower giả — không điều khiển motor'],
+    ];
+  }
   return [
     ['Mã lệnh', String(program.id || '—').slice(0, 8)],
     ['Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'],
