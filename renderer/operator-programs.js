@@ -109,7 +109,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const gradeText = c.grade && c.grade.score !== null && c.grade.score !== undefined ? `${c.grade.score}${c.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
     const versionText = `${c.versionNumber ? `v${c.versionNumber}` : '—'}${c.attemptNumber ? ` · lần nộp ${c.attemptNumber}` : ''}${c.sourceSha256 ? ` · sha ${String(c.sourceSha256).slice(0, 10)}` : ''}`;
     return h('article', { class: `program-card ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-source': sourceOf(program), 'data-execution-id': program.id || '' },
-      h('div', { class: 'program-card-head' }, h('h3', {}, titleOf(program)), sourceBadge(h, program), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
+      h('div', { class: 'program-card-head' }, h('h3', { title: titleOf(program) }, titleOf(program)), sourceBadge(h, program), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
+      h('div', { class: 'program-card-body' },
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'),
         ...fact('Lớp', c.classroomName || '—'),
@@ -131,7 +132,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         } }, 'Kiểm tra tư thế (torque tắt, chỉ đọc)'),
         h('div', { role: 'status' }, preflightText(preflight)),
         h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; renderList(); } }),
-          ' Tay robot đang được đỡ cơ học (Stop hoặc kết thúc sẽ tắt torque, tay có thể sụp)')) : '',
+          ' Tay robot đang được đỡ cơ học (Stop hoặc kết thúc sẽ tắt torque, tay có thể sụp)')) : ''),
       h('div', { class: 'program-card-foot' },
         blocker ? h('div', { class: 'program-error', role: 'alert' }, blocker) : h('span', {}),
         h('button', { class: program.physical ? 'danger-action' : 'primary', disabled: Boolean(blocker), onclick: () => start(program) }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution')));
@@ -156,7 +157,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const [label, tone] = EXECUTION_STATES[run.state] || [run.state, 'bad'];
     const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
     return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '', 'data-source': sourceOf(run) },
-      h('div', { class: 'program-card-head' }, h('h3', {}, titleOf(run)), sourceBadge(h, run), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
+      h('div', { class: 'program-card-head' }, h('h3', { title: titleOf(run) }, titleOf(run)), sourceBadge(h, run), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
+      h('div', { class: 'program-card-body' },
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', run.studentName ? `${run.studentName}${run.studentCode ? ` · ${run.studentCode}` : ''}` : '—'),
         ...fact('Lớp', run.className || '—'),
@@ -168,8 +170,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       h('details', {}, h('summary', {}, run.steps ? `Xem code đã duyệt và kết quả (${run.steps.length} bước)` : 'Xem kết quả'),
         run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
         run.source ? [h('h4', {}, 'Mã Python đã nộp'), h('pre', { class: 'program-source' }, run.source)] : '',
-        run.detail ? h('pre', {}, run.detail) : ''),
-      run.state === 'APPROVED' || run.state === 'RUNNING' || run.state === 'CLAIMED' ? '' : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.'));
+        run.detail ? h('pre', {}, run.detail) : '')),
+      h('div', { class: 'program-card-foot' }, run.state === 'APPROVED' || run.state === 'RUNNING' || run.state === 'CLAIMED' ? h('span', {}) : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.')));
   };
   const SERVER_PROBLEM = { server_not_updated: 'Máy chủ chưa có dữ liệu Lab Session (chưa cập nhật)', not_authorized: 'Máy chủ không cho phép đọc Lab Session', edge_identity_rejected: 'Máy chủ không chấp nhận Edge Device', edge_identity_missing: 'Trạm chưa có Edge Device', server_unreachable: 'Không liên lạc được máy chủ' };
   /** Everything that is not waiting to be started here: from the server's Lab Session, or else from this computer's log. */
