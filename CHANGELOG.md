@@ -1,4 +1,8 @@
-# VISTA Lab Station 1.2.0 (candidate)
+# VISTA Lab Station 1.2.1
+
+- Operator Queue and Execution History: every card has the same width and height, header/body/footer aligned, Start Execution pinned to the bottom, long content and "Chi tiết và kế hoạch" scroll inside the card (UI only; no change to execution, Vision, FK/IK, ACT, camera or Coding Studio logic).
+
+# VISTA Lab Station 1.2.0
 
 ## Changes since 1.1.0
 - Approved Programs shows two kinds of approved program: **Assignment** submissions and **Coding Studio** requests (programs a Student wrote on their own and an Instructor approved). A filter splits the queue (All / Assignments / Coding Studio) and the history; each item carries a source badge.
