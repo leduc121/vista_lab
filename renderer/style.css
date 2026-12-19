@@ -1833,8 +1833,20 @@ button.btn-row-action:disabled {
 .op-tile p { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .op-tile.ok { border-left: 3px solid var(--positive); } .op-tile.warn { border-left: 3px solid var(--warning); } .op-tile.bad { border-left: 3px solid var(--negative); }
 .op-empty { padding: 28px; border: 1px dashed var(--border); border-radius: var(--radius-card); color: var(--muted); text-align: center; }
-.program-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); gap: 12px; align-items: start; }
-.program-list .program-card { margin: 0; }
+/* Operator cards (Robot Programs: All / Assignment / Coding Studio, and Execution History): one track width and one card height, whatever the content.
+   Head, body and foot are fixed rows: the head holds the title (two lines at most) and the badges, the body scrolls when it is longer than the card
+   (also when "Chi tiết và kế hoạch" is open), and the foot (Start, or the note) always sits at the bottom. Nothing here changes what a card does. */
+.program-list { --op-card-h: 31rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); grid-auto-rows: var(--op-card-h); gap: 12px; align-items: stretch; }
+.program-list .program-card { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; margin: 0; overflow: hidden; }
+.program-list .program-card-head { display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 6px 8px; flex: none; min-height: 5.6em; margin-bottom: 8px; }
+.program-list .program-card-head h3 { flex: 1 0 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2.6em; line-height: 1.3; }
+.program-card-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-right: 4px; scrollbar-gutter: stable; }
+.program-card-body details { margin-top: 6px; }
+.program-card-body pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.program-list .program-card-foot { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; min-height: 44px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.program-list .program-card-foot > :first-child { max-height: 4.2em; overflow: auto; overflow-wrap: anywhere; font-size: 12px; }
+.program-list .program-card-foot > button { grid-column: 2; align-self: end; white-space: nowrap; }
+@media (max-width: 560px) { .program-list { --op-card-h: 36rem; } .program-summary { grid-template-columns: 96px minmax(0, 1fr); } }
 .program-card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .program-card-head h3 { flex: 1 1 200px; margin: 0; font-size: 15px; overflow-wrap: anywhere; }
 .program-summary { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; font-size: 13px; }
