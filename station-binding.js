@@ -271,7 +271,14 @@ class StationBinding {
     fs.mkdirSync(this._path('edge-identities'), { recursive: true, mode: 0o700 });
     let file = null, identity = null;
     try {
-      await this.api.enroll(code, (value) => { identity = value; file = this._identityFile(value.deviceId); fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); });
+      // `file` is set only after OUR write succeeded: if the file already exists (flag 'wx' refuses) it belongs to an earlier enrolment of that device and must survive the failure.
+      await this.api.enroll(code, (value) => {
+        identity = value;
+        const target = this._identityFile(value.deviceId);
+        try { fs.writeFileSync(target, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); }
+        catch (error) { throw new Error(error.code === 'EEXIST' ? 'edge_identity_already_exists' : error.message); }
+        file = target;
+      });
       const verdict = await this._verifyIdentity(identity, organizationId, robotId);
       if (verdict.state !== 'PASS') throw new Error(verdict.detail);
     } catch (error) {
@@ -372,7 +379,9 @@ class StationBinding {
     // Same Resource, new Edge identity: allowed when the old one cannot receive anything any more, because it is bound to no Resource or because
     // the server refuses it (withdrawn or suspended, e.g. after "Change robot" issued a new code). Nothing moves to another Resource.
     const sameResource = want.robotId === now.robotId && want.organizationId === now.organizationId && want.deviceId !== now.deviceId;
-    const repair = sameResource && (oldUnbound || (Boolean(now.identity) && old.state === 'inactive'));
+    // The identity file the station points at is gone (deleted or never written): nothing can authenticate with it, so it cannot receive anything either.
+    const identityGone = Boolean(now.execution?.identity) && !now.identity;
+    const repair = sameResource && (oldUnbound || identityGone || (Boolean(now.identity) && old.state === 'inactive'));
     add('target_differs', 'Đích khác binding hiện tại', repair || (Boolean(want.robotId) && want.robotId !== now.robotId && want.deviceId !== now.deviceId),
       repair ? 'Cùng Resource: chỉ thay Edge identity cũ không còn nhận lệnh' : 'Resource và Edge Device đều phải mới');
 

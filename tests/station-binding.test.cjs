@@ -500,6 +500,31 @@ test('a station whose identity is bound to no Resource is repaired on the same R
   assert.deepEqual(await r.binding.reconcile({ operatorOrganizationId: f.ORG_OLD }), { ok: true, organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
 });
 
+test('same Resource: a station whose Edge identity file is gone is rebound to a new identity of that Resource', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const exec = JSON.parse(fs.readFileSync(path.join(r.station.configDir, 'execution.json'), 'utf8'));
+  fs.rmSync(exec.identity, { force: true });
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  const want = { organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD, deviceId, confirmSerial: f.FOLLOWER, approvedBy: 'Owner Test' };
+  const report = await r.binding.preflight(want, { forApply: true });
+  assert.deepEqual(report.checks.filter((c) => c.state !== 'PASS'), []);
+  await r.binding.apply(want);
+  assert.equal(r.binding.current().binding.deviceId, deviceId);
+});
+
+test('enrolling a code for a device whose identity file exists never deletes that file', async (t) => {
+  const r = rig(t);
+  await login(r);
+  const { deviceId } = await r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD });
+  const file = path.join(r.station.configDir, 'edge-identities', `${deviceId}.json`);
+  const before = fs.readFileSync(file, 'utf8');
+  const origEnroll = r.binding.api.enroll.bind(r.binding.api);
+  r.binding.api.enroll = (code, save) => origEnroll(code, (value) => save({ ...value, deviceId }));
+  await assert.rejects(r.binding.enrollIdentity({ organizationId: f.ORG_OLD, robotId: f.ROBOT_OLD }), /edge_identity_already_exists/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
 test('a bound identity is never replaced on the same Resource without suspending it', async (t) => {
   const r = rig(t);
   await login(r);
