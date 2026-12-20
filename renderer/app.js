@@ -546,11 +546,16 @@ function operatorModelsView() {
     finally { loading = false; }
   };
   const heading = h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'AI Models / VLA'), h('p', { class: 'view-subline' }, 'Điều khiển SO-101 bằng câu lệnh: xem trước trên Digital Twin rồi Start. Kèm danh mục model trường đã đăng ký.')), h('button', { class: 'ghost', onclick: refresh }, 'Refresh'));
-  const demo = h('section', { class: 'op-tile vla-workspace' });
-  mountVlaDemo({ h, bridge, host: demo, onDispose: (fn) => timers.push(fn) });
+  // The Hugging Face import / sample-inference tool is a development aid: a school's Operator gets models only from the School Administrator's registry.
+  let demo = null;
+  if (localStorage.getItem('vista.vlaDemo') === '1') {
+    const host = h('section', { class: 'op-tile vla-workspace' });
+    mountVlaDemo({ h, bridge, host, onDispose: (fn) => timers.push(fn) });
+    demo = h('details', { 'data-testid': 'vla-demo-details' }, h('summary', {}, 'Import model Hugging Face và demo suy luận SmolVLA'), host);
+  }
   const task = h('section', { class: 'op-tile vla-workspace' });
   mountAiTask({ h, bridge, host: task, onDispose: (fn) => timers.push(fn) });
-  page.append(heading, task, h('details', { 'data-testid': 'vla-demo-details' }, h('summary', {}, 'Import model Hugging Face và demo suy luận SmolVLA'), demo), h('h2', {}, 'Danh mục model của trường'), notice, list);
+  page.append(heading, task, ...(demo ? [demo] : []), h('details', { 'data-testid': 'model-catalogue' }, h('summary', {}, 'Danh mục model của trường'), notice, list));
   void refresh();
 }
 

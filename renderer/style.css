@@ -1806,7 +1806,6 @@ button.btn-row-action:disabled {
 
 /* Approved Programs: the Operator reads who, what and which robot before confirming. */
 .program-card{margin:10px 0;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
-.program-card.physical{border-color:#b4443c}
 .program-card h4{margin:0 0 8px;font-size:13px}
 .program-facts{display:grid;grid-template-columns:110px 1fr;gap:3px 12px;margin:0 0 8px;font-size:12px}
 .program-facts dt{color:var(--faint)}
@@ -1836,7 +1835,7 @@ button.btn-row-action:disabled {
 /* Operator cards (Robot Programs: All / Assignment / Coding Studio, and Execution History): one track width and one card height, whatever the content.
    Head, body and foot are fixed rows: the head holds the title (two lines at most) and the badges, the body scrolls when it is longer than the card
    (also when "Chi tiết và kế hoạch" is open), and the foot (Start, or the note) always sits at the bottom. Nothing here changes what a card does. */
-.program-list { --op-card-h: 31rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); grid-auto-rows: var(--op-card-h); gap: 12px; align-items: stretch; }
+.program-list { --op-card-h: 31rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); grid-auto-rows: var(--op-card-h); gap: 12px; align-items: stretch; }
 .program-list .program-card { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; margin: 0; overflow: hidden; }
 .program-list .program-card-head { display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 6px 8px; flex: none; min-height: 5.6em; margin-bottom: 8px; }
 .program-list .program-card-head h3 { flex: 1 0 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2.6em; line-height: 1.3; }
@@ -1849,7 +1848,7 @@ button.btn-row-action:disabled {
 @media (max-width: 560px) { .program-list { --op-card-h: 36rem; } .program-summary { grid-template-columns: 96px minmax(0, 1fr); } }
 .program-card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .program-card-head h3 { flex: 1 1 200px; margin: 0; font-size: 15px; overflow-wrap: anywhere; }
-.program-summary { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; font-size: 13px; }
+.program-summary { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; font-size: 13px; }
 .program-summary dt { color: var(--faint); } .program-summary dd { margin: 0; overflow-wrap: anywhere; }
 .program-physical { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; font-size: 12px; align-items: flex-start; }
 .program-card-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
@@ -2203,3 +2202,50 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-report th:first-child, .ai-report td:first-child { text-align: left; }
 .ai-report tr.worst td { background: rgba(241, 183, 91, .18); color: var(--text); }
 .ai-report caption { caption-side: bottom; text-align: left; padding-top: 4px; color: var(--faint); }
+
+/* AI Task, compact layout: configuration, camera and twin, then one action bar that stays in view (STOP is never scrolled away). */
+.ai-config { display: flex; align-items: flex-end; gap: 10px 14px; flex-wrap: wrap; margin-top: 10px; }
+.ai-model-pick { display: grid; gap: 4px; color: var(--faint); font-size: 12px; flex: 0 1 340px; min-width: 200px; }
+.ai-model-pick[hidden] { display: none; }
+.ai-model-pick select { width: 100%; min-width: 0; }
+.ai-config .ai-model-status { flex: 1 1 100%; min-width: 0; }
+.ai-config .ai-prompt-label { flex: 1 1 360px; }
+.ai-config .ai-prompt-label textarea { min-height: 44px; padding: 9px 12px; font-size: 14px; }
+.ai-config .ai-examples { flex: 1 1 260px; align-self: flex-end; }
+.ai-stage { margin-top: 10px; }
+.ai-view { aspect-ratio: auto; height: clamp(220px, 40vh, 460px); }
+.ai-cameras { align-content: center; justify-items: center; min-height: 0; }
+.ai-cameras figure { min-width: 0; justify-items: center; }
+.ai-view.offline { height: 200px; align-self: start; }
+.ai-view.offline .ai-cameras canvas { max-height: 150px; }
+.ai-cameras canvas { width: auto; max-width: 100%; max-height: calc(clamp(220px, 40vh, 460px) - 24px); }
+.ai-actionbar { position: sticky; bottom: 0; z-index: 4; display: grid; gap: 4px; margin-top: 10px; padding: 8px 0; background: var(--ground); border-top: 1px solid var(--border); }
+.ai-actionbar .ai-act { min-height: 42px; }
+.ai-result:not(:has(> div > *)) { display: none; }
+.ai-advanced { margin-top: 12px; }
+.ai-advanced > summary { cursor: pointer; color: var(--muted); }
+.ai-advanced[open] > summary { margin-bottom: 8px; }
+.ai-download { position: fixed; z-index: 40; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface); box-shadow: 0 18px 60px rgba(0, 0, 0, .5); }
+.ai-download[hidden] { display: none; }
+.ai-download h3, .ai-download p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.ai-download-steps { display: grid; gap: 2px; margin: 10px 0; padding-left: 20px; color: var(--faint); font-size: 12px; }
+.ai-download-steps li.done { color: var(--pill-positive-ink); }
+.ai-download-steps li.now { color: var(--text); font-weight: 600; }
+.ai-bar.indeterminate > span { width: 35%; transform: none; animation: ai-slide 1.2s ease-in-out infinite; }
+@keyframes ai-slide { from { margin-left: -35%; } to { margin-left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .ai-bar.indeterminate > span { animation: none; width: 100%; opacity: .4; } }
+@media (max-width: 900px) { .ai-stage { grid-template-columns: minmax(0, 1fr); } }
+
+/* Robot Programs: the colour says the execution state, never whether the robot is real (that is the badge's job). */
+.program-list .program-card { border-top-width: 3px; }
+.program-card.state-pending { border-top-color: #b98a35; }
+.program-card.state-running { border-top-color: #3b82d6; }
+.program-card.state-completed { border-top-color: #3d9467; }
+.program-card.state-failed { border-top-color: #c05252; }
+.program-card.state-skipped { border-top-color: var(--faint); }
+.op-badge.running { border-color: #3b82d6; color: #3b82d6; }
+.op-badge.mode.real { border-width: 2px; color: var(--text); letter-spacing: .03em; }
+.program-skipped { margin-top: 16px; }
+.program-skipped > summary { cursor: pointer; margin-bottom: 10px; color: var(--muted); font-size: 13px; }
+.ai-actionbar > :empty { display: none; }
+.ai-actionbar .err:not(:empty), .ai-actionbar .ai-start-hint { margin: 0; }

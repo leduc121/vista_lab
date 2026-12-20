@@ -102,16 +102,21 @@ class ModelSync {
    * server. A match is "checksum verified" and nothing more: the runtime check is NOT_TESTED here and the physical task is never verified by a hash. A mismatch removes the
    * local record so the checkpoint cannot run. A server that cannot be reached leaves the local verdict standing and marks it "not reported".
    */
-  async verify(repo, model) {
+  async verify(repo, model, { quietIfUnchanged = false } = {}) {
     const local = this._registry()[repo];
     const file = local?.path ? path.join(local.path, 'model.safetensors') : null;
     if (!local || !file || !this.exists(file)) throw fail('MODEL_NOT_READY', 'Chưa có checkpoint trên máy để xác minh.');
     let actual;
     try { actual = await this.hashFile(file); } catch { throw fail('VERIFY_FAILED', 'Không đọc được checkpoint để tính SHA-256.'); }
-    const checksum = local.revision !== model.revision ? 'REVISION_MISMATCH' : actual === model.checksumSha256 ? 'VERIFIED' : 'CHECKSUM_MISMATCH';
+    let checksum = local.revision !== model.revision ? 'REVISION_MISMATCH' : actual === model.checksumSha256 ? 'VERIFIED' : 'CHECKSUM_MISMATCH';
+    // The other files the runtime reads (config, pre/post-processor and its statistics, backbone tokenizer) must still be the ones checked at download.
+    if (checksum === 'VERIFIED' && !(await this._filesIntact(local))) checksum = 'CHECKSUM_MISMATCH';
     const entry = { checksum, revision: local.revision, artifactSha256: actual, runtime: 'NOT_TESTED', reported: false, at: new Date(this.now()).toISOString() };
     const robotId = this.robotId();
-    if (!robotId) entry.reportError = 'no_robot_bound';
+    const before = this.verifications.get(repo);
+    // Re-check before use: the same good verdict that the server already has is not sent again at every plan and Start (a mismatch always is).
+    if (quietIfUnchanged && checksum === 'VERIFIED' && before?.checksum === 'VERIFIED' && before.reported && before.artifactSha256 === actual && before.revision === local.revision) entry.reported = true;
+    else if (!robotId) entry.reportError = 'no_robot_bound';
     else if (typeof this.auth.reportModelVerification !== 'function') entry.reportError = 'not_supported';
     else {
       try { await this.auth.reportModelVerification(model.id, { revision: local.revision, artifactSha256: actual, robotId, runtime: 'NOT_TESTED' }); entry.reported = true; }
@@ -121,6 +126,18 @@ class ModelSync {
     this.log({ event: 'ai_model_verified', repo, checksum, reported: entry.reported });
     if (checksum !== 'VERIFIED') { this._forget(repo); throw fail('INTEGRITY_MISMATCH', 'Checksum hoặc revision của checkpoint trên máy không khớp với server. Đã bỏ checkpoint này, không dùng để chạy.'); }
     return entry;
+  }
+
+  /** Every file of the download manifest, hashed as it is on disk now. A record without a manifest is not intact: it has to be prepared again. */
+  async _filesIntact(local) {
+    for (const [name, wanted] of Object.entries(local.files || {})) {
+      if (name === 'model.safetensors') continue;                     // hashed by the caller, against the server's pin
+      const backbone = name.startsWith('backbone:');
+      const root = backbone ? local.backbonePath : local.path;
+      const file = root ? path.join(root, backbone ? name.slice(9) : name) : null;
+      if (!file || !this.exists(file) || (await this.hashFile(file, name)) !== wanted) return false;
+    }
+    return Boolean(local.files);
   }
 
   /** Once per model and revision per run, a checkpoint that is already on disk but not yet verified here is hashed in the background (streamed) and reported. */
@@ -150,6 +167,8 @@ class ModelSync {
     const local = registry[model.repo];
     if (local && local.revision === model.revision && local.sha256 === model.checksumSha256 && local.path && this.exists(path.join(local.path, 'model.safetensors'))) {
       if (model.type === 'smolvla' && !(local.backbonePath && this.exists(local.backbonePath))) return 'not_downloaded';
+      // Downloaded by an older version (no file manifest), or a listed file is gone: preparing it again reuses the files already on disk.
+      if (!local.files || Object.keys(local.files).some((n) => !this.exists(path.join(n.startsWith('backbone:') ? local.backbonePath : local.path, n.replace(/^backbone:/, ''))))) return 'not_downloaded';
       return 'ready';
     }
     if (this.errors.has(model.repo)) return 'error';
@@ -174,7 +193,8 @@ class ModelSync {
   view() {
     const registry = this._registry();
     const models = (this.last?.models || []).map((m) => ({ ...m, state: this._state(m, registry), error: this.errors.get(m.repo) || null, verification: this._verification(m, registry),
-      progress: this.job?.repo === m.repo ? this.job.stage : null }));
+      progress: this.job?.repo === m.repo ? this.job.stage : null,
+      download: this.job?.repo === m.repo ? { phase: this.job.phase, downloaded: this.job.downloaded ?? null, total: this.job.total ?? null, cancellable: Boolean(this.job.child) } : null }));
     return { syncedAt: this.last ? new Date(this.last.at).toISOString() : null, error: this.last?.error || null, models, downloading: this.job?.repo || null };
   }
 
@@ -187,6 +207,9 @@ class ModelSync {
     const model = view.models.find((m) => m.repo === repo);
     if (!model) throw fail('MODEL_NOT_ALLOWED', 'Model này không còn được trường cho phép (đã tắt, hoặc tài khoản không có quyền).');
     if (model.state !== 'ready') throw fail('MODEL_NOT_READY', model.state === 'incompatible' ? 'Checkpoint trên máy không khớp checksum của server.' : 'Model chưa được tải về máy.');
+    // The registry record and the file's existence say nothing about the bytes: hash what is on disk NOW, so a checkpoint edited, replaced or truncated after
+    // the download is detected before every plan and Start. A mismatch removes the record, is reported to the server and refuses the run.
+    await this.verify(repo, model, { quietIfUnchanged: true });
     return model;
   }
 
@@ -200,7 +223,7 @@ class ModelSync {
     if (model.state === 'ready') { if (!model.verification) await this.verify(repo, model).catch(() => {}); return this.view(); }   // already here: nothing is fetched again
     if (!this.exists(this.python)) throw fail('RUNTIME_MISSING', 'Môi trường AI chưa cài; không thể tải model.');
     this.errors.delete(repo);
-    this.job = { repo, startedAt: this.now(), stage: 'Bắt đầu tải…' };
+    this.job = { repo, startedAt: this.now(), stage: 'Bắt đầu tải…', phase: 'prepare' };
     this.log({ event: 'ai_model_download_started', repo, revision: model.revision });
     try {
       const args = [path.join(this.dir, 'vla_demo.py'), 'import', '--repo', repo, '--revision', model.revision];
@@ -210,9 +233,11 @@ class ModelSync {
         this._forget(repo);
         throw fail('INTEGRITY_MISMATCH', 'Checksum của checkpoint đã tải không khớp với server. Đã bỏ checkpoint này, không dùng để chạy.');
       }
+      Object.assign(this.job, { phase: 'verify', stage: 'Đối chiếu SHA-256 và báo cho server…', child: null });
       await this.verify(repo, model);                                 // hash of the file on disk, compared with the server's pin and reported
       this.log({ event: 'ai_model_download_finished', repo, revision: model.revision });
     } catch (error) {
+      if (this.job.cancelled) { this.log({ event: 'ai_model_download_cancelled', repo }); throw fail('CANCELLED', 'Đã hủy tải model. File tải dở không được đánh dấu sẵn sàng.'); }
       this.errors.set(repo, { code: String(error.message).split(':')[1] || 'DOWNLOAD_FAILED', message: String(error.message).split(':').slice(2).join(':') || error.message });
       this.log({ event: 'ai_model_download_failed', repo, code: this.errors.get(repo).code });
       throw error;
@@ -242,7 +267,13 @@ class ModelSync {
         for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
           const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
           let m; try { m = JSON.parse(line); } catch { continue; }
-          if (m.type === 'progress' && this.job) this.job.stage = String(m.stage || '').slice(0, 120);
+          if (m.type === 'progress' && this.job) {
+            this.job.stage = String(m.stage || '').slice(0, 120);
+            if (['prepare', 'download', 'prepare-local', 'verify'].includes(m.phase)) this.job.phase = m.phase;
+            const bytes = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+            this.job.total = bytes(m.total) || null;
+            this.job.downloaded = this.job.total ? Math.min(this.job.total, bytes(m.downloaded) ?? 0) : null;
+          }
           else if (m.type === 'result') result = m.model;
           else if (m.type === 'error') error = m;
         }
@@ -256,7 +287,7 @@ class ModelSync {
     });
   }
 
-  cancel() { if (this.job?.child) { try { this.job.child.kill('SIGTERM'); } catch { /* gone */ } return true; } return false; }
+  cancel() { if (this.job?.child) { this.job.cancelled = true; try { this.job.child.kill('SIGTERM'); } catch { /* gone */ } return true; } return false; }
 }
 
 module.exports = { ModelSync, normalizeSyncModel, sha256File };

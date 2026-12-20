@@ -1,3 +1,17 @@
+# VISTA Lab Station 1.3.0
+
+- Robot Programs: three tabs, **Chờ chạy / Hoàn thành / Thất bại**, whose counts follow the class, source and search filters. An approval that expired or was withdrawn before anything ran is listed apart and is not counted as a failure. Completed and failed runs stay readable after the Lab Session ends (needs the matching Web/API release; an older server still shows the open sessions). Cards are a responsive grid; colour shows the execution state, the badge shows real or fake robot.
+- AI model download: a progress window with real byte counts, Cancel and Retry. Every file the runtime loads is checked against the pinned commit and re-hashed before use. A model downloaded by an earlier version must be prepared once more (cached files are reused).
+- AI Task screen: compact layout, camera and Digital Twin side by side, Run/STOP always in reach, details under "Cài đặt nâng cao". Operators see only the models their school activated.
+- Includes the 1.2.2 model integrity re-check and the station binding identity fix (an existing identity is kept on a repeated enrolment).
+- Vision + FK/IK, ACT/SmolVLA inference, camera selection, calibration, motor control, execution backend and safety gates are unchanged.
+
+# VISTA Lab Station 1.2.2
+
+- AI models: before every plan and every physical Start the station hashes `model.safetensors` ON DISK again and compares it with the school's pinned SHA-256 (it no longer trusts the registry record or the file's existence). A file that was edited, replaced or damaged after the download is refused, its local record is removed, and the mismatch is reported through the existing verification API. A good verdict the server already has is not re-sent at every Start.
+- Download, pinned-revision fetch, checksum verification, per-station report and "disabled model does not run" are unchanged from 1.2.1. No server change is required; works with servers that approve a model on its reference checksum.
+- Vision + FK/IK, ACT/SmolVLA inference, camera, calibration and motion safety are unchanged.
+
 # VISTA Lab Station 1.2.1
 
 - Operator Queue and Execution History: every card has the same width and height, header/body/footer aligned, Start Execution pinned to the bottom, long content and "Chi tiết và kế hoạch" scroll inside the card (UI only; no change to execution, Vision, FK/IK, ACT, camera or Coding Studio logic).
