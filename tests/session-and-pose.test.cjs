@@ -59,13 +59,14 @@ test('the Lab Session view sends the Operator token next to the device token, an
   const { StationBinding } = require('../station-binding');
   const { StationApi } = require('../station-api');
   const sent = [];
-  let status = 200;
+  let status = 200, historyStatus = 200;
   const fetchImpl = async (url, options = {}) => {
     const reply = (code, body) => ({ ok: code < 300, status: code, json: async () => body });
     if (url.endsWith('/devices/auth/challenge')) return reply(200, { nonce: 'n' });
     if (url.endsWith('/devices/auth/token')) return reply(200, { accessToken: 'vd1.access', expiresIn: 900 });
     if (url.endsWith('/devices/me')) return reply(200, { id: 'd', robotId: 'r' });
     sent.push(options.headers);
+    if (url.includes('/robot-executions/history')) return reply(historyStatus, { executions: [{ id: 'old' }], truncated: false });
     return reply(status, { sessions: [{ id: 's' }], executions: [{ id: 'e' }] });
   };
   const api = new StationApi({ getConfig: () => ({ educationApi: 'https://api.example.test/api/v1' }), fetchImpl });
@@ -73,7 +74,9 @@ test('the Lab Session view sends the Operator token next to the device token, an
   const identity = { apiBase: 'https://api.example.test/api/v1', deviceId: 'd', privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
   const binding = Object.create(StationBinding.prototype);
   Object.assign(binding, { api, configDir: '/nowhere', _configuration: () => ({ identity }) });
-  assert.deepEqual(await binding.labSession('operator-jwt'), { available: true, sessions: [{ id: 's' }], executions: [{ id: 'e' }], truncated: false });
+  assert.deepEqual(await binding.labSession('operator-jwt'), { available: true, sessions: [{ id: 's' }], executions: [{ id: 'e' }], truncated: false, history: [{ id: 'old' }], historyTruncated: false });
+  historyStatus = 404;   // a server without the history endpoint: the open sessions are still shown
+  assert.deepEqual(await binding.labSession('operator-jwt'), { available: true, sessions: [{ id: 's' }], executions: [{ id: 'e' }], truncated: false, history: null, historyTruncated: false });
   assert.equal(sent[0].Authorization, 'Bearer vd1.access');
   assert.equal(sent[0]['X-Operator-Token'], 'operator-jwt');
   status = 404;

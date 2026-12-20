@@ -67,6 +67,7 @@ async function main() {
     await page.type('input[type="password"]', 'stub-password');
     await page.keyboard.press('Enter');
     await page.waitForSelector('.app-sidebar', { timeout: 30000 });
+    await page.evaluate(() => localStorage.setItem('vista.vlaDemo', '1'));      // the development-only import tool is not on the Operator's page
     await page.evaluate(() => [...document.querySelectorAll('.sidebar-nav button')].find((b) => b.textContent.trim() === 'AI Models / VLA').click());
     await page.waitForFunction(() => /sẵn sàng/.test(document.querySelector('[data-testid="vla-runtime"]')?.textContent || ''), { timeout: 90000 });
     record.runtime = await text('vla-runtime');

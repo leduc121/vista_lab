@@ -40,7 +40,37 @@ export function sessionRun(execution) {
     at: execution.finishedAt || null, approvedAt: execution.createdAt || null, steps: execution.plan?.steps || null, source: execution.source || null,
     sourceType: sourceOf(execution), programTitle: c.programTitle || null, language: c.language || null,
     studentName: c.studentName || null, studentCode: c.studentCode || null, className: c.classroomName || null, assignmentTitle: c.assignmentTitle || null,
-    robotName: c.robot?.name || null, grade: c.grade || null };
+    robotName: c.robot?.name || null, grade: c.grade || null, ...(execution.started === undefined ? {} : { started: execution.started === true }) };
+}
+
+/** Codes of an approval that ended before anything ran: expired, withdrawn, or refused when the station asked for it. */
+const NEVER_RAN = new Set(['NOT_STARTED_IN_TIME', 'NOT_APPROVED', 'SUBMISSION_CHANGED', 'SUBMISSION_SUPERSEDED', 'STUDENT_NOT_ACTIVE', 'ROBOT_BUSY', 'NOT_CLAIMABLE', 'LAB_SESSION_REQUIRED', 'REVIEW_REVOKED', 'CLAIM_REFUSED']);
+/** Which tab a run belongs to. `skipped` = never executed, so it is history but NOT a failed execution. Display only. */
+export function runBucket(run) {
+  if (['APPROVED', 'CLAIMED', 'RUNNING'].includes(run.state)) return 'waiting';
+  if (run.state === 'COMPLETED') return 'completed';
+  if (run.started === false || NEVER_RAN.has(run.code) || (run.state === 'CANCELLED' && run.started !== true)) return 'skipped';
+  return 'failed';
+}
+/** Badge text and tone of one run. */
+export function runBadge(run) {
+  const bucket = runBucket(run);
+  if (bucket === 'completed') return ['HOÀN THÀNH', 'ok'];
+  if (bucket === 'skipped') return [run.state === 'TIMED_OUT' || run.code === 'NOT_STARTED_IN_TIME' ? 'KHÔNG CHẠY · HẾT HẠN' : 'KHÔNG CHẠY · ĐÃ HỦY', ''];
+  if (run.state === 'RUNNING') return ['ĐANG CHẠY', 'running'];
+  if (run.state === 'CLAIMED') return ['ĐÃ NHẬN', 'running'];
+  if (run.state === 'TIMED_OUT') return ['QUÁ THỜI GIAN', 'bad'];
+  const [label] = EXECUTION_STATES[run.state] || [run.state];
+  return [label, bucket === 'waiting' ? 'warn' : 'bad'];
+}
+/** One list of runs from the server's ended history, its open Lab Sessions and (only without a server answer) this computer's log. Newest first, no duplicates. */
+export function mergeRuns({ session, local = [] }) {
+  const detail = new Map(local.filter((r) => r.id).map((r) => [r.id, r]));
+  if (!session?.available) return [...detail.values()].reverse();
+  const byId = new Map();
+  for (const execution of [...session.executions, ...(session.history || [])]) byId.set(execution.id, execution);   // history last: it knows whether a run started
+  const time = (run) => Date.parse(run.at || run.approvedAt) || 0;
+  return [...byId.values()].map((e) => ({ ...sessionRun(e), detail: detail.get(e.id)?.detail || null })).sort((a, b) => time(b) - time(a));
 }
 
 export const resultText = (code) => (code ? RESULT_TEXT[code] || code : '');

@@ -187,7 +187,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   let verifiedRun = null;
   const runBar = h('div', { class: 'ai-bar big', hidden: true }, h('span'));
   const telemetry = h('div', { class: 'ai-telemetry', 'data-testid': 'ai-telemetry', hidden: true }, JOINTS.map((n, i) => h('div', {}, h('small', {}, JOINT_SHORT[i]), h('b', { 'data-joint': n }, '—'))));
-  const optionsRow = h('div', { class: 'ai-options' });
+  
   // ACT / SmolVLA run closed-loop like LeRobot's rollout: they end at this time budget (or STOP), not when "the actions run out"
   const durationInput = h('input', { type: 'number', min: '5', max: '120', step: '1', value: String(memory.durationS), 'data-testid': 'ai-duration', 'aria-label': 'Thời gian chạy tối đa (giây)',
     onchange: () => { memory.durationS = Number(durationInput.value) > 0 ? Number(durationInput.value) : memory.durationS; persist(); sync(); } });
@@ -274,7 +274,6 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     sourceSelect.replaceChildren(h('option', { value: '' }, 'Camera đang cắm (live)'), ...samples.map((s) => h('option', { value: s.id }, s.label)));
     sourceSelect.value = samples.some((s) => s.id === memory.source) ? memory.source : '';      // the live camera, always, unless the Operator picked a sample: a sample is never substituted silently
     memory.source = sourceSelect.value;
-    optionsRow.hidden = memory.method === 'hybrid' && !data?.yolo;
     drawExamples();
     drawModel();
   }
@@ -340,7 +339,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       const roleName = role === 'wrist' ? 'Wrist Camera' : 'Head Camera';
       const expected = (text) => Object.assign(new Error(text), { expected: true });
       try {
-        if (!selection) throw expected(`chưa chọn ${roleName} (mục Camera ở trên).`);
+        if (!selection) throw expected(`chưa chọn ${roleName} (mục Cài đặt nâng cao → Camera).`);
         const found = cameraConfig.resolve(selection, inputs);
         if (found.status !== 'ok') throw expected(`${roleName} ${found.status === 'ambiguous' ? 'có nhiều thiết bị trùng tên, hãy chọn lại' : 'đã bị ngắt'}: ${cameraConfig.describe(selection)}. ${found.status === 'ambiguous' ? '' : 'Cắm lại hoặc chọn camera khác; ứng dụng không tự đổi sang camera khác.'}`);
         if (!opened[role]) {
@@ -374,6 +373,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     cameras.dataset.count = String(figures.length);
     sourceBadge.textContent = chosen ? 'ẢNH MẪU' : live ? 'LIVE' : failed ? 'KHÔNG CÓ CAMERA' : '—';
     sourceBadge.className = `ai-chip ${chosen ? '' : live ? 'live' : 'bad'}`;
+    cameras.parentElement?.classList.toggle('offline', !chosen && !live);   // no picture: the box does not take half the screen
     lift(cameraVeil);
     syncLive();
     paint();
@@ -664,6 +664,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   /** Takes the user to what has to be set up, and says what it is. */
   function route(why) {
     errorBox.textContent = why;
+    if (/camera/i.test(why)) advancedBox.open = true;
     setupBox.open = true; drawSetup();
     setupBox.scrollIntoView?.({ block: 'nearest' });
     if (/Chiều cao|chiều cao/.test(why)) graspInput.focus();
@@ -902,16 +903,54 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         offsetsEditor(), robotLine, setupNote));
   }
 
+  // ---- model download: a floating card that follows the main process. Bytes are shown only when the importer reports them; otherwise the bar is indeterminate. -------
+  const DOWNLOAD_PHASES = [['prepare', 'Chuẩn bị tải'], ['download', 'Tải file'], ['prepare-local', 'Chuẩn bị model trên máy'], ['verify', 'Kiểm tra SHA-256'], ['ready', 'Sẵn sàng']];
+  const downloadBox = h('div', { class: 'ai-download', role: 'dialog', 'aria-label': 'Tải model', 'data-testid': 'ai-download-dialog' });
+  downloadBox.hidden = true;
+  let downloadTicker = null;
+  const megabytes = (bytes) => `${Math.round(bytes / 1e6)} MB`;
+  function drawDownload(target, { error = '', done = false } = {}) {
+    const live = school?.models?.find((m) => m.repo === target.repo) || target;
+    const d = live.download, phase = done ? 'ready' : d?.phase || 'prepare';
+    const at = DOWNLOAD_PHASES.findIndex(([key]) => key === phase);
+    const bytes = d?.phase === 'download' && d.total ? { have: d.downloaded || 0, total: d.total } : null;
+    const share = done ? 1 : bytes ? Math.min(1, bytes.have / bytes.total) : null;
+    const bar = h('div', { class: `ai-bar big ${error ? 'bad' : share === null ? 'indeterminate' : ''}`, role: 'progressbar', 'aria-label': 'Tiến độ tải', ...(share === null ? {} : { 'aria-valuenow': String(Math.round(share * 100)), 'aria-valuemin': '0', 'aria-valuemax': '100' }) }, h('span', {}));
+    if (share !== null) setBar(bar, share);
+    downloadBox.replaceChildren(
+      h('h3', {}, done ? 'Model đã sẵn sàng' : error ? 'Tải model không thành công' : 'Đang tải model'),
+      h('p', {}, live.name || live.repo), h('p', { class: 'faint' }, `${String(live.type || '').toUpperCase()} · revision ${String(live.revision || '').slice(0, 10)}`),
+      h('ol', { class: 'ai-download-steps' }, DOWNLOAD_PHASES.map(([key, label], i) => h('li', { class: i < at || done ? 'done' : i === at ? 'now' : '' }, label))),
+      bar,
+      h('p', { class: 'faint', role: 'status', 'data-testid': 'ai-download-status' }, error ? '' : done ? 'Đã tải, SHA-256 khớp. Preview/Run theo các điều kiện hiện có; robot không tự chạy.'
+        : bytes ? `${megabytes(bytes.have)} / ${megabytes(bytes.total)} · ${Math.round(share * 100)}% · ${live.progress || ''}` : live.progress || 'Đang bắt đầu…'),
+      error ? h('p', { class: 'err', role: 'alert', 'data-testid': 'ai-download-error' }, error) : '',
+      h('div', { class: 'vla-actions' },
+        !done && !error && d?.cancellable ? h('button', { class: 'ghost', 'data-testid': 'ai-download-cancel', onclick: () => { void bridge.aiModelDownloadCancel?.(); } }, 'Hủy tải') : '',
+        error ? h('button', { class: 'primary', 'data-testid': 'ai-download-retry', onclick: () => void downloadModel(target.repo) }, 'Thử lại') : '',
+        h('button', { class: 'ghost', 'data-testid': 'ai-download-close', onclick: () => { downloadBox.hidden = true; downloadBox.dataset.dismissed = target.repo; } }, done || error ? 'Đóng' : 'Ẩn (vẫn tải tiếp)')));
+    downloadBox.hidden = !error && downloadBox.dataset.dismissed === target.repo;      // a hidden card comes back for an error
+  }
+  function followDownload(target) {
+    clearInterval(downloadTicker);
+    downloadTicker = setInterval(async () => {
+      try { const view = await bridge.aiModels(); if (!alive) return; school = view; drawLists(); if (school.downloading === target.repo) drawDownload(target); else if (!school.downloading) { clearInterval(downloadTicker); } } catch { /* the download call reports the failure */ }
+    }, 600);
+  }
+
   /** One click: fetch the school's pinned checkpoint to this computer. The main process checks the school's permission, the pinned commit and the SHA-256. */
-  async function downloadModel() {
-    const target = schoolModel();
-    if (!target || busy) return;
+  async function downloadModel(repo) {
+    const target = school?.models?.find((m) => m.repo === (repo || modelSelect.value));
+    if (!target || busy || school?.downloading) return;
     errorBox.textContent = '';
+    delete downloadBox.dataset.dismissed;
     downloadButton.disabled = true;
-    const ticker = setInterval(async () => { try { school = await bridge.aiModels(); if (alive) drawLists(), drawModel(); } catch { /* the download call reports the failure */ } }, 2000);
-    try { school = await bridge.aiModelDownload(target.repo); } catch (error) { fail(error); try { school = await bridge.aiModels(); } catch { /* keep the old list */ } }
-    finally { clearInterval(ticker); downloadButton.disabled = false; }
+    drawDownload(target); followDownload(target);
+    let failure = '';
+    try { school = await bridge.aiModelDownload(target.repo); } catch (error) { failure = aiErrorText(error); try { school = await bridge.aiModels(); } catch { /* keep the old list */ } }
+    finally { clearInterval(downloadTicker); downloadButton.disabled = false; }
     if (!alive) return;
+    drawDownload(target, failure ? { error: failure } : { done: true });
     try { data = await bridge.aiStatus(); } catch { /* the model list is still correct */ }
     drawLists(); drawModel(); void openSources();
   }
@@ -926,6 +965,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       runtimeDot.className = `ai-dot ${rt.ready ? 'ok' : 'bad'}`;
       robotLine.textContent = data.robot?.commissioned ? 'Robot của trạm đã thiết lập. Tư thế được đọc tự động trước mỗi lần chạy.' : 'Trạm chưa thiết lập robot: chỉ mô phỏng.';
       drawMethods(); drawLists(); drawSetup(); prompt.value = memory.prompt;
+      const running_ = school.models?.find((m) => m.repo === school.downloading);
+      if (running_) { drawDownload(running_); followDownload(running_); }        // a download started before the panel was reopened
+      if (!camConfig.head) advancedBox.open = true;                              // the camera has to be chosen once
       await openSources();
       drawResult(); await paint();
       if (firstLoad) { firstLoad = false; void ensureTwin().catch(() => lift(twinVeil)); }
@@ -935,35 +977,37 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   const stopProgress = bridge.onAiProgress?.((p) => { progress.textContent = p.stage; });
   const stopNeed = bridge.onAiRolloutNeed?.((seq) => { if (alive) { const meta = frameMeta(); void Promise.resolve(bridge.aiRolloutFrames(seq, grab(), meta)).catch(() => {}); } });      // fresh frames for the next block of actions
-  onDispose?.(() => { alive = false; stopLive(); pool.timer = setTimeout(() => { for (const role of ['head', 'wrist']) closePooled(role); }, POOL_GRACE_MS); document.removeEventListener('visibilitychange', onVisibility); navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange); clearInterval(painter); clearInterval(player); clearInterval(poll); forgetStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); if (typeof stopNeed === 'function') stopNeed(); });
+  onDispose?.(() => { alive = false; stopLive(); pool.timer = setTimeout(() => { for (const role of ['head', 'wrist']) closePooled(role); }, POOL_GRACE_MS); document.removeEventListener('visibilitychange', onVisibility); navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange); clearInterval(painter); clearInterval(player); clearInterval(poll); clearInterval(downloadTicker); forgetStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); if (typeof stopNeed === 'function') stopNeed(); });
 
-  optionsRow.append(h('label', {}, 'Model', modelSelect), downloadButton, h('label', {}, 'Bộ phát hiện', detectorSelect), durationLabel, modelStatus);
+  const advancedBox = h('details', { class: 'ai-advanced', 'data-testid': 'ai-advanced' },
+    h('summary', {}, 'Cài đặt nâng cao: camera, exposure, bộ phát hiện, thời gian chạy, kế hoạch chuyển động'),
+    methodHint, cameraBar,
+    h('div', { class: 'ai-options' }, h('label', {}, 'Bộ phát hiện', detectorSelect), durationLabel),
+    h('div', { class: 'ai-plan' },
+      h('section', { class: 'ai-card' }, h('h3', {}, 'Kế hoạch chuyển động'), phasesBox),
+      h('section', { class: 'ai-card' }, h('h3', {}, 'Vật thể nhận diện'), objectsBox)));
   clearResult();
   host.replaceChildren(
-    h('div', { class: 'ai-head' }, h('h2', {}, 'AI Task'), h('div', { class: 'ai-status' }, runtimeDot, runtimeLine), h('button', { class: 'ghost', onclick: () => { void refresh(); } }, 'Tải lại')),
-    h('div', { class: 'ai-methodrow' }, methodBar, methodHint),
+    h('div', { class: 'ai-head' }, h('h2', {}, 'AI Task'), h('div', { class: 'ai-status' }, runtimeDot, runtimeLine), h('button', { class: 'ghost', onclick: () => { void refresh(); } }, 'Refresh models')),
+    h('div', { class: 'ai-config' },
+      methodBar, h('label', { class: 'ai-model-pick' }, 'Model', modelSelect), downloadButton, modeSwitch, modelStatus,
+      h('label', { class: 'ai-prompt-label' }, 'Câu lệnh', prompt), examples),
     h('div', { class: 'ai-stage' },
       h('section', { class: 'ai-pane', 'aria-label': 'Camera Live View' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Camera Live View'), sourceBadge, h('span', { class: 'ai-grow' }), sourceSelect),
-        cameraBar,
         h('div', { class: 'ai-view' }, cameras, cameraVeil), calPanel, detectionChip),
       h('section', { class: 'ai-pane', 'aria-label': 'Digital Twin' },
         h('div', { class: 'ai-pane-head' }, h('h3', {}, 'Digital Twin'), twinBadge, h('span', { class: 'ai-grow' }), replayButton),
         h('div', { class: 'ai-view' }, twinHost, twinVeil),
         twinBar, twinNote)),
-    optionsRow,
-    h('div', { class: 'ai-command' },
-      h('label', { class: 'ai-prompt-label' }, 'Câu lệnh', prompt),
-      examples,
-      h('div', { class: 'ai-actions' }, modeSwitch, runButton, planButton, stopButton, cancelButton, progress),
+    h('div', { class: 'ai-actionbar' },
+      h('div', { class: 'ai-actions' }, planButton, runButton, stopButton, cancelButton, progress),
       startHint, errorBox),
     h('div', { class: 'ai-execution' },
       h('div', { class: 'ai-exec-head' }, h('h3', {}, 'Trạng thái thực thi')),
       runBar, runBox, verifyBox, telemetry),
-    setupBox,
-    h('div', { class: 'ai-plan' },
-      h('section', { class: 'ai-card' }, taskBox, h('h3', { class: 'ai-sub' }, 'Kế hoạch chuyển động'), phasesBox),
-      h('section', { class: 'ai-card' }, h('h3', {}, 'Vật thể nhận diện'), objectsBox)));
+    h('section', { class: 'ai-card ai-result' }, taskBox),
+    setupBox, advancedBox, downloadBox);
   sync();
   poll = setInterval(() => { void watchRun(); }, 500);
   void refresh();

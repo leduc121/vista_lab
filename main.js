@@ -705,6 +705,7 @@ app.whenReady().then(() => {
   registerHandle('ai:models', async (options) => { await operatorAuth.assertAuthorized(); return modelSync.refresh({ force: options?.force === true }); });
   registerHandle('ai:model-verify', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.verifyLocal(String(repo || '')); });
   registerHandle('ai:model-download', async (repo) => { await operatorAuth.assertAuthorized(); return modelSync.download(String(repo || '')); });
+  registerHandle('ai:model-download-cancel', async () => { await operatorAuth.assertAuthorized(); return modelSync.cancel(); });
   registerHandle('ai:plan', async (request) => {
     await operatorAuth.assertAuthorized();
     if (request?.method === 'act' || request?.method === 'smolvla') await modelSync.assertAllowed(String(request.model || ''));   // the school must still allow it, and these exact bytes must be here

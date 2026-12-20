@@ -12,11 +12,13 @@ Every line on stdout is one JSON object: {"type": "progress" | "result" | "error
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -70,6 +72,81 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def expected_digests(info):
+    """What the pinned commit says each file must contain: the LFS SHA-256 for large files, the git blob id for the others."""
+    out = {}
+    for f in info.siblings:
+        lfs = getattr(f, 'lfs', None)
+        sha = getattr(lfs, 'sha256', None) or (lfs.get('sha256') if isinstance(lfs, dict) else None)
+        blob = getattr(f, 'blob_id', None)
+        if sha:
+            out[f.rfilename] = ('sha256', sha, f.size or 0)
+        elif blob:
+            out[f.rfilename] = ('git', blob, f.size or 0)
+    return out
+
+
+def git_blob_id(path):
+    digest = hashlib.sha1(f'blob {Path(path).stat().st_size}\0'.encode())
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def manifest(folder, expected, patterns, prefix=''):
+    """SHA-256 of every file this import is responsible for, each first compared with the pinned commit. The station re-checks them before every use."""
+    out = {}
+    for name, (kind, wanted, _) in sorted(expected.items()):
+        if not any(fnmatch.fnmatch(name, pattern) for pattern in patterns):
+            continue
+        path = Path(folder) / name
+        if not path.is_file():
+            raise Refused('INTEGRITY_MISMATCH', f'Thiếu file sau khi tải: {name}.')
+        actual = sha256(path)
+        if (actual if kind == 'sha256' else git_blob_id(path)) != wanted:
+            raise Refused('INTEGRITY_MISMATCH', f'File {name} không khớp với commit đã ghim.')
+        out[prefix + name] = actual
+    return out
+
+
+def download_files(snapshot_download, repo, revision, patterns, expected, label):
+    """Download with byte progress read from the Hugging Face cache itself. A size that is not known is not reported, so no percentage is invented."""
+    from huggingface_hub import constants
+    blobs = Path(constants.HF_HUB_CACHE) / f"models--{repo.replace('/', '--')}" / 'blobs'
+    wanted = {name: e for name, e in expected.items() if any(fnmatch.fnmatch(name, pattern) for pattern in patterns)}
+    total = sum(size for _, _, size in wanted.values())
+    done = threading.Event()
+
+    def size_of(path):
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    def present():
+        count = 0
+        for _, digest, size in wanted.values():
+            whole = blobs / digest
+            count += min(size, size_of(whole) if whole.exists() else max([size_of(p) for p in blobs.glob(f'{digest}*.incomplete')], default=0))
+        return count
+
+    def watch():
+        while not done.wait(0.5):
+            emit('progress', phase='download', stage=label, downloaded=present(), total=total or None)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    emit('progress', phase='download', stage=label, downloaded=present(), total=total or None)
+    watcher.start()
+    try:
+        folder = Path(snapshot_download(repo, revision=revision, allow_patterns=patterns))
+    finally:
+        done.set()
+        watcher.join(timeout=2)
+    emit('progress', phase='download', stage=label, downloaded=present(), total=total or None)
+    return folder
+
+
 def visual_features(config):
     return sorted(key for key in (config.get('input_features') or {}) if key.startswith('observation.images.'))
 
@@ -99,7 +176,7 @@ def import_model(repo, revision, backbone_revision=None):
     if not REPO_RE.match(repo) or not REVISION_RE.match(revision) or '..' in revision:
         raise Refused('BAD_REPOSITORY', 'Nhập repository dạng owner/name và revision hợp lệ.')
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-    emit('progress', stage='Đọc thông tin repository…')
+    emit('progress', phase='prepare', stage='Đọc thông tin repository…')
     try:
         info = HfApi().model_info(repo, revision=revision, files_metadata=True)
     except Exception as error:
@@ -112,8 +189,8 @@ def import_model(repo, revision, backbone_revision=None):
     config = json.loads(Path(hf_hub_download(repo, 'config.json', revision=info.sha)).read_text())
     preprocessor = json.loads(Path(hf_hub_download(repo, 'policy_preprocessor.json', revision=info.sha)).read_text())
     check_contract(config, preprocessor)
-    emit('progress', stage=f"Tải checkpoint ({sizes['model.safetensors'] / 1e6:.0f} MB)…")
-    folder = Path(snapshot_download(repo, revision=info.sha, allow_patterns=MODEL_FILES))
+    expected = expected_digests(info)
+    folder = download_files(snapshot_download, repo, info.sha, MODEL_FILES, expected, f"Tải checkpoint ({sizes['model.safetensors'] / 1e6:.0f} MB)…")
     try:
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig   # noqa: F401  registers the "smolvla" config type
@@ -125,19 +202,24 @@ def import_model(repo, revision, backbone_revision=None):
         raise Refused('INCOMPATIBLE_VERSION', f'Checkpoint được lưu bằng phiên bản LeRobot không tương thích ({type(error).__name__}).') from None
     backbone = backbone_revision = backbone_folder = None
     if config['type'] == 'smolvla':
-        emit('progress', stage='Tải tokenizer và image processor của backbone…')
+        emit('progress', phase='prepare-local', stage='Tải tokenizer và image processor của backbone…')
         backbone = config.get('vlm_model_name')
         if not backbone or not REPO_RE.match(backbone):
             raise Refused('NOT_A_POLICY', 'config.json không khai báo backbone hợp lệ.')
         if backbone_revision is not None and not re.fullmatch(r'[0-9a-f]{40}', backbone_revision):
             raise Refused('BAD_REPOSITORY', 'Revision của backbone phải là commit 40 ký tự.')
-        backbone_revision = backbone_revision or HfApi().model_info(backbone).sha     # the school's pin when given, else the current commit
-        backbone_folder = str(snapshot_download(backbone, revision=backbone_revision, allow_patterns=PROCESSOR_FILES))
-    emit('progress', stage='Tính checksum…')
+        backbone_info = HfApi().model_info(backbone, revision=backbone_revision, files_metadata=True)     # the school's pin when given, else the current commit
+        backbone_revision = backbone_revision or backbone_info.sha
+        backbone_expected = expected_digests(backbone_info)
+        backbone_folder = str(download_files(snapshot_download, backbone, backbone_revision, PROCESSOR_FILES, backbone_expected, 'Tải tokenizer và image processor của backbone…'))
+    emit('progress', phase='verify', stage='Kiểm tra SHA-256 các file…')
+    files = manifest(folder, expected, MODEL_FILES)
+    if backbone_folder:
+        files.update(manifest(backbone_folder, backbone_expected, PROCESSOR_FILES, prefix='backbone:'))
     card = info.card_data
     record = {
         'repo': repo, 'revision': info.sha, 'path': str(folder), 'architecture': config['type'], 'license': (card.license if card else None) or 'unknown',
-        'datasets': [d for d in ([card.datasets] if card and isinstance(card.datasets, str) else (card.datasets if card else None) or [])], 'sizeBytes': sizes['model.safetensors'], 'sha256': sha256(folder / 'model.safetensors'),
+        'datasets': [d for d in ([card.datasets] if card and isinstance(card.datasets, str) else (card.datasets if card else None) or [])], 'sizeBytes': sizes['model.safetensors'], 'sha256': files['model.safetensors'], 'files': files,
         'backbone': backbone, 'backboneRevision': backbone_revision, 'backbonePath': backbone_folder, 'cameras': visual_features(config), 'chunkSize': config.get('chunk_size'),
         'importedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
     }

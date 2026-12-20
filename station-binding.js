@@ -117,7 +117,10 @@ class StationBinding {
       const session = await this.api.deviceSession(now.identity);
       if (session.state !== 'active') return { available: false, reason: session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected' };
       const data = await session.labSession(operatorToken);
-      return { available: true, sessions: data.sessions || [], executions: data.executions || [], truncated: data.truncated === true };
+      // Ended runs outlive the Lab Session. A server without this endpoint (or a failed read) leaves `history` null: the open sessions are still shown.
+      const history = await Promise.resolve(session.history?.(operatorToken)).catch(() => null);
+      return { available: true, sessions: data.sessions || [], executions: data.executions || [], truncated: data.truncated === true,
+        history: history ? history.executions || [] : null, historyTruncated: history?.truncated === true };
     } catch (error) {
       return { available: false, reason: error.status === 404 ? 'server_not_updated' : [401, 403].includes(error.status) ? 'not_authorized' : 'server_unreachable' };
     }

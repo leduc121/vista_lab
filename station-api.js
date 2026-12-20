@@ -201,6 +201,7 @@ class StationApi {
       }
       return { state: 'active', device,
         labSession: (operatorToken) => this._request(`${base}/devices/me/robot-executions/lab-session?sources=${QUEUE_SOURCES}`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
+        history: (operatorToken) => this._request(`${base}/devices/me/robot-executions/history?sources=${QUEUE_SOURCES}`, { token: accessToken, headers: { 'X-Operator-Token': operatorToken } }),
         pending: () => readApprovedQueue((url) => this._request(url, { token: accessToken }), `${base}/devices/me/robot-executions`) };
     } catch (error) {
       this.deviceTokens?.delete(cacheKey);

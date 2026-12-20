@@ -2,7 +2,7 @@
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { EXECUTION_STATES, SOURCE_LABELS, listProblem, matchesSource, preflightText, programFacts, resultText, reviewText, sessionRun, simulationText, sourceOf, startBlocker, titleOf } from './program-panel-model.mjs';
+import { SOURCE_LABELS, listProblem, matchesSource, mergeRuns, preflightText, programFacts, resultText, reviewText, runBadge, runBucket, simulationText, sourceOf, startBlocker, titleOf } from './program-panel-model.mjs';
 import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
@@ -11,7 +11,7 @@ let dismissed = null;   // the finished run the Operator has closed
 
 const when = (value) => (value ? new Date(value).toLocaleString('vi-VN') : '—');
 const robotName = (program) => { const r = program?.context?.robot; return r ? `${r.name} · ${r.serialNo}` : program?.robotId || '—'; };
-const modeBadge = (h, program) => h('span', { class: `op-badge ${program.physical ? 'bad' : 'warn'}` }, program.physical ? 'ROBOT THẬT' : 'FOLLOWER GIẢ');
+const modeBadge = (h, program) => h('span', { class: `op-badge mode ${program.physical ? 'real' : 'fake'}` }, program.physical ? 'ROBOT THẬT' : 'FOLLOWER GIẢ');
 const sourceBadge = (h, item) => h('span', { class: `op-badge ${sourceOf(item) === 'CODING_STUDIO' ? 'accent' : ''}`, 'data-source': sourceOf(item) }, SOURCE_LABELS[sourceOf(item)]);
 const title = (h, heading, subline, ...actions) => h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, heading), subline ? h('p', { class: 'view-subline' }, subline) : ''), h('div', { class: 'op-head-actions' }, ...actions));
 
@@ -68,7 +68,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     loading = false; renderList();
   };
   /** The open Lab Session as the server has it. The log of THIS computer is only the fallback when the server cannot be asked, and adds local error detail. */
-  let runs = [], session = null, sessionAt = 0, sessionBusy = false, paintedKey = '', tab = 'all';
+  let runs = [], session = null, sessionAt = 0, sessionBusy = false, paintedKey = '', tab = 'waiting', skippedOpen = false;
   const asked = new Set();   // differences the queue has already been re-read for
   const loadRuns = async () => {
     if (sessionBusy) return;
@@ -108,8 +108,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const coding = sourceOf(program) === 'CODING_STUDIO';
     const gradeText = c.grade && c.grade.score !== null && c.grade.score !== undefined ? `${c.grade.score}${c.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
     const versionText = `${c.versionNumber ? `v${c.versionNumber}` : '—'}${c.attemptNumber ? ` · lần nộp ${c.attemptNumber}` : ''}${c.sourceSha256 ? ` · sha ${String(c.sourceSha256).slice(0, 10)}` : ''}`;
-    return h('article', { class: `program-card ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-source': sourceOf(program), 'data-execution-id': program.id || '' },
-      h('div', { class: 'program-card-head' }, h('h3', { title: titleOf(program) }, titleOf(program)), sourceBadge(h, program), modeBadge(h, program), h('span', { class: 'op-badge ok' }, 'ĐÃ DUYỆT')),
+    return h('article', { class: `program-card state-pending ${program.physical ? 'physical' : ''}`, 'data-submission-id': program.submissionId || '', 'data-source': sourceOf(program), 'data-execution-id': program.id || '' },
+      h('div', { class: 'program-card-head' }, h('h3', { title: titleOf(program) }, titleOf(program)), sourceBadge(h, program), modeBadge(h, program), h('span', { class: 'op-badge warn' }, 'CHỜ CHẠY')),
       h('div', { class: 'program-card-body' },
       h('dl', { class: 'program-summary' },
         ...fact('Học sinh', c.studentName ? `${c.studentName}${c.studentCode ? ` · ${c.studentCode}` : ''}` : '—'),
@@ -154,9 +154,9 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
   };
   const ranCard = (run) => {
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
-    const [label, tone] = EXECUTION_STATES[run.state] || [run.state, 'bad'];
+    const [label, tone] = runBadge(run), bucket = runBucket(run);
     const score = run.grade && run.grade.score !== null && run.grade.score !== undefined ? `${run.grade.score}${run.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
-    return h('article', { class: `program-card ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '', 'data-source': sourceOf(run) },
+    return h('article', { class: `program-card state-${bucket === 'waiting' ? 'running' : bucket} ${run.physical ? 'physical' : ''}`, 'data-run-id': run.id || '', 'data-source': sourceOf(run) },
       h('div', { class: 'program-card-head' }, h('h3', { title: titleOf(run) }, titleOf(run)), sourceBadge(h, run), modeBadge(h, run), h('span', { class: `op-badge ${tone}` }, label)),
       h('div', { class: 'program-card-body' },
       h('dl', { class: 'program-summary' },
@@ -171,55 +171,70 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
         run.source ? [h('h4', {}, 'Mã Python đã nộp'), h('pre', { class: 'program-source' }, run.source)] : '',
         run.detail ? h('pre', {}, run.detail) : '')),
-      h('div', { class: 'program-card-foot' }, run.state === 'APPROVED' || run.state === 'RUNNING' || run.state === 'CLAIMED' ? h('span', {}) : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.')));
+      h('div', { class: 'program-card-foot' }, bucket === 'waiting' ? h('span', {}) : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.')));
   };
   const SERVER_PROBLEM = { server_not_updated: 'Máy chủ chưa có dữ liệu Lab Session (chưa cập nhật)', not_authorized: 'Máy chủ không cho phép đọc Lab Session', edge_identity_rejected: 'Máy chủ không chấp nhận Edge Device', edge_identity_missing: 'Trạm chưa có Edge Device', server_unreachable: 'Không liên lạc được máy chủ' };
-  /** Everything that is not waiting to be started here: from the server's Lab Session, or else from this computer's log. */
-  function otherRuns(waitingIds) {
-    const local = new Map(runs.filter((r) => r.id).map((r) => [r.id, r]));
-    if (session?.available) return session.executions.filter((e) => !waitingIds.has(e.id)).map((e) => ({ ...sessionRun(e), detail: local.get(e.id)?.detail || null }));
-    return [...local.values()].filter((r) => !waitingIds.has(r.id)).reverse();
-  }
+  /** Everything that is not waiting to be started here: from the server, or else from this computer's log. */
+  const otherRuns = (waitingIds) => mergeRuns({ session, local: runs }).filter((r) => !waitingIds.has(r.id));
   function sessionText() {
     if (!bridge.programSession || !session) return 'Đang đọc Lab Session…';
-    if (!session.available) return `${SERVER_PROBLEM[session.reason] || session.reason}. "Đã chạy" đang lấy từ nhật ký của máy này.`;
+    if (!session.available) return `${SERVER_PROBLEM[session.reason] || session.reason}. Lịch sử đang lấy từ nhật ký của máy này.`;
     const open = session.sessions.map((s) => `${s.classroomName} (đến ${new Date(s.expiresAt).toLocaleTimeString('vi-VN')})`).join(', ');
-    const note = session.stale ? ` · chưa cập nhật được: ${SERVER_PROBLEM[session.stale] || session.stale}` : '';
-    return open ? `Lab Session đang mở: ${open}${session.truncated ? ' · chỉ hiện 200 lượt mới nhất' : ''}${note}` : `Không có Lab Session đang mở. Lịch sử xem ở Execution History.${note}`;
+    const stale = session.stale ? ` · chưa cập nhật được: ${SERVER_PROBLEM[session.stale] || session.stale}` : '';
+    const scope = !session.history ? ' · chưa đọc được lịch sử các phiên đã kết thúc' : session.historyTruncated ? ' · lịch sử chỉ gồm 200 lượt mới nhất' : '';
+    return `${open ? `Lab Session đang mở: ${open}${session.truncated ? ' · chỉ hiện 200 lượt mới nhất' : ''}` : 'Không có Lab Session đang mở'}${scope}${stale}`;
   }
+  const TABS = [['waiting', 'Chờ chạy'], ['completed', 'Hoàn thành'], ['failed', 'Thất bại']];
   function paintPrograms() {
     if (disposed || execution) return;
-    const waitingIds = new Set(programs.map((p) => p.id));
-    const others = otherRuns(waitingIds);
-    const isRan = (r) => r.state !== 'APPROVED';
-    const ran = others.filter(isRan);
+    const others = otherRuns(new Set(programs.map((p) => p.id)));
     const classrooms = [...new Set([...programs.map((p) => p.context?.classroomName), ...others.map((r) => r.className)].filter(Boolean))].sort();
     if (classroomFilter && !classrooms.includes(classroomFilter)) classroomFilter = '';
     const shown = programs.filter(matches);
-    const shownOthers = (tab === 'ran' ? ran : others).filter((r) => matches({ sourceType: r.sourceType, context: { ...r, classroomName: r.className } }));
+    const inBucket = { waiting: [], completed: [], failed: [], skipped: [] }, total = { waiting: 0, completed: 0, failed: 0, skipped: 0 };
+    for (const run of others) {
+      const bucket = runBucket(run);
+      if (run.state === 'APPROVED') continue;   // only the queue decides what is waiting to be started
+      total[bucket] += 1;
+      if (matches({ sourceType: run.sourceType, context: { ...run, classroomName: run.className } })) inBucket[bucket].push(run);
+    }
     // repaint only when something on screen changes, and keep what the Operator had opened
-    const key = JSON.stringify([tab, query, classroomFilter, sourceFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), shownOthers, supported, preflight, posed()]);
+    const key = JSON.stringify([tab, query, classroomFilter, sourceFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), inBucket, supported, preflight, posed()]);
     if (key === paintedKey && programHost.childElementCount) return;
     paintedKey = key;
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
+    // every count follows the same class / source / search filter as the cards under it
+    const counts = { waiting: shown.length + inBucket.waiting.length, completed: inBucket.completed.length, failed: inBucket.failed.length };
     for (const b of tabs.children) {
-      b.textContent = `${b.dataset.label} (${b.dataset.tab === 'waiting' ? programs.length : b.dataset.tab === 'ran' ? ran.length : programs.length + others.length})`;
+      b.textContent = `${b.dataset.label} (${counts[b.dataset.tab]})`;
       b.setAttribute('aria-selected', String(b.dataset.tab === tab));
     }
     runNote.textContent = sessionText();
-    countLine.textContent = programs.length && tab !== 'ran' ? `${shown.length}/${programs.length} chương trình chờ chạy` : '';
-    const waiting = tab === 'ran' ? null : listState(shown);
-    const done = tab === 'waiting' || !shownOthers.length ? null : h('div', { class: 'program-list' }, ...shownOthers.map(ranCard));
-    const nothingRan = tab === 'ran' && !shownOthers.length ? h('div', { class: 'op-empty', 'data-testid': 'program-state-none-ran' }, ran.length ? 'Không có lượt chạy khớp bộ lọc.' : 'Chưa có lượt chạy nào.') : null;
-    // "no program is waiting" is not said above a list of runs on the All tab; loading and errors still are
-    const quiet = tab === 'all' && done && waiting && !shown.length && waiting !== spinner && waiting.getAttribute('data-testid') !== 'program-state-error';
-    const next = [quiet ? null : waiting, done, nothingRan].filter(Boolean);
+    countLine.textContent = programs.length && tab === 'waiting' ? `${shown.length}/${programs.length} chương trình chờ chạy${inBucket.waiting.length ? ` · ${inBucket.waiting.length} đang chạy` : ''}` : '';
+    const grid = (items) => h('div', { class: 'program-list' }, ...items.map(ranCard));
+    const empty = (testid, text) => h('div', { class: 'op-empty', 'data-testid': `program-state-${testid}` }, text);
+    let next;
+    if (tab === 'waiting') {
+      const waiting = listState(shown);
+      // "nothing is waiting" is not said above a run that is in progress; loading and errors still are
+      const quiet = inBucket.waiting.length && !shown.length && waiting !== spinner && waiting.getAttribute('data-testid') !== 'program-state-error';
+      // one grid: a run in progress sits beside the cards still waiting
+      if (inBucket.waiting.length && shown.length) waiting.prepend(...inBucket.waiting.map(ranCard));
+      next = [inBucket.waiting.length && !shown.length ? grid(inBucket.waiting) : null, quiet ? null : waiting];
+    } else {
+      const items = inBucket[tab];
+      const nothing = !session ? 'Đang đọc lịch sử…' : total[tab] ? 'Không có lượt chạy khớp bộ lọc.' : tab === 'completed' ? 'Chưa có lượt chạy hoàn thành.' : 'Chưa có lượt chạy thất bại.';
+      next = [items.length ? grid(items) : empty(`none-${tab}`, nothing)];
+      if (tab === 'failed' && inBucket.skipped.length) next.push(h('details', { class: 'program-skipped', 'data-testid': 'program-skipped', open: skippedOpen, ontoggle: (e) => { skippedOpen = e.target.open; } },
+        h('summary', {}, `Không chạy: phê duyệt hết hạn hoặc bị hủy (${inBucket.skipped.length}) — không tính là thất bại`), grid(inBucket.skipped)));
+    }
+    next = next.filter(Boolean);
     if (next.length === 1 && next[0] === spinner && spinner.parentNode === programHost) return;
-    const open = new Set([...programHost.querySelectorAll('details[open]')].map((d) => d.closest('article')?.dataset.runId || d.closest('article')?.dataset.executionId));
+    const opened = new Set([...programHost.querySelectorAll('article details[open]')].map((d) => d.closest('article')?.dataset.runId || d.closest('article')?.dataset.executionId));
     programHost.replaceChildren(...next);
-    for (const card of programHost.querySelectorAll('article')) if (open.has(card.dataset.runId || card.dataset.executionId)) card.querySelector('details').open = true;
+    for (const card of programHost.querySelectorAll('article')) if (opened.has(card.dataset.runId || card.dataset.executionId)) card.querySelector('details').open = true;
   }
-  const tabs = h('div', { class: 'op-tabs', role: 'tablist' }, ...[['all', 'Tất cả'], ['waiting', 'Chờ chạy'], ['ran', 'Đã chạy']].map(([key, label]) =>
+  const tabs = h('div', { class: 'op-tabs', role: 'tablist' }, ...TABS.map(([key, label]) =>
     h('button', { type: 'button', role: 'tab', 'data-tab': key, 'data-label': label, onclick: () => { tab = key; paintPrograms(); } }, label)));
   const runNote = h('div', { class: 'faint', 'data-testid': 'lab-session-note' });
   function listState(shown) {
