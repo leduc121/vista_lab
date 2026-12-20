@@ -102,7 +102,7 @@ class ModelSync {
    * server. A match is "checksum verified" and nothing more: the runtime check is NOT_TESTED here and the physical task is never verified by a hash. A mismatch removes the
    * local record so the checkpoint cannot run. A server that cannot be reached leaves the local verdict standing and marks it "not reported".
    */
-  async verify(repo, model) {
+  async verify(repo, model, { quietIfUnchanged = false } = {}) {
     const local = this._registry()[repo];
     const file = local?.path ? path.join(local.path, 'model.safetensors') : null;
     if (!local || !file || !this.exists(file)) throw fail('MODEL_NOT_READY', 'Chưa có checkpoint trên máy để xác minh.');
@@ -111,7 +111,10 @@ class ModelSync {
     const checksum = local.revision !== model.revision ? 'REVISION_MISMATCH' : actual === model.checksumSha256 ? 'VERIFIED' : 'CHECKSUM_MISMATCH';
     const entry = { checksum, revision: local.revision, artifactSha256: actual, runtime: 'NOT_TESTED', reported: false, at: new Date(this.now()).toISOString() };
     const robotId = this.robotId();
-    if (!robotId) entry.reportError = 'no_robot_bound';
+    const before = this.verifications.get(repo);
+    // Re-check before use: the same good verdict that the server already has is not sent again at every plan and Start (a mismatch always is).
+    if (quietIfUnchanged && checksum === 'VERIFIED' && before?.checksum === 'VERIFIED' && before.reported && before.artifactSha256 === actual && before.revision === local.revision) entry.reported = true;
+    else if (!robotId) entry.reportError = 'no_robot_bound';
     else if (typeof this.auth.reportModelVerification !== 'function') entry.reportError = 'not_supported';
     else {
       try { await this.auth.reportModelVerification(model.id, { revision: local.revision, artifactSha256: actual, robotId, runtime: 'NOT_TESTED' }); entry.reported = true; }
@@ -187,6 +190,9 @@ class ModelSync {
     const model = view.models.find((m) => m.repo === repo);
     if (!model) throw fail('MODEL_NOT_ALLOWED', 'Model này không còn được trường cho phép (đã tắt, hoặc tài khoản không có quyền).');
     if (model.state !== 'ready') throw fail('MODEL_NOT_READY', model.state === 'incompatible' ? 'Checkpoint trên máy không khớp checksum của server.' : 'Model chưa được tải về máy.');
+    // The registry record and the file's existence say nothing about the bytes: hash what is on disk NOW, so a checkpoint edited, replaced or truncated after
+    // the download is detected before every plan and Start. A mismatch removes the record, is reported to the server and refuses the run.
+    await this.verify(repo, model, { quietIfUnchanged: true });
     return model;
   }
 

@@ -180,3 +180,29 @@ test('a model that was only synced (metadata) has no verification; a changed pin
   f.state.models = [row({ checksumSha256: 'f'.repeat(64) })];
   assert.equal((await f.sync.refresh({ force: true })).models[0].verification, null);
 });
+
+test('before every plan and Start the checkpoint on disk is hashed again: a file changed after the download is refused, removed and reported', async () => {
+  const f = fixture({ registry: { 'team/act-x': localRecord() } });
+  assert.equal((await f.sync.assertAllowed('team/act-x')).repo, 'team/act-x');
+  assert.equal(f.state.reports.length, 1);                                           // first check reports the verified verdict once
+  assert.equal((await f.sync.assertAllowed('team/act-x')).repo, 'team/act-x');
+  assert.equal(f.state.reports.length, 1);                                           // an unchanged, already reported verdict is not sent again at every Start
+  f.state.disk = 'f'.repeat(64);                                                     // the bytes were modified on this computer
+  assert.equal(await code(f.sync.assertAllowed('team/act-x')), 'INTEGRITY_MISMATCH');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home, 'models.json'), 'utf8')), {});
+  assert.equal(f.state.reports.length, 2);
+  assert.equal(f.state.reports[1].artifactSha256, 'f'.repeat(64));
+  f.state.disk = SUM;
+  assert.equal(await code(f.sync.assertAllowed('team/act-x')), 'MODEL_NOT_READY');   // the record is gone: it has to be downloaded and verified again
+});
+
+test('the re-check applies to any model family and any pinned values, and an unreadable file refuses the run', async () => {
+  const OTHER_REV = '1'.repeat(40), OTHER_SUM = '2'.repeat(64);
+  const f = fixture({ models: [row({ id: 'm7', checksumSha256: OTHER_SUM }, { type: 'smolvla', huggingFaceId: 'other-team/other-model', revision: OTHER_REV, backbone: { huggingFaceId: 'a/b', revision: BREV } })],
+    registry: { 'other-team/other-model': { repo: 'other-team/other-model', revision: OTHER_REV, sha256: OTHER_SUM, path: '/cache/o', backbonePath: '/cache/b', architecture: 'smolvla' } } });
+  f.state.disk = OTHER_SUM;
+  assert.equal((await f.sync.assertAllowed('other-team/other-model')).repo, 'other-team/other-model');
+  f.sync.hashFile = async () => { throw new Error('EIO'); };
+  f.sync.verifications.clear();
+  assert.equal(await code(f.sync.assertAllowed('other-team/other-model')), 'VERIFY_FAILED');
+});
