@@ -1,3 +1,9 @@
+# VISTA Lab Station 1.2.2
+
+- AI models: before every plan and every physical Start the station hashes `model.safetensors` ON DISK again and compares it with the school's pinned SHA-256 (it no longer trusts the registry record or the file's existence). A file that was edited, replaced or damaged after the download is refused, its local record is removed, and the mismatch is reported through the existing verification API. A good verdict the server already has is not re-sent at every Start.
+- Download, pinned-revision fetch, checksum verification, per-station report and "disabled model does not run" are unchanged from 1.2.1. No server change is required; works with servers that approve a model on its reference checksum.
+- Vision + FK/IK, ACT/SmolVLA inference, camera, calibration and motion safety are unchanged.
+
 # VISTA Lab Station 1.2.1
 
 - Operator Queue and Execution History: every card has the same width and height, header/body/footer aligned, Start Execution pinned to the bottom, long content and "Chi tiết và kế hoạch" scroll inside the card (UI only; no change to execution, Vision, FK/IK, ACT, camera or Coding Studio logic).
