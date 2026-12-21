@@ -123,6 +123,7 @@ function station() {
   const listed = new Map([['a', { id: 'a', physical: true }], ['b', { id: 'b', physical: true }]]);
   const programs = { listed, python: 'p', agentDir: '.',
     status: () => ({ running: state.running }),
+    torqueState: async () => { calls.push('torque'); return state.torque || { ok: true, on: [] }; },
     preflight: async () => { calls.push('preflight'); return state.preflightOk ? { ok: true } : { ok: false }; },
     start: (id) => { calls.push(`start:${id}`); state.running = id; },
     list: async () => { calls.push('list'); return []; } };
@@ -146,7 +147,7 @@ test('one manual check, then several programs of the session start without anoth
   await assert.rejects(s.call('program:readiness-check', false), /support_not_confirmed/);
   assert.equal((await s.call('program:readiness-check', true)).readiness.state, 'ready');
   for (const id of ['a', 'b']) { await s.call('program:start', id, true); s.finish(); }
-  assert.deepEqual(s.calls, ['preflight', 'preflight', 'start:a', 'preflight', 'start:b']);
+  assert.deepEqual(s.calls, ['preflight', 'torque', 'preflight', 'start:a', 'torque', 'preflight', 'start:b']);   // torque read before the preflight that closes the bus
   await assert.rejects(s.call('program:start', 'a', false), /xác nhận/);
 });
 
@@ -169,7 +170,7 @@ test('run again makes a new execution and starts that one; a double click makes 
   await s.call('program:readiness-check', true);
   const results = await Promise.allSettled([s.call('program:rerun', 'old', true), s.call('program:rerun', 'old', true)]);
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
-  assert.deepEqual(s.calls.slice(1), ['rerun:old', 'list', 'preflight', 'start:new1']);
+  assert.deepEqual(s.calls.slice(1), ['rerun:old', 'list', 'torque', 'preflight', 'start:new1']);
   await assert.rejects(s.call('program:rerun', 'old', true), /program_already_running/);
   s.finish(); s.calls.length = 0; s.state.rerunError = 'RERUN_NOT_GRANTED';
   await assert.rejects(s.call('program:rerun', 'old', true), /RERUN_NOT_GRANTED/);
@@ -214,4 +215,33 @@ test('the execution view follows telemetry on the right source line, keeps STOP,
   assert.deepEqual(current(), []);
   assert.deepEqual([...sheet.querySelectorAll('.code-line.failed')].map((row) => row.dataset.line), ['3']);
   disposers.forEach((fn) => fn());
+});
+
+test('the torque check asks the station python, takes the motor lease and reports only what it read', async () => {
+  const { ProgramExecution } = require('../program-execution.js');
+  const { EventEmitter } = require('node:events');
+  const held = [];
+  let answer, argv;
+  const spawn = (python, args) => { argv = [python, ...args]; const child = new EventEmitter(); child.stdout = new EventEmitter(); setImmediate(() => { child.stdout.emit('data', Buffer.from(answer)); child.emit('close', 0); }); return child; };
+  const programs = new ProgramExecution({ python: 'py', agentDir: '.', identity: 'i', commissioning: '/c.json', spawn, arbiter: { acquire: () => held.push('acquire'), release: () => held.push('release') } });
+  answer = '{"ok": true, "on": []}\n';
+  assert.deepEqual(await programs.torqueState(), { ok: true, on: [] });
+  assert.equal(argv[0], 'py'); assert.match(argv[1], /edge\/torque_state\.py$/); assert.equal(argv[2], '/c.json');
+  answer = '{"ok": true, "on": ["gripper"]}\n';
+  assert.deepEqual(await programs.torqueState(), { ok: true, on: ['gripper'] });
+  answer = 'Traceback\n';
+  assert.deepEqual(await programs.torqueState(), { ok: false, code: 'NO_ANSWER' });
+  assert.deepEqual(held, ['acquire', 'release', 'acquire', 'release', 'acquire', 'release']);
+});
+
+test('a motor found holding torque, or a torque state that cannot be read, starts nothing and ends the readiness', async () => {
+  for (const [torque, code] of [[{ ok: true, on: ['gripper'] }, /torque_unexpected/], [{ ok: false, code: 'TIMEOUT' }, /torque_unreadable/]]) {
+    const s = station();
+    await s.call('program:readiness-check', true);
+    s.state.torque = torque; s.calls.length = 0;
+    await assert.rejects(s.call('program:start', 'a', true), code);
+    assert.deepEqual(s.calls, ['torque'], 'neither the preflight (which turns torque off) nor the program ran');
+    assert.equal((await s.call('program:readiness')).state, 'recheck');
+    await assert.rejects(s.call('program:start', 'a', true), /readiness_required/);
+  }
 });

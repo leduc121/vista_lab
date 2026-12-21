@@ -82,8 +82,12 @@ export function toArrayBuffer(value) {
   return Uint8Array.from(value).buffer;
 }
 
+// The bundled URDF and meshes never change while the app runs: read once, shared by every Twin (login, program execution, AI Task).
+const assets = new Map();
+const cached = (key, read) => { if (!assets.has(key)) assets.set(key, read().catch((error) => { assets.delete(key); throw error; })); return assets.get(key); };
+
 export async function readUrdf() {
-  if (window.vista?.loadTwinUrdf) return window.vista.loadTwinUrdf();
+  if (window.vista?.loadTwinUrdf) return cached('urdf', () => window.vista.loadTwinUrdf());
   const response = await fetch('/renderer/assets/so101/urdf/so101_new_calib.urdf');
   if (!response.ok) throw new Error(`URDF request returned ${response.status}`);
   return response.text();
@@ -91,7 +95,7 @@ export async function readUrdf() {
 
 export async function readMesh(filename) {
   if (!MESHES.has(filename)) throw new Error('URDF requested a mesh outside the VISTA SO-101 allowlist.');
-  if (window.vista?.loadTwinMesh) return window.vista.loadTwinMesh(filename);
+  if (window.vista?.loadTwinMesh) return cached(filename, () => window.vista.loadTwinMesh(filename));
   const response = await fetch(`/renderer/assets/so101/meshes/${encodeURIComponent(filename)}`);
   if (!response.ok) throw new Error(`Mesh request returned ${response.status}`);
   return response.arrayBuffer();

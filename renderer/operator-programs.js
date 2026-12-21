@@ -46,7 +46,8 @@ export function readinessPanel({ h, bridge, onChange = () => {} }) {
     const [heading, tone, detail] = readinessText(readiness);
     el.className = `op-readiness ${tone}`;
     el.replaceChildren(
-      h('div', {}, h('strong', { role: 'status' }, heading), h('p', { class: 'faint' }, detail), report && !report.ok ? h('p', { class: 'program-error', role: 'alert' }, preflightText(report)) : '', note ? h('p', { class: 'program-error', role: 'alert' }, note) : ''),
+      h('div', {}, h('strong', { role: 'status' }, heading), h('p', { class: 'faint' }, detail),
+        h('p', { class: 'faint', 'data-testid': 'readiness-limit' }, 'Xác nhận này do Desktop giữ; máy chủ không biết trạng thái torque hay USB. Trước mỗi lượt robot thật, Desktop đọc lại torque và tư thế.'), report && !report.ok ? h('p', { class: 'program-error', role: 'alert' }, preflightText(report)) : '', note ? h('p', { class: 'program-error', role: 'alert' }, note) : ''),
       h('div', { class: 'op-readiness-actions' },
         h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; draw(); } }), ' Tay robot đang được đỡ cơ học; tôi đã xử lý nguyên nhân nếu lượt trước lỗi'),
         h('button', { class: readiness?.state === 'ready' ? 'ghost' : 'primary', disabled: busy || !supported, onclick: check }, busy ? 'Đang kiểm tra…' : readiness?.state === 'ready' ? 'Kiểm tra lại torque' : 'Kiểm tra station và torque')));

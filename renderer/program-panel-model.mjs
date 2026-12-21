@@ -162,7 +162,8 @@ export function rerunBlocker(run, { running, commissioned, readiness } = {}) {
 export function actionError(error) {
   const code = String(error?.message || error || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
   const text = { readiness_required: 'Station chưa sẵn sàng. Kiểm tra torque lại.', readiness_connection_lost: 'Không xác minh được Lab Session (mất kết nối).', readiness_session_required: 'Không có đúng một Lab Session đang mở cho robot này.',
-    readiness_robot_not_found: 'Không thấy follower đã đăng ký trên USB.', preflight_failed: 'Kiểm tra tư thế tự động không đạt. Kiểm tra lại torque để xem khớp nào.', program_already_running: 'Đang có một chương trình chạy.', support_not_confirmed: 'Cần xác nhận tay robot đang được đỡ.' }[code];
+    readiness_robot_not_found: 'Không thấy follower đã đăng ký trên USB.', preflight_failed: 'Kiểm tra tư thế tự động không đạt. Kiểm tra lại torque để xem khớp nào.', program_already_running: 'Đang có một chương trình chạy.', support_not_confirmed: 'Cần xác nhận tay robot đang được đỡ.',
+    torque_unexpected: 'Không chạy: motor đang giữ torque ngoài lượt chạy. Đỡ tay robot rồi kiểm tra lại station.', torque_unreadable: 'Không chạy: không đọc được trạng thái torque của motor. Kiểm tra cáp, nguồn rồi kiểm tra lại station.' }[code];
   return text || RERUN_BLOCKED[Object.keys(RERUN_BLOCKED).find((key) => code.includes(key))] || resultText(code) || code;
 }
 

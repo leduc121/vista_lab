@@ -64,7 +64,8 @@ export function save(storage, config) {
  */
 export function resolve(selection, devices) {
   if (!selection) return { status: 'none', device: null };
-  const byId = selection.deviceId && devices.find((d) => d.deviceId === selection.deviceId);
+  // On Linux the browser derives a device id from the /dev/videoN node: after a replug ANOTHER camera can get that node, so an id only counts while the name and USB id still agree.
+  const byId = selection.deviceId && devices.find((d) => d.deviceId === selection.deviceId && (!d.label || identityOf(parseLabel(d.label)) === identityOf(selection)));
   if (byId) return { status: 'ok', device: byId };
   const same = devices.filter((d) => identityOf(parseLabel(d.label)) === identityOf(selection));
   if (same.length === 1) return { status: 'ok', device: same[0] };

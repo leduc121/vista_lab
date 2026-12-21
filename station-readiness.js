@@ -19,6 +19,8 @@ const REASONS = {
   run_not_completed: 'Lượt chạy trước không hoàn thành. Xử lý nguyên nhân rồi kiểm tra lại.',
   stop_pressed: 'Đã bấm STOP.',
   preflight_failed: 'Kiểm tra tư thế tự động không đạt.',
+  torque_unexpected: 'Motor đang giữ torque ngoài lượt chạy. Đỡ tay robot, tìm nguyên nhân rồi kiểm tra lại.',
+  torque_unreadable: 'Không đọc được trạng thái torque của motor. Kiểm tra cáp và nguồn rồi kiểm tra lại.',
   connection_lost: 'Mất kết nối máy chủ, không xác minh được phiên.',
   motor_owner_changed: 'Tiến trình khác đã giữ motor (teleoperation, calibration hoặc AI).',
 };

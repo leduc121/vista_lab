@@ -53,11 +53,23 @@ const clock = (ms) => new Date(ms).toLocaleTimeString('vi-VN', { hour12: false }
 
 const pool = {};            // role ('head' | 'wrist') -> { deviceId, stream }: open cameras, shared by every method tab and kept across a quick remount
 const POOL_GRACE_MS = 3000;
+const STALE_MS = 2000;          // a camera that delivered no frame for this long is not live
+const FIRST_FRAME_MS = 5000;    // ... and this long to deliver its first one
+const OPEN_TIMEOUT_MS = 8000;
+const STATUS_TIMEOUT_MS = 90_000, MODELS_TIMEOUT_MS = 30_000;
+const lastStatus = new WeakMap();   // bridge -> the last AI status: a return to the page draws at once and refreshes behind it
+
+/** A promise that always settles: a late result is handed to `discard` (to stop a camera that opened after all). */
+const within = (promise, ms, message, discard) => new Promise((resolve, reject) => {
+  let late = false;
+  const timer = setTimeout(() => { late = true; reject(Object.assign(new Error(message), { expected: true })); }, ms);
+  Promise.resolve(promise).then((value) => { clearTimeout(timer); if (late) discard?.(value); else resolve(value); }, (error) => { clearTimeout(timer); if (!late) reject(error); });
+});
 
 export function mountAiTask({ h, bridge, host, onDispose }) {
   clearTimeout(pool.timer);
   let data = null, school = null, alive = true, busy = false, running = false, twin = null, twinLoading = null, player = null, poll = null, streams = {}, videos = {}, canvases = {}, cal = { on: false, points: [], check: null, tray: null, pending: null, saving: false, error: '', note: '', editing: null }, topLabel = '', savedCal = null;
-  let activePhase = '', runStartedAt = 0, firstLoad = true;
+  let activePhase = '', runStartedAt = 0;
   memory.real = false;                       // opening the app never starts in real mode
   let liveRunning = false, liveToken = 0, live = null, liveFps = 0, liveErrors = 0, liveError = '', frameNo = 0, inflight = null;
   const errorBox = h('div', { class: 'err', role: 'alert', 'data-testid': 'ai-error' });
@@ -84,11 +96,13 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const FAKE_CAMERA = /^fake_device/i;   // Chromium's synthetic camera exists only when the test flag is given (e2e)
   let camConfig = cameraConfig.load(localStorage), inputs = [], cameraNotice = {};
   const saveCameras = () => cameraConfig.save(localStorage, camConfig);
+  const stopTracks = (stream) => stream?.getTracks().forEach((t) => t.stop());
+  const listDevices = async () => (await within(navigator.mediaDevices.enumerateDevices(), OPEN_TIMEOUT_MS, 'Không liệt kê được camera.')).filter((d) => d.kind === 'videoinput');
   async function videoInputs() {
-    let list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    let list = await listDevices();
     if (list.some((d) => !d.label)) {            // Chromium hides labels until camera permission exists: one short grant, closed at once
-      (await navigator.mediaDevices.getUserMedia({ video: true, audio: false })).getTracks().forEach((t) => t.stop());
-      list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+      stopTracks(await within(navigator.mediaDevices.getUserMedia({ video: true, audio: false }), OPEN_TIMEOUT_MS, 'Camera không phản hồi.', stopTracks));
+      list = await listDevices();
     }
     return list;
   }
@@ -109,7 +123,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     return ui;
   };
   const exposureUi = { head: exposureRow('head', headSelect), wrist: exposureRow('wrist', wristSelect) };
-  const cameraBar = h('div', { class: 'ai-camera-bar', 'data-testid': 'ai-camera-bar' }, exposureUi.head.row, exposureUi.wrist.row, cameraStatus);
+  const refreshButton = h('button', { type: 'button', class: 'ghost', 'data-testid': 'ai-camera-refresh', title: 'Đọc lại danh sách camera đang cắm', onclick: () => void reopenAfterChange() }, 'Làm mới camera');
+  const reconnectButton = h('button', { type: 'button', class: 'ghost', 'data-testid': 'ai-camera-reconnect', title: 'Đóng rồi mở lại đúng camera đã chọn', onclick: () => void reconnect() }, 'Kết nối lại');
+  const cameraBar = h('div', { class: 'ai-camera-bar', 'data-testid': 'ai-camera-bar' }, exposureUi.head.row, exposureUi.wrist.row, h('div', { class: 'vla-actions' }, refreshButton, reconnectButton), cameraStatus);
   /** The live track of a role, or null when no camera of that role is open. */
   const trackOf = (role) => Object.entries(streams).find(([slot]) => cameraConfig.roleOf(slot) === role)?.[1].getVideoTracks().find((t) => t.readyState === 'live') || null;
   function drawExposure(role) {
@@ -175,6 +191,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     if (role === 'head') camConfig.head = next; else camConfig.wrist = next;
     delete cameraNotice[role];
     exposureUi[role].edited = false;
+    broken.delete(role); retryDelay = 1000;
+    clearResult();                                   // boxes and a plan made from the other camera mean nothing now
     saveCameras(); drawCameraLists();
     if (role === 'head') { topLabel = next ? device.label : ''; drawSetup(); }     // another Head camera needs its own calibration: the setup line says so
     if (!sample()) await openSources();
@@ -334,7 +352,71 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const forgetStreams = () => { streams = {}; videos = {}; canvases = {}; for (const k of Object.keys(frameStats)) delete frameStats[k]; };
   const closePooled = (role) => { pool[role]?.stream.getTracks().forEach((t) => t.stop()); delete pool[role]; };
 
-  let sourceToken = 0;
+  let sourceToken = 0, opening = false;
+  const broken = new Set();        // roles whose chosen camera is connected but gives no picture: reopened with a growing pause
+  let retryAt = 0, retryDelay = 1000;
+  /** The one place the camera badge comes from: what is really open and delivering, never what was asked for. */
+  function drawBadge() {
+    const chosen = sample(), open = Object.keys(videos).length;
+    const [text, tone] = chosen ? ['ẢNH MẪU', ''] : opening ? ['ĐANG MỞ…', ''] : open ? (Object.keys(videos).every(hasFrame) ? ['LIVE', 'live'] : ['ĐANG CHỜ HÌNH…', ''])
+      : ['head', 'wrist'].some(selectionFor) ? ['MẤT HÌNH', 'bad'] : ['KHÔNG CÓ CAMERA', 'bad'];
+    sourceBadge.textContent = text; sourceBadge.className = `ai-chip ${tone}`;
+    reconnectButton.disabled = running || opening || Boolean(chosen);
+    cameras.parentElement?.classList.toggle('offline', !chosen && !opening && !open);
+  }
+  /** Without the browser's frame callback only the track state can be judged. */
+  const hasFrame = (slot) => { const s = frameStats[slot]; return Boolean(s) && (!s.supported || (s.at !== null && performance.now() - s.at <= STALE_MS)); };
+  function captionOf(slot) {
+    const track = streams[slot]?.getVideoTracks()[0], s = frameStats[slot];
+    if (!track) return;
+    const span = s?.times.length > 1 ? (s.times.at(-1) - s.times[0]) / 1000 : 0;
+    const node = cameras.querySelector(`[data-caption="${slot}"]`);
+    if (node) node.textContent = `${SLOT_LABEL[slot] || slot} · ${cameraConfig.describe(cameraConfig.parseLabel(track.label))}${span > 0 && hasFrame(slot) ? ` · ${Math.round((s.times.length - 1) / span)} fps` : ''}`;
+  }
+  const blank = (canvas, text) => { const context = canvas?.getContext('2d'); if (!context) return; context.fillStyle = '#0c1011'; context.fillRect(0, 0, 640, 480); if (text) { context.fillStyle = '#ecf2f1'; context.font = '600 20px sans-serif'; context.fillText(text, 24, 240); } };
+  /** A camera stopped giving pictures: release it, forget everything that came from its frames, and try the SAME camera again. */
+  function loseCameras(lost) {
+    for (const role of [...new Set(lost.map(cameraConfig.roleOf))]) {
+      closePooled(role); broken.add(role);
+      cameraNotice[role] = `${role === 'wrist' ? 'Wrist Camera' : 'Head Camera'}: không còn nhận được hình. Đang thử kết nối lại đúng camera đã chọn.`;
+      for (const slot of Object.keys(videos).filter((s) => cameraConfig.roleOf(s) === role)) {
+        delete videos[slot]; delete streams[slot]; delete frameStats[slot]; delete memory.frames[slot];
+        blank(canvases[slot], 'Mất hình');
+      }
+    }
+    retryAt = performance.now() + retryDelay;
+    clearResult(); syncLive(); drawCameraLists(); drawBadge(); sync();
+  }
+  let capsSeen = '';
+  function watchCameras() {
+    if (!alive || opening || sample()) return;
+    const now = performance.now();
+    if (document.hidden) { for (const s of Object.values(frameStats)) { s.since = now; if (s.at !== null) s.at = now; } return; }      // a hidden window presents no frames
+    const dead = Object.keys(videos).filter((slot) => {
+      const track = streams[slot]?.getVideoTracks()[0], s = frameStats[slot];
+      if (!track || track.readyState !== 'live') return true;
+      if (!s?.supported) return false;
+      return s.at === null ? now - s.since > FIRST_FRAME_MS : now - s.at > STALE_MS;
+    });
+    if (dead.length) { loseCameras(dead); return; }
+    const slotsOpen = Object.keys(videos);
+    if (!broken.size && slotsOpen.length && slotsOpen.every(hasFrame)) retryDelay = 1000;
+    slotsOpen.forEach(captionOf);
+    const caps = JSON.stringify(['head', 'wrist'].map((role) => trackOf(role)?.getCapabilities?.() || null));     // a driver reports its controls some time after the start
+    if (caps !== capsSeen) { capsSeen = caps; drawExposures(); }
+    drawBadge();
+    if (broken.size && now >= retryAt && [...broken].some((role) => cameraConfig.resolve(selectionFor(role), inputs).status === 'ok')) {
+      retryDelay = Math.min(10_000, retryDelay * 2); retryAt = now + retryDelay;
+      void openSources();
+    }
+  }
+  const watchdog = setInterval(watchCameras, 500);
+  async function reconnect() {
+    if (running) return;
+    for (const role of ['head', 'wrist']) { closePooled(role); delete cameraNotice[role]; }
+    broken.clear(); retryDelay = 1000; clearResult();
+    await openSources();
+  }
   /** A camera was plugged, unplugged or lost: reopen only when what is open no longer matches the saved choice (or a saved camera came back). Never picks another camera. */
   async function reopenAfterChange() {
     if (!alive) return;
@@ -353,19 +435,20 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const onDeviceChange = () => { void reopenAfterChange(); };
   navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
   async function openSources() {
-    forgetStreams();
+    stopLive(); forgetStreams();
     const chosen = sample();
     if (chosen && (!prompt.value || data.samples.some((s) => s.prompt === prompt.value))) prompt.value = memory.prompt = chosen.prompt;
     const mine = ++sourceToken;
+    opening = true; drawBadge(); drawExposures();
+    for (const canvas of cameras.querySelectorAll('canvas')) blank(canvas, 'Đang mở camera…');      // the previous camera's last picture does not stay up
     const figures = [];
-    let live = false, failed = false;
     const opened = {};                                           // role -> { stream, track }: two slots with the same role share one camera
     if (!chosen) { await refreshCameraList(); if (!alive || mine !== sourceToken) return; }
     for (const slot of slots()) {
       const role = cameraConfig.roleOf(slot), selection = chosen ? null : selectionFor(role);
       const canvas = h('canvas', { width: '640', height: '480', 'data-testid': `ai-canvas-${slot}`, onclick: (event) => clickImage(slot, event) });
       canvases[slot] = canvas;
-      const caption = h('figcaption', {}, SLOT_LABEL[slot] || slot);
+      const caption = h('figcaption', { 'data-caption': slot }, SLOT_LABEL[slot] || slot);
       const figure = h('figure', {}, canvas, caption);
       figures.push(figure);
       if (chosen) {
@@ -384,10 +467,11 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
           const pooled = pool[role];
           const reusable = pooled && pooled.deviceId === found.device.deviceId && pooled.stream.getVideoTracks().some((t) => t.readyState === 'live');
           if (!reusable) closePooled(role);
-          const stream = reusable ? pooled.stream : await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: found.device.deviceId }, width: 640, height: 480 }, audio: false });
+          const stream = reusable ? pooled.stream : await within(navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: found.device.deviceId }, width: 640, height: 480 }, audio: false }),
+            OPEN_TIMEOUT_MS, 'camera không phản hồi khi mở (đang bận hoặc lỗi USB). Bấm Kết nối lại.', stopTracks);
           if (!alive || mine !== sourceToken) { if (!reusable) stream.getTracks().forEach((t) => t.stop()); return; }
           const track = stream.getVideoTracks()[0];
-          if (!reusable) { pool[role] = { deviceId: found.device.deviceId, stream }; track.addEventListener('ended', () => { if (alive && Object.values(streams).includes(stream)) void reopenAfterChange(); }); }
+          if (!reusable) { pool[role] = { deviceId: found.device.deviceId, stream }; track.addEventListener('ended', () => pool.onLost?.(stream)); }
           cameraNotice[role] = await applyExposure(track, selection);
           if (found.device.deviceId !== selection.deviceId) { const renewed = cameraConfig.selectionOf(found.device); if (role === 'wrist') camConfig.wrist = renewed; else camConfig.head = renewed; saveCameras(); }
           opened[role] = { stream, track, deviceId: found.device.deviceId };
@@ -395,12 +479,13 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         const { stream, track } = opened[role];
         if (role === 'head') topLabel = track.label;
         streams[slot] = stream;
-        const video = h('video', { muted: true, playsinline: true }); video.muted = true; video.srcObject = stream; await video.play(); videos[slot] = video; watchFrames(slot, video);
-        live = true;
+        const video = h('video', { muted: true, playsinline: true }); video.muted = true; video.srcObject = stream; await within(video.play(), OPEN_TIMEOUT_MS, 'camera mở được nhưng không phát hình.'); if (!alive || mine !== sourceToken) return; videos[slot] = video; watchFrames(slot, video);
+        broken.delete(role);
       } catch (error) {
         const text = error?.expected ? error.message : 'không mở được camera (đang bị chương trình khác dùng, hoặc đã rút).';
         cameraNotice[role] = `${roleName}: ${text}`;
-        failed = true; caption.textContent = `${SLOT_LABEL[slot] || slot}: ${text}`;
+        if (selection && cameraConfig.resolve(selection, inputs).status === 'ok' && !(role === 'wrist' && opened.head?.deviceId === cameraConfig.resolve(selection, inputs).device.deviceId)) { broken.add(role); closePooled(role); retryAt = performance.now() + retryDelay; }
+        caption.textContent = `${SLOT_LABEL[slot] || slot}: ${text}`;
       }
     }
     if (mine !== sourceToken) return;
@@ -408,9 +493,10 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     drawCameraLists();
     cameras.replaceChildren(...figures);
     cameras.dataset.count = String(figures.length);
-    sourceBadge.textContent = chosen ? 'ẢNH MẪU' : live ? 'LIVE' : failed ? 'KHÔNG CÓ CAMERA' : '—';
-    sourceBadge.className = `ai-chip ${chosen ? '' : live ? 'live' : 'bad'}`;
-    cameras.parentElement?.classList.toggle('offline', !chosen && !live);   // no picture: the box does not take half the screen
+    opening = false;
+    if (!chosen && !videos.top && slots().includes('top')) clearResult();
+    Object.keys(videos).forEach(captionOf);
+    drawBadge();
     lift(cameraVeil);
     setTimeout(() => { if (alive && mine === sourceToken) drawExposures(); }, 600);     // Chromium fills a track's exposure capabilities a moment after it starts
     syncLive();
@@ -567,8 +653,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
 
   /** Counts the frames a camera really delivers (the video element's own presentedFrames), so a request for frames can say how old the newest one is and how fast the camera runs. */
   function watchFrames(slot, video) {
-    const stats = frameStats[slot] = { n: 0, at: null, times: [], mediaTime: null };
-    if (typeof video.requestVideoFrameCallback !== 'function') return;
+    const stats = frameStats[slot] = { n: 0, at: null, times: [], mediaTime: null, since: performance.now(), supported: typeof video.requestVideoFrameCallback === 'function' };
+    if (!stats.supported) return;
     const tick = (now, meta) => {
       stats.n = meta.presentedFrames; stats.at = now; stats.mediaTime = meta.mediaTime; stats.times.push(now);
       if (stats.times.length > 60) stats.times.shift();
@@ -588,7 +674,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   /** Mounted as soon as the panel opens, behind a veil, so the first Preview does not wait for it. */
   function ensureTwin() {
     if (twin) return Promise.resolve(twin);
-    twinLoading ||= mountTwinViewer(twinHost).then((viewer) => { twin = viewer; lift(twinVeil); return viewer; }, (error) => { twinLoading = null; throw error; });
+    twinLoading ||= within(mountTwinViewer(twinHost), 30_000, 'Digital Twin nạp quá lâu.', (viewer) => viewer?.dispose?.()).then((viewer) => { if (!alive) { viewer.dispose(); return viewer; } twin = viewer; lift(twinVeil); return viewer; },
+      (error) => { twinLoading = null; lift(twinVeil); if (alive) twinNote.textContent = `Không nạp được Digital Twin: ${error.message}`; throw error; });
     return twinLoading;
   }
   const show = (joints, gripper) => twin?.setPose(poseFromReadings(Object.fromEntries(JOINTS.map((n, i) => [n, i === 5 ? gripper : joints[i]]))).radians, { snap: true });
@@ -688,6 +775,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     const chosen = sample();
     if (!chosen && data?.robot?.commissioned) { try { const { pose } = await bridge.aiPose(); robotLine.textContent = `Tư thế hiện tại (torque tắt): ${JOINTS.map((n, i) => `${n} ${pose[i]}`).join(' · ')}`; } catch { /* the plan will say the pose is unknown and nothing real starts */ } }
     const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: heightsSet() ? { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } : { graspHeight: SIM_PRESET.grasp / 1000, placeHeight: SIM_PRESET.place / 1000, preset: true } };
+    if (!chosen && selectionFor('head') && !(videos.top || videos.front) ) throw new Error('Camera chưa có hình. Bấm Kết nối lại hoặc chọn camera khác.');
+    if (!chosen && Object.keys(videos).some((slot) => !hasFrame(slot))) throw new Error('Camera chưa gửi ảnh mới. Chờ hình chạy lại rồi thử lại.');
     if (chosen) request.sample = chosen.id;
     else { request.images = grab(); request.imageSource = 'camera'; memory.frames = { ...request.images }; }
     memory.result = await bridge.aiPlan(request);
@@ -991,28 +1080,38 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     drawLists(); drawModel(); void openSources();
   }
 
-  async function refresh() {
+  const canvasesMatch = () => slots().join() === Object.keys(canvases).join();
+  function drawStatus() {
+    const rt = data.runtime;
+    runtimeLine.textContent = rt.ready ? `Môi trường AI sẵn sàng: LeRobot ${rt.lerobot} · torch ${rt.torch} · ${rt.gpu || 'CPU'} · mỗi lần chỉ nạp một model.` : aiErrorText(new Error('vla_runtime_missing'));
+    runtimeDot.className = `ai-dot ${rt.ready ? 'ok' : 'bad'}`;
+    robotLine.textContent = data.robot?.commissioned ? 'Robot của trạm đã thiết lập. Tư thế được đọc tự động trước mỗi lần chạy.' : 'Trạm chưa thiết lập robot: chỉ mô phỏng.';
+    drawMethods(); drawLists(); drawSetup(); prompt.value = memory.prompt;
+    syncLive(); sync();
+  }
+  /** The AI environment (Python, torch) and the school's model list load beside the camera and the Twin; neither waits for them. */
+  async function refresh(initial = null) {
     try {
-      data = await bridge.aiStatus();
-      school = await bridge.aiModels().catch((e) => ({ models: [], error: aiErrorText(e) }));
+      const models = within(bridge.aiModels(), MODELS_TIMEOUT_MS, 'Đồng bộ model quá thời gian chờ.').catch((e) => ({ models: [], error: aiErrorText(e) }));
+      data = await within(bridge.aiStatus(), STATUS_TIMEOUT_MS, 'Kiểm tra môi trường AI quá thời gian chờ. Bấm Refresh models để thử lại.');
       if (!alive) return;
-      const rt = data.runtime;
-      runtimeLine.textContent = rt.ready ? `Môi trường AI sẵn sàng: LeRobot ${rt.lerobot} · torch ${rt.torch} · ${rt.gpu || 'CPU'} · mỗi lần chỉ nạp một model.` : aiErrorText(new Error('vla_runtime_missing'));
-      runtimeDot.className = `ai-dot ${rt.ready ? 'ok' : 'bad'}`;
-      robotLine.textContent = data.robot?.commissioned ? 'Robot của trạm đã thiết lập. Tư thế được đọc tự động trước mỗi lần chạy.' : 'Trạm chưa thiết lập robot: chỉ mô phỏng.';
-      drawMethods(); drawLists(); drawSetup(); prompt.value = memory.prompt;
+      lastStatus.set(bridge, data);
+      drawStatus();
+      school = await models;
+      if (!alive) return;
+      drawLists(); drawModel();
       const running_ = school.models?.find((m) => m.repo === school.downloading);
       if (running_) { drawDownload(running_); followDownload(running_); }        // a download started before the panel was reopened
-      await openSources();
-      drawResult(); await paint();
-      if (firstLoad) { firstLoad = false; void ensureTwin().catch(() => lift(twinVeil)); }
-    } catch (error) { if (alive) { runtimeLine.textContent = 'Không kiểm tra được môi trường AI.'; runtimeDot.className = 'ai-dot bad'; lift(cameraVeil); lift(twinVeil); fail(error); } }
+      await initial;
+      if (!initial || sample() || !canvasesMatch()) await openSources();
+      syncLive(); drawResult(); await paint();
+    } catch (error) { if (alive) { runtimeLine.textContent = 'Không kiểm tra được môi trường AI.'; runtimeDot.className = 'ai-dot bad'; lift(cameraVeil); fail(error); } }
     sync();
   }
 
   const stopProgress = bridge.onAiProgress?.((p) => { progress.textContent = p.stage; });
   const stopNeed = bridge.onAiRolloutNeed?.((seq) => { if (alive) { const meta = frameMeta(); void Promise.resolve(bridge.aiRolloutFrames(seq, grab(), meta)).catch(() => {}); } });      // fresh frames for the next block of actions
-  onDispose?.(() => { alive = false; stopLive(); pool.timer = setTimeout(() => { for (const role of ['head', 'wrist']) closePooled(role); }, POOL_GRACE_MS); document.removeEventListener('visibilitychange', onVisibility); navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange); clearInterval(painter); clearInterval(player); clearInterval(poll); clearInterval(downloadTicker); forgetStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); if (typeof stopNeed === 'function') stopNeed(); });
+  onDispose?.(() => { alive = false; stopLive(); pool.timer = setTimeout(() => { for (const role of ['head', 'wrist']) closePooled(role); }, POOL_GRACE_MS); document.removeEventListener('visibilitychange', onVisibility); navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange); clearInterval(painter); clearInterval(watchdog); pool.onLost = null; clearInterval(player); clearInterval(poll); clearInterval(downloadTicker); forgetStreams(); twin?.dispose(); if (typeof stopProgress === 'function') stopProgress(); if (typeof stopNeed === 'function') stopNeed(); });
 
   const advancedBox = h('details', { class: 'ai-advanced', 'data-testid': 'ai-advanced' },
     h('summary', {}, 'Cài đặt nâng cao: bộ phát hiện, thời gian chạy, kế hoạch chuyển động'),
@@ -1045,5 +1144,10 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     setupBox, advancedBox, downloadBox);
   sync();
   poll = setInterval(() => { void watchRun(); }, 500);
-  void refresh();
+  pool.onLost = (stream) => { const lost = Object.keys(streams).filter((slot) => streams[slot] === stream); if (alive && lost.length) { loseCameras(lost); void reopenAfterChange(); } };
+  // Picture and Twin first: they do not wait for the AI environment.
+  data = lastStatus.get(bridge) || null;
+  if (data) drawStatus(); else drawMethods();
+  void ensureTwin().catch(() => {});
+  void refresh(memory.source ? null : openSources());
 }

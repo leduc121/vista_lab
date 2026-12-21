@@ -1,6 +1,6 @@
 {
   "name": "vista-lab-station",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "VISTA Lab Station - desktop app to run teacher-assigned physical robot labs",
   "author": "VISTA Education",
   "homepage": "https://github.com/SKYNET-Thesis/se",
@@ -92,7 +92,8 @@
       "lelab-guard/**/*",
       "vla/**/*",
       "edge/checkik_kinematics/**/*",
-      "edge/source_map.py"
+      "edge/source_map.py",
+      "edge/torque_state.py"
     ],
     "files": [
       "main.js",
@@ -126,6 +127,7 @@
       "station-readiness.js",
       "source-map.js",
       "edge/source_map.py",
+      "edge/torque_state.py",
       "pose-store.js",
       "remembered-session.js",
       "operator-auth.js",

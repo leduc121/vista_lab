@@ -846,6 +846,10 @@ app.whenReady().then(() => {
       const session = oneSession(await readLabSession());
       const state = readiness.status(operatorId());
       if (state.state !== 'ready' || state.sessionId !== session.id) throw new Error('readiness_required');
+      // the motors' real torque state, read now and before the preflight (which closes the bus with torque off and would hide it)
+      const torque = await programs.torqueState();
+      if (!torque.ok) { readiness.invalidate('torque_unreadable'); throw new Error('torque_unreadable'); }
+      if (torque.on.length) { readiness.invalidate('torque_unexpected'); throw new Error('torque_unexpected'); }
       const report = await programs.preflight();
       if (!report.ok) { readiness.invalidate('preflight_failed'); throw new Error('preflight_failed'); }
     }
