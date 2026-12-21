@@ -31,13 +31,14 @@ const ROLLOUT_FRAMES_MS = 10_000;     // one fresh camera frame per slot
 const ROLLOUT_STEP_MS = 30_000;       // one observation -> one block of actions
 const ARM_ORDER = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 const MAX_CALIBRATION_POINTS = 5, MIN_POINT_GAP_PX = 20, MIN_POINT_MOVE_DEG = 1.5;
-const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3] };   // metres above the table: only 'a positive number the arm can reach'
+const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3], rimDiameter: [0.02, 0.08], objectTop: [0.01, 0.2], topClearance: [0.01, 0.1], holeMin: [0.01, 0.1] };   // metres above the table: only 'a positive number the arm can reach'
 function cleanSettings(value) {
   const out = {};
   for (const [key, [min, max]] of Object.entries(HEIGHT_LIMITS)) {
     const n = Number(value?.[key]);
     if (value && value[key] !== null && value[key] !== '' && Number.isFinite(n) && n >= min && n <= max) out[key] = Math.round(n * 10000) / 10000;
   }
+  if (value?.rimGrasp === true) out.rimGrasp = true;   // grasp the bulb by its rim; refused by the planner unless the rim is verified
   if (value?.preset === true) out.preset = true;   // heights are the simulation preset, not measured: the plan can be played on the Twin but not run on the robot
   return out;
 }

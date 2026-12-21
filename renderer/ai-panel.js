@@ -233,6 +233,16 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const durationInput = h('input', { type: 'number', min: '5', max: '120', step: '1', value: String(memory.durationS), 'data-testid': 'ai-duration', 'aria-label': 'Thời gian chạy tối đa (giây)',
     onchange: () => { memory.durationS = Number(durationInput.value) > 0 ? Number(durationInput.value) : memory.durationS; persist(); sync(); } });
   const durationLabel = h('label', { 'data-testid': 'ai-duration-label', title: 'Model chạy vòng kín: quan sát → action → quan sát… đến hết thời gian này hoặc bấm STOP. Hết thời gian không có nghĩa là tác vụ đã xong.' }, 'Thời gian chạy tối đa (s)', durationInput);
+  // Rim grasp of the halogen bulb (off unless chosen): the two sizes the camera result is checked against, measured with a ruler.
+  const RIM_KEY = 'vista.ai.rim.v1';
+  const savedRim = (() => { try { return JSON.parse(localStorage.getItem(RIM_KEY) || '{}'); } catch { return {}; } })();
+  const saveRim = () => { try { localStorage.setItem(RIM_KEY, JSON.stringify({ mode: graspMode.value, diameter: rimInput.value, top: topInput.value, clearance: clearInput.value, hole: holeInput.value })); } catch { /* this session only */ } clearResult(); sync(); };
+  const rimNumber = (key, testid, min, max, fallback = '') => h('input', { type: 'number', min: String(min), max: String(max), step: '1', placeholder: 'mm', value: savedRim[key] ?? fallback, 'data-testid': testid, onchange: saveRim });
+  const rimInput = rimNumber('diameter', 'ai-rim-diameter', 20, 80), topInput = rimNumber('top', 'ai-rim-top', 10, 200), clearInput = rimNumber('clearance', 'ai-rim-clearance', 10, 100, '30'), holeInput = rimNumber('hole', 'ai-hole-min', 10, 100);
+  const graspMode = h('select', { 'data-testid': 'ai-grasp-mode', onchange: saveRim }, h('option', { value: 'center' }, 'Tâm khung (như trước)'), h('option', { value: 'rim' }, 'Vành bóng (từ trên xuống)'));
+  graspMode.value = savedRim.mode === 'rim' ? 'rim' : 'center';
+  const rimSettings = () => (memory.method !== 'hybrid' ? {} : { ...(heightMm(holeInput) > 0 ? { holeMin: heightMm(holeInput) / 1000 } : {}),
+    ...(graspMode.value === 'rim' ? { rimGrasp: true, rimDiameter: heightMm(rimInput) / 1000, objectTop: heightMm(topInput) / 1000, topClearance: heightMm(clearInput) / 1000 } : {}) });
   const durationOk = () => Number.isFinite(Number(durationInput.value)) && Number(durationInput.value) > 0 && Number(durationInput.value) <= 120;
   const setupBox = h('details', { class: 'ai-setup', 'data-testid': 'ai-setup' });
 
@@ -442,13 +452,24 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
       context.fillStyle = color; context.fillRect(x0 - 1, top, width, 24);
       context.fillStyle = '#0c1011'; context.fillText(tag, x0 + 5, top + 17);
     }
+    for (const d of seen) {                                   // the rim the camera can actually trace (dashed: seen, not necessarily used)
+      if (!d.rim) continue;
+      const [cx, cy] = d.rim.center, [major, minor] = d.rim.axes;
+      context.strokeStyle = '#c9f27b'; context.lineWidth = 2; context.setLineDash([4, 3]); context.beginPath(); context.ellipse(cx, cy, major / 2, minor / 2, (d.rim.angle * Math.PI) / 180, 0, Math.PI * 2); context.stroke(); context.setLineDash([]);
+    }
+    if (r?.pick?.jawPixels) {                                 // fixed jaw (filled) and moving jaw (open), and the line they close along
+      const [[fx, fy], [mx, my]] = r.pick.jawPixels;
+      context.strokeStyle = '#c9f27b'; context.fillStyle = '#c9f27b'; context.lineWidth = 3;
+      context.beginPath(); context.moveTo(fx, fy); context.lineTo(mx, my); context.stroke();
+      context.beginPath(); context.arc(fx, fy, 6, 0, Math.PI * 2); context.fill(); context.beginPath(); context.arc(mx, my, 6, 0, Math.PI * 2); context.stroke();
+    }
     if (r?.pick?.centerPixel && r?.pick?.gripPixel) {            // the object (bbox centre) and where the jaw tip is sent after the jaw offset, on the same camera image
       const [ox, oy] = r.pick.centerPixel, [gx, gy] = r.pick.gripPixel;
       context.lineWidth = 3; context.strokeStyle = '#f1b75b'; context.fillStyle = '#f1b75b';
       context.beginPath(); context.moveTo(ox - 16, oy); context.lineTo(ox + 16, oy); context.moveTo(ox, oy - 16); context.lineTo(ox, oy + 16); context.stroke();
       context.strokeStyle = '#ff6b6b'; context.fillStyle = '#ff6b6b'; context.setLineDash([5, 4]); context.beginPath(); context.moveTo(ox, oy); context.lineTo(gx, gy); context.stroke(); context.setLineDash([]);
       context.beginPath(); context.arc(gx, gy, 9, 0, 7); context.stroke(); context.beginPath(); context.arc(gx, gy, 2.5, 0, 7); context.fill();
-      const note = r.pick.method === 'reference' ? `tâm khung (+) · mũi ngàm cố định (○) sau offset ${r.pick.shiftMm} mm · bộ ${r.pick.offsetSet}: phải ${r.pick.offsets.phai_anh_mm}, lên ${r.pick.offsets.len_anh_mm} (repo: ${r.pick.referenceOffsets.phai_anh_mm}, ${r.pick.referenceOffsets.len_anh_mm})${r.pick.posture ? ` · ngàm nghiêng ${r.pick.posture?.jawTiltDeg ?? '?'}° (tải tay máy ${(r.pick.posture?.candidates || []).filter((c) => c.peakLoadNm != null).map((c) => `${c.tiltDeg}°: ${c.peakLoadNm} N·m`).join(', ') || 'không tính'})` : ''}${r.pick.heightsMm ? ` · cao so với bàn: di chuyển ${r.pick.heightsMm.travel}${r.pick.heightSource?.travel === 'default' ? ' (mặc định: cao nhất với tới được)' : ''}, tiếp cận ${r.pick.heightsMm.hover}, gắp ${r.pick.heightsMm.grasp}, nâng ${r.pick.heightsMm.lift}, thả ${r.pick.dropHeightMm} mm` : ''}` : `tâm vật (+) · tâm kẹp (○) cách ${r.pick.shiftMm} mm`;
+      const note = r.pick.method === 'rim' ? `gắp theo vành ${r.pick.rimMeasuredMm} mm (camera thấy ${r.pick.rimMm} mm)${r.pick.holeMm ? ` · ô đặt ${r.pick.holeMm} mm` : ''}` : r.pick.method === 'reference' ? `tâm khung (+) · mũi ngàm cố định (○) sau offset ${r.pick.shiftMm} mm · bộ ${r.pick.offsetSet}: phải ${r.pick.offsets.phai_anh_mm}, lên ${r.pick.offsets.len_anh_mm} (repo: ${r.pick.referenceOffsets.phai_anh_mm}, ${r.pick.referenceOffsets.len_anh_mm})${r.pick.posture ? ` · ngàm nghiêng ${r.pick.posture?.jawTiltDeg ?? '?'}° (tải tay máy ${(r.pick.posture?.candidates || []).filter((c) => c.peakLoadNm != null).map((c) => `${c.tiltDeg}°: ${c.peakLoadNm} N·m`).join(', ') || 'không tính'})` : ''}${r.pick.heightsMm ? ` · cao so với bàn: di chuyển ${r.pick.heightsMm.travel}${r.pick.heightSource?.travel === 'default' ? ' (mặc định: cao nhất với tới được)' : ''}, tiếp cận ${r.pick.heightsMm.hover}, gắp ${r.pick.heightsMm.grasp}, nâng ${r.pick.heightsMm.lift}, thả ${r.pick.dropHeightMm} mm` : ''}` : `tâm vật (+) · tâm kẹp (○) cách ${r.pick.shiftMm} mm`;
       context.font = '600 14px sans-serif'; const w = context.measureText(note).width + 10;
       context.fillStyle = 'rgba(12,16,17,.82)'; context.fillRect(6, 456, w, 20); context.fillStyle = '#ecf2f1'; context.fillText(note, 11, 471);
     }
@@ -687,7 +708,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     clearResult();
     const chosen = sample();
     if (!chosen && data?.robot?.commissioned) { try { const { pose } = await bridge.aiPose(); robotLine.textContent = `Tư thế hiện tại (torque tắt): ${JOINTS.map((n, i) => `${n} ${pose[i]}`).join(' · ')}`; } catch { /* the plan will say the pose is unknown and nothing real starts */ } }
-    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: heightsSet() ? { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } : { graspHeight: SIM_PRESET.grasp / 1000, placeHeight: SIM_PRESET.place / 1000, preset: true } };
+    const request = { method: memory.method, prompt: prompt.value, model: modelSelect.value, detector: detectorSelect.value, settings: { ...rimSettings(), ...(heightsSet() ? { graspHeight: heightMm(graspInput) / 1000, placeHeight: heightMm(placeInput) / 1000 } : { graspHeight: SIM_PRESET.grasp / 1000, placeHeight: SIM_PRESET.place / 1000, preset: true }) } };
     if (chosen) request.sample = chosen.id;
     else { request.images = grab(); request.imageSource = 'camera'; memory.frames = { ...request.images }; }
     memory.result = await bridge.aiPlan(request);
@@ -936,6 +957,9 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
         c?.report?.length ? reportTable(c) : '',
         h('label', {}, 'Cao điểm kẹp so với mặt bàn (mm, đo thật)', graspInput), h('label', {}, 'Cao điểm thả so với mặt bàn (mm, đo thật)', placeInput),
         h('small', { class: 'faint' }, 'Giá đỡ + nửa chiều cao bóng cho điểm kẹp; miệng khay trứng + 10–15 mm cho điểm thả. Lưu một lần; chưa nhập thì chỉ mô phỏng được.'),
+        h('label', {}, 'Điểm gắp bóng halogen', graspMode),
+        h('label', {}, 'Đường kính vành bóng (mm, đo thật)', rimInput), h('label', {}, 'Đỉnh bóng cao hơn mặt bàn khi nằm trong khay (mm)', topInput), h('label', {}, 'Khoảng hở phía trên đỉnh bóng (mm)', clearInput), h('label', {}, 'Ô nhỏ nhất chứa được bóng (mm, bỏ trống = không lọc)', holeInput),
+        h('small', { class: 'faint' }, 'Gắp theo vành: chỉ lập kế hoạch khi thấy rõ vành và đường kính khớp số đã đo. Nghiệm thu bằng vật không dễ vỡ trước.'),
         offsetsEditor(), robotLine, setupNote));
   }
 

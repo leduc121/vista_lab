@@ -84,6 +84,8 @@ def analyse(rgb: np.ndarray, calibration: dict | None = None) -> list[dict]:
     bulbs = [d for d in vision.detect(rgb, 'yolo') if str(d['label']).lower() == 'halogen']
     holes = detect_holes(rgb) if holes_available() else []
     validate(bulbs + holes, rgb.shape, calibration)
+    for bulb in bulbs:
+        bulb['rim'] = vision.fit_rim(rgb, bulb['bbox'])
     # one thing cannot be both: a bulb inside an "empty" hole means one of the two detections is wrong; the more certain one stands
     for bulb in bulbs:
         for hole in holes:

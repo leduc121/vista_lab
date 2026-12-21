@@ -1,3 +1,8 @@
+# VISTA Lab Station 1.5.0
+
+- AI Task, Vision + FK/IK, halogen bulb: a new choice **Vành bóng (từ trên xuống)**, off by default. The rim is traced as an ellipse inside the detector's box; the jaws are placed on both sides of it, the arm travels above the bulb's measured top and descends vertically, and the bulb's centre (not the jaw) is put over the hole. It plans nothing when the rim is not clear or its size does not match the ruler measurement. A real run additionally needs the calibration check point within 7.5 mm. No gripper force, joint limit, tracking guard or collision check changed. ACT and SmolVLA are unchanged.
+- Halogen target hole: optional minimum opening; a hole with no plannable trajectory is passed over for the next free one.
+
 # VISTA Lab Station 1.4.0
 
 - AI Task, Vision + FK/IK: only the Head camera is shown, using the whole Camera Live View (the view-only Wrist picture is gone). ACT keeps Head and Wrist; SmolVLA shows what its model takes. The Head camera is never shown a second time as the Wrist camera.

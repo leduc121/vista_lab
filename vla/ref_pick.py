@@ -210,6 +210,29 @@ def target(cal, pixel, offsets) -> dict:
     return {'selected': selected, 'xy': xy, 'pixel': shifted}
 
 
+# ---- rim grasp: the jaws come down on both sides of the bulb's rim instead of the fixed jaw aiming at the middle of the box -----------------------------------------------
+RIM_DIAMETER_TOL = 0.25       # the measured outline may differ this much from the ruler: the rim stands above the table the homography maps, so it looks a little larger
+
+
+def rim_diameter_mm(matrix, rim) -> float:
+    """The long axis of the rim's ellipse mapped to the table."""
+    a = math.radians(rim['angle'])
+    half = np.array([math.cos(a), math.sin(a)]) * rim['axes'][0] / 2
+    centre = np.array(rim['center'], float)
+    return float(np.linalg.norm(project(matrix, centre + half) - project(matrix, centre - half)) * 1000)
+
+
+def jaw_direction(xy, z, roll) -> np.ndarray:
+    """Unit vector in the table plane from the moving jaw towards the fixed jaw (+x of the tool frame) with the jaws down over `xy` at the calibration's wrist roll."""
+    pan = math.degrees(math.atan2(xy[1], xy[0]))
+    seeds = [np.array([pan, 0.0, 17.0, 69.0, roll]), np.array([-pan, 0.0, 17.0, 69.0, roll]), np.array([-pan, 30.0, -10.0, 60.0, roll])]
+    q, miss = min((_solve(np.array([xy[0], xy[1], z]), seed, roll, DOWN) for seed in seeds), key=lambda r: r[1])
+    if miss > POSITION_TOL_M:
+        raise motion.PlanRefused('IK_FAILED', 'Ngàm không với tới điểm gắp trên vành từ trên xuống. Robot chưa chạy.')
+    x = np.asarray(motion.fk(q).rotation, float)[:2, 0]
+    return x / np.linalg.norm(x)
+
+
 # ---- IK and the sequence ------------------------------------------------------------------------------------------------------------------------------------------------------
 def _solve(goal, previous, roll, want):
     lo, hi = motion.LIMITS_DEG[:, 0], motion.LIMITS_DEG[:, 1]
