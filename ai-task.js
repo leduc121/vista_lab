@@ -31,7 +31,7 @@ const ROLLOUT_FRAMES_MS = 10_000;     // one fresh camera frame per slot
 const ROLLOUT_STEP_MS = 30_000;       // one observation -> one block of actions
 const ARM_ORDER = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
 const MAX_CALIBRATION_POINTS = 5, MIN_POINT_GAP_PX = 20, MIN_POINT_MOVE_DEG = 1.5;
-const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3], rimDiameter: [0.02, 0.08], objectTop: [0.01, 0.2], topClearance: [0.01, 0.1], holeMin: [0.01, 0.1] };   // metres above the table: only 'a positive number the arm can reach'
+const HEIGHT_LIMITS = { graspHeight: [0.001, 0.3], placeHeight: [0.001, 0.3], rimDiameter: [0.02, 0.08], objectTop: [0.01, 0.2], topClearance: [0.01, 0.1], holeMin: [0.01, 0.1], holeHeight: [0.001, 0.2], cameraHeight: [0.2, 1.5] };   // metres above the table: only 'a positive number the arm can reach'
 function cleanSettings(value) {
   const out = {};
   for (const [key, [min, max]] of Object.entries(HEIGHT_LIMITS)) {
@@ -39,6 +39,8 @@ function cleanSettings(value) {
     if (value && value[key] !== null && value[key] !== '' && Number.isFinite(n) && n >= min && n <= max) out[key] = Math.round(n * 10000) / 10000;
   }
   if (value?.rimGrasp === true) out.rimGrasp = true;   // grasp the bulb by its rim; refused by the planner unless the rim is verified
+  if (value?.wallOffset === true) out.wallOffset = true;
+  if (value?.recheck === true) out.recheck = true;
   if (value?.preset === true) out.preset = true;   // heights are the simulation preset, not measured: the plan can be played on the Twin but not run on the robot
   return out;
 }
@@ -266,7 +268,7 @@ class AiTask {
     if (result.trajectory && station) {
       fs.mkdirSync(this.workDir, { recursive: true, mode: 0o700 });
       const file = path.join(this.workDir, 'trajectory.json');
-      fs.writeFileSync(file, JSON.stringify({ waypoints: result.trajectory, tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null }), { mode: 0o600 });
+      fs.writeFileSync(file, JSON.stringify({ waypoints: result.trajectory, ...(input.settings?.recheck && result.pick?.centerPixel ? { recheck: true } : {}), tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null }), { mode: 0o600 });
       try {
         stationCheck = await this._call(station.python, this._execArgs('check', station, ['--trajectory', file]), { input: {}, timeout: TIMEOUT_MS.check, track: true });
       } catch (error) { stationCheck = { ok: false, reason: error.message }; blockers.push(`Kiểm tra giới hạn robot không đạt: ${error.message.split(':').slice(2).join(':') || error.message}`); }
@@ -280,6 +282,7 @@ class AiTask {
     this.plan = result.trajectory ? { id: planId, at: this.now(), blockers, method, prompt, model: result.model?.repo || null, file: stationCheck?.ok ? path.join(this.workDir, 'trajectory.json') : null, robotId: stationCheck?.robotId || null,
       tableZ: result.tableZ ?? null, tablePlane: Array.isArray(result.tablePlane) && result.tablePlane.length === 3 && result.tablePlane.every(Number.isFinite) ? result.tablePlane : null } : null;
     this.log({ event: 'ai_plan', method, model: result.model?.repo || null, refusal: result.refusal?.code || null, pick: result.pick || null, waypoints: result.trajectory?.length || 0, physicalReady: Boolean(this.plan && !blockers.length) });
+    if (this.plan && result.pick?.centerPixel) this.plan.recheck = { expected: result.pick.centerPixel, bbox: result.pick.bbox };
     return { ...result, planId: this.plan ? planId : null, stationCheck, physicalBlockers: blockers };
   }
 
@@ -321,6 +324,7 @@ class AiTask {
         const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
         let m; try { m = JSON.parse(line); } catch { continue; }
         if (m.type === 'telemetry') this.sample = telemetrySample(m, this.now()) || this.sample;
+        else if (m.type === 'recheck') void this._recheck(plan.recheck);
         else if (m.type === 'result') result = m;
         else if (m.type === 'error') result = { state: 'FAILED', code: m.code, detail: m.message };
       }
@@ -331,6 +335,21 @@ class AiTask {
     this.runner.once('close', finish);
     this.log({ event: 'ai_run_started', method: plan.method });
     return this.runStatus();
+  }
+
+  /** The runner waits at the pre-grasp: one fresh Head frame, the detector, then GO or ABORT. Anything that goes wrong is ABORT. */
+  async _recheck(target) {
+    const runner = this.runner;
+    let verdict = { ok: false, reason: 'Không kiểm tra lại được.' };
+    try {
+      let timer;
+      const got = await Promise.race([this.frames(Date.now()), new Promise((_, reject) => { timer = setTimeout(() => reject(fail('NO_CAMERA_FRAMES', 'Không lấy được ảnh camera mới.')), ROLLOUT_FRAMES_MS); })]);
+      clearTimeout(timer);
+      const images = got && got.images ? got.images : got;
+      verdict = await this._worker('recheck', { image: images?.top, ...target });
+    } catch (error) { verdict = { ok: false, reason: error.message }; }
+    this.log({ event: 'ai_pregrasp_recheck', ok: verdict.ok === true, reason: verdict.reason || null, deltaMm: verdict.deltaMm || null, confidence: verdict.confidence ?? null });
+    try { runner?.stdin.write(verdict.ok === true ? 'GO\n' : 'ABORT\n'); } catch { /* the runner ended: its close handler finishes */ }
   }
 
   /**

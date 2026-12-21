@@ -186,6 +186,19 @@ def place_target(task, target, detections, calibration):
     return vision.project(matrix, pixel)[0], {'kind': destination['type'], 'pixel': pixel}
 
 
+MAX_DROP_MM = 20.0      # release height above the grasp height (same kind of tray): more than this and the bulb falls onto the cup
+
+
+def undo_height(calibration, xy, asked, point_height, width, height):
+    """The table homography places a point standing `point_height` above the table too far from the point under the camera. With the camera's height given (and the camera looking
+    straight down, so that the image centre is the point under it) it is pulled back; without it nothing is changed."""
+    camera = float(asked.get('cameraHeight') or 0)
+    if not camera or point_height >= camera:
+        return np.asarray(xy, float)
+    nadir = vision.project(calibration['matrix'], [width / 2, height / 2])[0]
+    return nadir + (np.asarray(xy, float) - nadir) * (camera - point_height) / camera
+
+
 def hole_width_mm(matrix, hole):
     """Width of the free part of an empty cup on the table: the largest circle inside its mask (scene.inner_point)."""
     if not hole.get('slotRadiusPx'):
@@ -260,16 +273,19 @@ def plan_hybrid(request, task, images, state, source, sample):
                 rim_mode = {'rim': rim, 'diameterMm': diameter, 'seenMm': seen, 'top': top}
             aim = ref_pick.target(cal_tip, rim_mode['rim']['center'] if rim_mode else target['center'], offsets)
             if rim_mode:
-                centre = aim['xy']
-                height = asked.get('graspHeight') if offsets['cao_tcp_so_voi_ban_mm'] is None else offsets['cao_tcp_so_voi_ban_mm'] / 1000.0
-                if not height:
+                centre = undo_height(calibration, aim['xy'], asked, top, width, height)      # the rim stands above the table the homography maps
+                grasp_height = asked.get('graspHeight') if offsets['cao_tcp_so_voi_ban_mm'] is None else offsets['cao_tcp_so_voi_ban_mm'] / 1000.0
+                if not grasp_height:
                     raise motion.PlanRefused('RIM_INPUT_MISSING', 'Gắp theo vành cần chiều cao điểm kẹp so với bàn.')
-                outward = ref_pick.jaw_direction(centre, cal_tip['tableZ'] + float(height), motion.calibration_roll(calibration.get('points')))
-                reach = (rim_mode['diameterMm'] / 2 + motion.JAW_CLEARANCE_MM) / 1000.0
-                aim = {**aim, 'xy': centre + outward * reach, 'pixel': ref_pick.unproject(cal_tip['matrix'], centre + outward * reach)}
+                fixed_side = ref_pick.jaw_direction(centre, cal_tip['tableZ'] + float(grasp_height), motion.calibration_roll(calibration.get('points')))
+                # the fixed jaw goes down INSIDE the rim, JAW_CLEARANCE from the wall on the moving jaw's side; the moving jaw comes down outside and pinches the wall
+                reach = (rim_mode['diameterMm'] / 2 - motion.JAW_CLEARANCE_MM) / 1000.0
+                tip_xy = centre - fixed_side * reach
+                aim = {**aim, 'xy': tip_xy, 'pixel': ref_pick.unproject(cal_tip['matrix'], tip_xy)}
                 if not ref_pick.inside(cal_tip['polygon'], aim['pixel']):
                     raise motion.PlanRefused('OUTSIDE_CALIBRATION', 'Ngàm cố định sẽ nằm ngoài vùng đã calibration.')
-                rim_mode['jawPixels'] = [aim['pixel'], ref_pick.unproject(cal_tip['matrix'], centre - outward * reach)]
+                opening = (motion.GRIPPER_FACE_MM + motion.GRIPPER_MM_PER_COUNT * motion.WIDE_COUNTS) / 1000.0
+                rim_mode.update(centreXY=centre, jawPixels=[aim['pixel'], ref_pick.unproject(cal_tip['matrix'], tip_xy - fixed_side * opening)])
         except motion.PlanRefused as error:
             return {**result, 'target': target, 'refusal': {'code': error.code, 'reason': str(error)}}
         reference = {'xy': aim['xy'], 'selected': aim['selected'], 'tableZ': cal_tip['tableZ']}
@@ -287,13 +303,17 @@ def plan_hybrid(request, task, images, state, source, sample):
         if saved:
             request = {**request, 'settings': {**(request.get('settings') or {}), **saved}}
     grip = [0.0, 0.0, 0.0] if halogen else grip_tool_mm(target, calibration['matrix'], profile)
-    if halogen and rim_mode:     # gripped by the rim, the bulb's centre hangs one radius from the fixed jaw towards the moving jaw: that point, not the jaw tip, goes over the hole
-        grip = [float(v) * 1000 for v in ref_pick.FIXED_JAW_TIP_IN_TOOL_M + np.array([-rim_mode['diameterMm'] / 2000.0, 0.0, 0.0])]
+    asked = request.get('settings') or {}
+    bulb_mm = rim_mode['diameterMm'] if halogen and rim_mode else (float(asked.get('rimDiameter') or 0) * 1000 if halogen and asked.get('wallOffset') else 0)
+    if bulb_mm:     # pinched by the wall on the moving jaw's side, the bulb hangs with its centre one radius from the fixed jaw: that point, not the jaw, goes over the hole
+        grip = [float(v) * 1000 for v in ref_pick.FIXED_JAW_TIP_IN_TOOL_M + np.array([bulb_mm / 2000.0, 0.0, 0.0])]
+    if halogen and place_xy is not None and place and place.get('kind') == 'hole' and asked.get('holeHeight'):
+        place_xy = undo_height(calibration, place_xy, asked, float(asked['holeHeight']), width, height)
     place_det = next((d for d in detections if place and place.get('pixel') is not None and (d.get('slot') == place['pixel'] or d.get('center') == place['pixel'])), None)
     vision.annotate(detections, calibration['matrix'], pick=target, place=place_det)       # every detector's output as one record: class, colour, bbox, polygon, pixel, robot x/y, role
     if profile.get('pickImageMm') and not halogen:
         object_xy = image_offset(calibration['matrix'], target['center'], profile['pickImageMm'])
-    if profile.get('dropImageMm') and not (halogen and rim_mode) and place_xy is not None and place and place.get('pixel'):
+    if profile.get('dropImageMm') and not bulb_mm and place_xy is not None and place and place.get('pixel'):
         place_xy = image_offset(calibration['matrix'], place['pixel'], profile['dropImageMm'])
     start, gripper = (state[:5], state[5]) if state else (None, 10.0)
     try:
@@ -306,13 +326,6 @@ def plan_hybrid(request, task, images, state, source, sample):
         for key, value in motion.gripper_settings(None).items():
             if settings.get(key) is None:
                 settings[key] = value
-        if halogen and rim_mode:     # open to the measured rim plus the clearance on each side; a jaw that cannot open that far refuses
-            jaws = motion.gripper_settings(rim_mode['diameterMm'])
-            if jaws:
-                span = motion.GRIPPER_RANGE[1] - motion.GRIPPER_RANGE[0]
-                if motion.GRIPPER_FACE_MM + motion.GRIPPER_MM_PER_COUNT * jaws['gripperWide'] * span / 100 < rim_mode['diameterMm'] + motion.JAW_CLEARANCE_MM:
-                    return {**result, 'target': target, 'refusal': {'code': 'JAW_TOO_NARROW', 'reason': f'Ngàm không mở đủ rộng cho vành {rim_mode["diameterMm"]:.0f} mm.'}}
-                settings['gripperWide'] = jaws['gripperWide']
         if settings.get('roll') is None:
             settings['roll'] = motion.calibration_roll(calibration.get('points'))
         points = motion.pick_place(object_xy, place_xy, start_joints=start, start_gripper=gripper, table_plane=calibration.get('tablePlane'), grip_tool=[v / 1000.0 for v in grip], reference_pick=reference, fold=request.get('fold') if isinstance(request.get('fold'), dict) else None, **settings)
@@ -328,16 +341,26 @@ def plan_hybrid(request, task, images, state, source, sample):
                 'method': 'reference', 'offsetSet': offsets['set'], 'fileHeights': {'grasp': offsets['cao_tcp_so_voi_ban_mm'] is not None, 'place': offsets['cao_tcp_khi_tha_so_voi_ban_mm'] is not None}, 'heightsMm': reference.get('heightsMm'), 'heightSource': reference.get('heightSource'), 'posture': reference.get('posture'), 'dropHeightMm': round(float(settings.get('placeHeight', 0)) * 1000, 1), 'referenceOffsets': ref_pick.REFERENCE_VALUES.get(offsets['set'], ref_pick.REFERENCE_VALUES['gap']), 'selectedMm': [round(float(v) * 1000, 1) for v in aim['selected']], 'tipTargetMm': [round(float(v) * 1000, 1) for v in aim['xy']],
                 'shiftMm': round(float(np.linalg.norm(aim['xy'] - aim['selected'])) * 1000, 1), 'offsets': offsets, 'tableZmm': round(cal_tip['tableZ'] * 1000, 1),
                 'validationMm': None if cal_tip['validationMm'] is None else round(cal_tip['validationMm'], 1), 'imageSize': [width, height]}
+    if halogen:
+        drop_mm = round((float(settings.get('placeHeight', 0)) - float(settings.get('graspHeight', 0))) * 1000, 1)
+        pick.update(confidence=round(float(target.get('confidence', 0)), 2), holeConfidence=None if not place_det else round(float(place_det.get('confidence', 0)), 2),
+                    dropMm=drop_mm, bulbOffsetMm=round(bulb_mm / 2, 1))
+        if place_xy is not None:
+            wrist = motion.tcp_xy_for(place_xy, settings.get('placeHeight', motion.DEFAULTS['placeHeight']), lambda x, y: settings.get('tableZ', 0.0), [v / 1000.0 for v in grip], settings.get('roll'))
+            pick.update(placeTargetMm=[round(float(v) * 1000, 1) for v in place_xy], placeOffsetMm=[round(float(v) * 1000, 1) for v in (wrist - np.asarray(place_xy))])
     if halogen and rim_mode:
         hole_mm = None
         if place_det and place_det.get('slotRadiusPx'):
             hole_mm = hole_width_mm(calibration['matrix'], place_det)
         pick.update(method='rim', rim=rim_mode['rim'], rimMm=round(rim_mode['seenMm'], 1), rimMeasuredMm=round(rim_mode['diameterMm'], 1), holeMm=hole_mm,
-                    jawPixels=[[round(float(v), 1) for v in p] for p in rim_mode['jawPixels']])
+                    jawPixels=[[round(float(v), 1) for v in p] for p in rim_mode['jawPixels']],
+                    centreMm=[round(float(v) * 1000, 1) for v in rim_mode['centreXY']])
         # the jaws have JAW_CLEARANCE_MM of room on each side: a calibration less accurate than that can put a jaw on the glass, so it is shown on the Twin only
         check = calibration.get('checkMm')
         if check is None or check > motion.JAW_CLEARANCE_MM:
             result['rimBlockers'] = [f'Gắp theo vành chỉ chạy thật khi điểm kiểm tra calibration lệch không quá {motion.JAW_CLEARANCE_MM:g} mm (hiện {"chưa có" if check is None else f"{check:g} mm"}).']
+    if halogen and rim_mode and place_xy is not None and pick['dropMm'] > MAX_DROP_MM:
+        result.setdefault('rimBlockers', []).append(f'Độ cao thả cao hơn độ cao kẹp {pick["dropMm"]:g} mm: bóng sẽ rơi và nảy khỏi ô. Đặt độ cao thả cao hơn độ cao kẹp không quá {MAX_DROP_MM:g} mm (cộng chênh lệch độ cao hai khay).')
     return {**result, 'target': target, 'pick': pick, 'place': place, 'objectXY': [round(float(v), 4) for v in object_xy],
             'placeXY': None if place_xy is None else [round(float(v), 4) for v in place_xy], 'gripToolMm': [round(v, 1) for v in grip], 'calibrationRmsMm': calibration.get('rmsMm'), 'tableZ': calibration.get('tableZ', 0.0), 'tablePlane': calibration.get('tablePlane'), 'trajectory': points}
 
@@ -734,6 +757,31 @@ def detect_stream():
     return 0
 
 
+RECHECK_LIMIT_MM = 7.5      # motion.JAW_CLEARANCE_MM: the room the jaws have around the wall
+
+
+def recheck(request):
+    """At the pre-grasp: is the bulb still seen where the plan was made for it? Hidden, unsure or moved means no: nothing is guessed."""
+    calibration = load_calibration()
+    expected, box = request.get('expected'), request.get('bbox')
+    if not calibration or not expected or not box:
+        return {'ok': False, 'reason': 'Thiếu calibration hoặc mục tiêu đã lập kế hoạch.'}
+    rgb = decode(request.get('image'))
+    bulbs = [d for d in scene.analyse(rgb, calibration) if d.get('kind') != 'hole']
+    if not bulbs:
+        return {'ok': False, 'reason': 'Không thấy bóng ở pre-grasp (bị tay máy che hoặc đã mất).'}
+    seen = min(bulbs, key=lambda d: math.dist(d['center'], expected))
+    before, after = vision.project(calibration['matrix'], [expected, seen['center']])
+    delta = [round(float(v) * 1000, 1) for v in (after - before)]
+    sizes = [(seen['bbox'][i + 2] - seen['bbox'][i]) / max(1.0, box[i + 2] - box[i]) for i in (0, 1)]
+    reason = None
+    if min(sizes) < 0.8 or max(sizes) > 1.25:
+        reason = 'Khung bóng đổi kích thước nhiều (có thể bị che một phần).'
+    elif math.hypot(*delta) > RECHECK_LIMIT_MM:
+        reason = f'Bóng lệch X {delta[0]} mm, Y {delta[1]} mm so với lúc lập kế hoạch.'
+    return {'ok': reason is None, 'reason': reason, 'deltaMm': delta, 'confidence': round(float(seen.get('confidence', 0)), 2)}
+
+
 def main(argv=None):
     command = (argv or sys.argv[1:] or [''])[0]
     os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
@@ -754,6 +802,8 @@ def main(argv=None):
             return emit('result', offsets=ref_pick.read_offsets(HOME / 'grasp-offsets.json'), reference=ref_pick.REFERENCE_VALUES)
         if command == 'offsets-save':
             return emit('result', offsets=ref_pick.write_offsets(HOME / 'grasp-offsets.json', request.get('offsets') or {}), reference=ref_pick.REFERENCE_VALUES)
+        if command == 'recheck':
+            return emit('result', **recheck(request))
         if command == 'verify':
             rgb = decode(request.get('image'))
             return emit('result', **scene.verify(rgb, request.get('place') or {}, load_calibration()))

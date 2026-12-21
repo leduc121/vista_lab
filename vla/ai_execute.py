@@ -432,6 +432,8 @@ SETTLE_TOLERANCE_DEG = 2.5               # the most the arm may still be off whe
 SETTLE_GOAL_DEG = 1.0                    # what the load-sag loop works towards: about 5 mm at the tool, so the gripper acts where the plan says
 SETTLE_MIN_SECONDS = 1.0                 # the loop gets at least this long to pull in before the looser tolerance may be accepted
 SETTLE_SECONDS = 6.0
+GRIP_HELD_PCT = 1.0      # measured minus commanded gripper: 1.8 % was read while the bulb's wall was held, 0.0 % with the jaws free (21/12/2026)
+RECHECK_WAIT_SECONDS = 40.0
 STALL_SECONDS = 1.5          # a joint that has not moved for this long although its command is STALL_COMMAND_DEG away is held by its load (or by something in the way), not lagging
 STALL_MOVE_DEG = 0.4
 STALL_COMMAND_DEG = 6.0
@@ -455,7 +457,7 @@ def gates_of(trajectory):
     return out
 
 
-def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None, gates=()):
+def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sleep=time.sleep, on_sample=None, table_z=None, table_plane=None, gates=(), recheck=None, recheck_at=None, hold_end=None, phases=None):
     """Approach the first waypoint slowly, follow the trajectory, return to where the arm started. STOP or any refusal: torque off where the arm is."""
     from vista_edge import commissioning as C
     from vista_edge import executor as X
@@ -500,6 +502,7 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
         budget = len(actions) * DT + X.transit_seconds(start, actions[0], speed) + X.transit_seconds(actions[-1], start, speed) + 15.0
         began = clock()
 
+        phase_at = lambda index: (phases[index] if phases and index < len(phases) else '?')
         sag = {joint: 0.0 for joint in ARM}       # goal offset per joint, learned while the arm stands still
 
         def goal(action, weight=1.0):
@@ -549,13 +552,14 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
                         key = f'{joint}.pos'
                         values = [m.get(key) for _, m in history if isinstance(m.get(key), (int, float))]
                         if values and max(values) - min(values) < STALL_MOVE_DEG and abs(commanded.get(key, 0.0) - values[-1]) >= STALL_COMMAND_DEG and errors[joint] > tolerance:
-                            return finish('FAILED', 'ARM_STALLED', f'waypoint {index}: {joint} đứng yên ở {values[-1]:.1f}° (kế hoạch {hold[key]:.1f}°) dù lệnh đã lệch {abs(commanded[key] - values[-1]):.1f}° trong {STALL_SECONDS:g} s: servo không đủ lực giữ tư thế này hoặc bị vật cản; robot dừng, không đẩy tiếp.')
+                            return finish('FAILED', 'ARM_STALLED', f'waypoint {index}: {joint} đứng yên ở {values[-1]:.1f}° (kế hoạch {hold[key]:.1f}°) dù lệnh đã lệch {abs(commanded[key] - values[-1]):.1f}° trong {STALL_SECONDS:g} s: servo không đủ lực giữ tư thế này hoặc bị vật cản; robot dừng, không đẩy tiếp. Pha: {phase_at(index)}.')
                 good = good + 1 if errors[worst] <= (goal_tolerance if clock() - began_settling < SETTLE_SECONDS - 1.5 else tolerance) else 0
                 if good >= 3 and (clock() - began_settling >= SETTLE_MIN_SECONDS or errors[worst] <= goal_tolerance):
                     return None
             return finish('FAILED', 'NOT_AT_TARGET', f'waypoint {index}: {worst} chưa tới vị trí ({errors[worst]:.1f}° > {tolerance:g}°); kẹp không đóng/mở')
 
         def follow(sequence, phase, transit):
+            nonlocal budget
             for index, action in enumerate(sequence):
                 if stop.is_set():
                     return finish('STOPPED', 'STOP_REQUESTED')
@@ -565,6 +569,17 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
                     ended = settle(sequence[index - 1] | {'gripper.pos': sequence[index - 1]['gripper.pos']}, index)
                     if ended:
                         return ended
+                if phase == 'program' and recheck and index == recheck_at and index > 0:
+                    waited = clock()
+                    confirmed = recheck()
+                    budget += clock() - waited
+                    if stop.is_set():
+                        return finish('STOPPED', 'STOP_REQUESTED')
+                    if not confirmed:
+                        return abort(sequence[:index], 'TARGET_NOT_CONFIRMED', 'Không xác nhận lại được bóng ở pre-grasp: không hạ xuống, tay máy đã quay về theo đường cũ.')
+                if phase == 'program' and hold_end is not None and index == hold_end and follower.measured:
+                    residual = follower.measured.get('gripper.pos', 0.0) - action['gripper.pos']      # jaws kept apart by something between them; empty jaws reach the command
+                    result.update(gripResidualPct=round(residual, 2), gripHeld=residual >= GRIP_HELD_PCT)
                 follower.send_action(goal(action, min(1.0, (len(sequence) - index) / SAG_FADE_STEPS)) if phase == 'program' else action, dt=DT, transit=transit)
                 result['commands'] += 1
                 if on_sample:
@@ -573,10 +588,22 @@ def run(actions, *, driver, profile, path_check, stop, clock=time.monotonic, sle
             return None
 
         back = {key: start[key] for key in actions[-1]}
+
+        def abort(flown, code, detail):
+            """Nothing has been grasped yet: go back along the part of the checked plan already flown, then home."""
+            for index, action in enumerate(reversed(flown)):
+                if stop.is_set():
+                    return finish('STOPPED', 'STOP_REQUESTED')
+                follower.send_action(goal(action, max(0.0, 1.0 - index / SAG_FADE_STEPS)), dt=DT, transit=False)
+                result['commands'] += 1
+                sleep(DT)
+            return follow(X.transit(flown[0], back, speed), 'return', True) or finish('FAILED', code, detail)
         for sequence, phase, transit in ((X.transit(start, actions[0], speed), 'approach', True), (actions, 'program', False), (X.transit(actions[-1], back, speed), 'return', True)):
             ended = follow(sequence, phase, transit)
             if ended:
                 return ended
+        if result.get('gripHeld') is False:
+            return finish('COMPLETED', 'GRASP_NOT_CONFIRMED', f'Ngàm khép hết sau khi nâng (dư {result["gripResidualPct"]}%): có vẻ không giữ được bóng.')
         return finish('COMPLETED')
     except Rejected as error:
         return finish('FAILED', error.code, error)
@@ -850,6 +877,7 @@ def main(argv=None):
         if not a.confirm_physical:
             raise Rejected('NOT_CONFIRMED', 'a physical run needs --confirm-physical')
         stop = threading.Event()
+        answered, answer = threading.Event(), []
         for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(name, lambda *_: stop.set())
 
@@ -857,6 +885,9 @@ def main(argv=None):
             for line in sys.stdin:
                 if line.strip() == 'STOP':
                     break
+                if line.strip() in ('GO', 'ABORT'):
+                    answer.append(line.strip())
+                    answered.set()
             stop.set()      # a closed pipe means the Desktop is gone
 
         threading.Thread(target=read, daemon=True).start()
@@ -874,13 +905,26 @@ def main(argv=None):
             if len(trace) < 4000 and (not trace or item['t'] - trace[-1]['t'] >= 0.1):     # commanded against encoder feedback, 10 per second, for checking FK afterwards
                 trace.append({'t': round(item['t'], 2), 'phase': item.get('phase'), 'chunk': item.get('chunk'), 'step': item.get('step'), 'sag': item.get('sag'), 'measured': {k: round(v, 2) for k, v in (item.get('measured') or {}).items()}, 'commanded': {k: round(v, 2) for k, v in (item.get('commanded') or {}).items()}})
 
+        phases = [p.get('phase') for p in trajectory['waypoints']]
+
+        def confirm():
+            answered.clear(); answer.clear()
+            write({'type': 'recheck'})
+            answered.wait(RECHECK_WAIT_SECONDS)      # no answer is a no
+            return answer[-1:] == ['GO']
+
+        outcome = {'state': 'FAILED', 'code': 'RUN_ABORTED'}
         try:
-            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=sample, table_z=table_z, table_plane=table_plane, gates=gates_of(trajectory))
+            outcome = run(actions, driver=from_commissioning(profile), profile=profile, path_check=path_check, stop=stop, on_sample=sample, table_z=table_z, table_plane=table_plane, gates=gates_of(trajectory), phases=phases,
+                          recheck=confirm if trajectory.get('recheck') is True and 'descend' in phases else None, recheck_at=phases.index('descend') if 'descend' in phases else None,
+                          hold_end=phases.index('transfer') if 'transfer' in phases else None)
         finally:
             telemetry.close()
             try:
                 keep = Path(a.trajectory).with_name('last-run-trace.json')       # next to the plan, in the app's own data folder
-                keep.write_text(json.dumps({'phases': [p.get('phase') for p in trajectory['waypoints']], 'trace': trace}))
+                keep.write_text(json.dumps({'phases': phases, 'trace': trace}))
+                if outcome.get('state') != 'COMPLETED' or outcome.get('code'):     # the next run must not erase the evidence of this one
+                    Path(a.trajectory).with_name('failed-run.json').write_text(json.dumps({'outcome': outcome, 'waypoints': trajectory['waypoints'], 'trace': trace}))
             except OSError:
                 pass
         return emit('result', **outcome)
