@@ -149,6 +149,48 @@ def detect(rgb: np.ndarray, detector: str = 'color') -> list[dict]:
     return detect_colors(rgb)
 
 
+RIM_MIN_COVERAGE = 0.6      # share of the ellipse's circumference that real edge pixels must lie on
+
+
+def fit_rim(rgb: np.ndarray, bbox) -> dict | None:
+    """The outline of a round object (the bulb's rim) as an ellipse inside its detection box, or None when the edges do not show one clearly. An ellipse much smaller than
+    the box (the reflector, a highlight), off its centre, too flat or seen only along part of its circumference is not taken: no guess is better than a wrong grasp point."""
+    import cv2
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    w, h = x1 - x0, y1 - y0
+    if min(w, h) < 16:
+        return None
+    pad = 0.1 * max(w, h)
+    left, top = max(0, int(x0 - pad)), max(0, int(y0 - pad))
+    roi = rgb[top:min(rgb.shape[0], int(y1 + pad) + 1), left:min(rgb.shape[1], int(x1 + pad) + 1)]
+    grey = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY))
+    edges = cv2.Canny(cv2.GaussianBlur(grey, (5, 5), 0), 40, 120)
+    pixels = np.argwhere(edges > 0)[:, ::-1].astype(np.float32)          # (x, y) in the region
+    best = None
+    for contour in cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)[0]:
+        if len(contour) < 20:
+            continue
+        (cx, cy), (a, b), angle = cv2.fitEllipse(contour)
+        major, minor = max(a, b), min(a, b)
+        if not np.isfinite([cx, cy, a, b]).all() or minor < 0.65 * min(w, h) or major > 1.15 * max(w, h) or minor / major < 0.6:
+            continue
+        if np.hypot(cx + left - (x0 + x1) / 2, cy + top - (y0 + y1) / 2) > 0.15 * max(w, h):
+            continue
+        # how much of this ellipse do the edges of the whole region really trace (a rim is often broken into several arcs)
+        t = np.radians(np.arange(0, 360, 5))
+        r = np.radians(angle)
+        u, v = a / 2 * np.cos(t), b / 2 * np.sin(t)
+        ring = np.c_[cx + u * np.cos(r) - v * np.sin(r), cy + u * np.sin(r) + v * np.cos(r)].astype(np.float32)
+        near = np.linalg.norm(pixels[None, :, :] - ring[:, None, :], axis=2).min(axis=1)
+        coverage = float(np.mean(near <= max(2.0, 0.03 * major)))
+        # among the outlines that are really there, the outer one is the rim
+        if coverage >= RIM_MIN_COVERAGE and (best is None or major > best['axes'][0]):
+            major_angle = angle if a >= b else angle + 90.0
+            best = {'center': [round(cx + left, 1), round(cy + top, 1)], 'axes': [round(float(major), 1), round(float(minor), 1)], 'angle': round(float(major_angle % 180.0), 1),
+                    'coverage': round(coverage, 2)}
+    return best
+
+
 def select(detections: list[dict], target: dict) -> tuple[dict | None, str | None]:
     """The one object the task names. More than one match is ambiguous: refuse, do not pick at random."""
     if target.get('shape') == 'halogen':    # only the YOLO class "halogen" is a halogen bulb; a colour blob never is

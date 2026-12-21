@@ -1,3 +1,16 @@
+# VISTA Lab Station 1.5.1
+
+- Halogen rim grasp now pinches the bulb's wall (fixed jaw inside the rim, moving jaw outside), the way the arm really holds it. **Do not use the 1.5.0 rim mode on the robot: it closed the jaws across the whole bulb.**
+- Placement: the bulb's centre (one radius from the fixed jaw), not the jaw, goes over the hole (always in rim mode; opt-in for the centre-of-box mode). Optional camera height and hole height remove perspective error. A rim-mode run is refused when the release height is more than 20 mm above the grasp height.
+- Optional check at the pre-grasp: the bulb is detected again; hidden or moved means the arm goes back the way it came without descending.
+- After the lift, the jaw read-back says whether something is held (reported, not a stop). A failed run keeps its trajectory and trace in `failed-run.json`; ARM_STALLED names the phase.
+- No change to gripper force, joint limits, tracking guard, STOP or collision checks. ACT, SmolVLA and the detectors are unchanged.
+
+# VISTA Lab Station 1.5.0
+
+- AI Task, Vision + FK/IK, halogen bulb: a new choice **Vành bóng (từ trên xuống)**, off by default. The rim is traced as an ellipse inside the detector's box; the jaws are placed on both sides of it, the arm travels above the bulb's measured top and descends vertically, and the bulb's centre (not the jaw) is put over the hole. It plans nothing when the rim is not clear or its size does not match the ruler measurement. A real run additionally needs the calibration check point within 7.5 mm. No gripper force, joint limit, tracking guard or collision check changed. ACT and SmolVLA are unchanged.
+- Halogen target hole: optional minimum opening; a hole with no plannable trajectory is passed over for the next free one.
+
 # VISTA Lab Station 1.4.0
 
 - AI Task, Vision + FK/IK: only the Head camera is shown, using the whole Camera Live View (the view-only Wrist picture is gone). ACT keeps Head and Wrist; SmolVLA shows what its model takes. The Head camera is never shown a second time as the Wrist camera.

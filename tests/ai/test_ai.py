@@ -680,6 +680,129 @@ class CalibratedGrasp(unittest.TestCase):
         self.assertIsNone(motion.calibration_roll([{'pixel': [1, 1]}]))
 
 
+class RimGrasp(unittest.TestCase):
+    """The bulb's rim from the image: found when its outline is there, never guessed when it is not."""
+
+    def picture(self, axes=None, angle=0, inner=True):
+        import cv2
+        rgb = np.full((480, 640, 3), 40, np.uint8)
+        if axes:
+            cv2.ellipse(rgb, (300, 200), axes, angle, 0, 360, (220, 220, 220), 3)
+        if inner:      # a highlight inside the reflector, far smaller than the rim
+            cv2.circle(rgb, (292, 194), 9, (255, 255, 255), -1)
+        return rgb
+
+    def test_the_outer_ellipse_is_the_rim_and_a_highlight_alone_is_not(self):
+        box = [258, 168, 342, 232]
+        rim = vision.fit_rim(self.picture((40, 30)), box)
+        self.assertAlmostEqual(rim['center'][0], 300, delta=2)
+        self.assertAlmostEqual(rim['center'][1], 200, delta=2)
+        self.assertAlmostEqual(rim['axes'][0], 82, delta=5)
+        self.assertGreaterEqual(rim['coverage'], vision.RIM_MIN_COVERAGE)
+        self.assertIsNone(vision.fit_rim(self.picture(), box))
+        self.assertIsNone(vision.fit_rim(self.picture(inner=False), box))
+
+    def test_the_diameter_on_the_table_comes_from_the_long_axis(self):
+        matrix = np.diag([0.001, 0.001, 1.0])      # 1 px = 1 mm
+        self.assertAlmostEqual(ref_pick.rim_diameter_mm(matrix, {'center': [300, 200], 'axes': [50.0, 30.0], 'angle': 90.0}), 50.0, places=3)
+
+
+class RimPlan(unittest.TestCase):
+    """The whole Vision + FK/IK plan with the rim chosen: jaws on both sides of the rim, above the bulb first, straight down; anything unverified plans nothing."""
+    CENTRE = [225.0, 215.0]
+
+    def run_plan(self, settings, rim=True, check=3.0, holes=None):
+        holes = [self.hole(400.0, 230.0)] if holes is None else holes
+        touches = ReferencePick.TOUCHES
+        matrix = ref_pick.calibration_of(touches)['matrix']
+        bulb = {'label': 'halogen', 'color': None, 'kind': 'block', 'bbox': [203.0, 193.0, 247.0, 237.0], 'center': list(self.CENTRE), 'confidence': 0.9, 'detector': 'yolo',
+                'rim': {'center': list(self.CENTRE), 'axes': self.axes(matrix, 40.0), 'angle': 0.0, 'coverage': 0.9} if rim else None}
+        calibration = {'matrix': matrix.tolist(), 'imageSize': [640, 480], 'points': touches, 'checkMm': check, 'tableZ': ref_pick.calibration_of(touches)['tableZ']}
+        saved = (scene.analyse, ai_worker.load_calibration, ai_worker.HOME)
+        with tempfile.TemporaryDirectory() as tmp:
+            scene.analyse = lambda rgb, cal: [dict(bulb)] + [dict(h) for h in holes]
+            ai_worker.load_calibration, ai_worker.HOME = (lambda: calibration), Path(tmp)
+            motion.set_gripper_range(ReferencePick.RANGE)
+            try:
+                return ai_worker.plan_hybrid({'settings': settings}, language.parse('Pick up the halogen bulb and place it in the egg tray.'),
+                                             {'top': np.zeros((480, 640, 3), np.uint8)}, [*ReferencePick.START, 3.0], {}, None)
+            finally:
+                scene.analyse, ai_worker.load_calibration, ai_worker.HOME = saved
+                motion.set_gripper_range(None)
+
+    def axes(self, matrix, mm):
+        per_px = ref_pick.rim_diameter_mm(matrix, {'center': self.CENTRE, 'axes': [1.0, 1.0], 'angle': 0.0})
+        return [mm / per_px, mm / per_px * 0.7]
+
+    def hole(self, u, v):
+        return {'label': 'empty hole', 'kind': 'hole', 'color': None, 'bbox': [u - 20, v - 20, u + 20, v + 20], 'center': [u, v], 'slot': [u, v], 'slotRadiusPx': 15.0,
+                'polygon': [[u - 20, v - 20], [u + 20, v - 20], [u + 20, v + 20]], 'confidence': 0.8, 'valid': True}
+
+    SETTINGS = {'rimGrasp': True, 'rimDiameter': 0.04, 'objectTop': 0.06, 'topClearance': 0.03, 'graspHeight': 0.05, 'placeHeight': 0.07}
+
+    def test_the_fixed_jaw_goes_inside_the_rim_and_the_bulb_centre_goes_over_the_hole(self):
+        out = self.run_plan(self.SETTINGS, holes=[self.hole(400.0, 230.0)])
+        self.assertNotIn('refusal', out)
+        pick = out['pick']
+        fixed = np.array(pick['tipTargetMm'])
+        self.assertAlmostEqual(float(np.linalg.norm(fixed - pick['centreMm'])), 20 - motion.JAW_CLEARANCE_MM, delta=0.5)      # inside the 20 mm radius
+        self.assertEqual(out['gripToolMm'][0], 21.0)                                                                         # jaw tip 1 mm + radius, towards the fixed jaw
+        points = out['trajectory']
+        table = ref_pick.calibration_of(ReferencePick.TOUCHES)['tableZ']
+        self.assertGreaterEqual(ref_pick.tip([p for p in points if p['phase'] == 'move_above'][-1]['joints'])[2] - table, 0.085)
+        down = np.array([ref_pick.tip(p['joints'])[:2] for p in points if p['phase'] == 'descend'])
+        self.assertLess(float(np.linalg.norm(down - down[-1], axis=1).max()), 0.004)
+        release = motion.fk([p for p in points if p['phase'] == 'lower'][-1]['joints'])
+        bulb = release.position + release.rotation @ (np.array(out['gripToolMm']) / 1000)
+        self.assertLess(float(np.linalg.norm(bulb[:2] - np.array(out['placeXY']))), 0.008)
+        self.assertNotIn('rimBlockers', out)
+        self.assertTrue(self.run_plan({**self.SETTINGS, 'placeHeight': 0.13})['rimBlockers'])
+
+    def test_the_old_centre_grasp_compensates_only_when_asked(self):
+        plain = self.run_plan({'graspHeight': 0.05, 'placeHeight': 0.07, 'rimDiameter': 0.04})
+        fixed = self.run_plan({'graspHeight': 0.05, 'placeHeight': 0.07, 'rimDiameter': 0.04, 'wallOffset': True})
+        self.assertEqual((plain['gripToolMm'][0], fixed['gripToolMm'][0]), (0.0, 21.0))
+        self.assertEqual(plain['pick']['tipTargetMm'], fixed['pick']['tipTargetMm'])      # the grasp itself is the same
+        moved = np.linalg.norm(np.array(plain['pick']['placeOffsetMm']) - np.array(fixed['pick']['placeOffsetMm']))
+        self.assertGreater(moved, 15)
+
+    def test_height_correction_pulls_towards_the_point_under_the_camera_only_with_its_height(self):
+        calibration = {'matrix': np.diag([0.001, 0.001, 1.0]).tolist()}
+        self.assertEqual(ai_worker.undo_height(calibration, [0.5, 0.24], {}, 0.06, 640, 480).tolist(), [0.5, 0.24])
+        np.testing.assert_allclose(ai_worker.undo_height(calibration, [0.5, 0.24], {'cameraHeight': 0.6}, 0.06, 640, 480), [0.482, 0.24])
+
+    def test_at_the_pre_grasp_a_hidden_or_moved_bulb_is_a_no(self):
+        import cv2
+        calibration = {'matrix': np.diag([0.001, 0.001, 1.0]).tolist()}
+        ok, data = cv2.imencode('.jpg', np.zeros((480, 640, 3), np.uint8))
+        request = {'image': 'data:image/jpeg;base64,' + base64.b64encode(data).decode(), 'expected': [300, 200], 'bbox': [280, 180, 320, 220]}
+        saved = (scene.analyse, ai_worker.load_calibration)
+        try:
+            ai_worker.load_calibration = lambda: calibration
+            for seen, expected in (([], False), ([{'center': [303, 200], 'bbox': [283, 180, 323, 220]}], True), ([{'center': [320, 200], 'bbox': [300, 180, 340, 220]}], False),
+                                   ([{'center': [300, 190], 'bbox': [280, 180, 320, 200]}], False)):
+                scene.analyse = lambda rgb, cal, seen=seen: seen
+                self.assertEqual(ai_worker.recheck(request)['ok'], expected, seen)
+        finally:
+            scene.analyse, ai_worker.load_calibration = saved
+
+    def test_nothing_is_planned_from_an_unverified_rim(self):
+        for code, kwargs, settings in (('RIM_NOT_FOUND', {'rim': False}, self.SETTINGS), ('RIM_UNCERTAIN', {}, {**self.SETTINGS, 'rimDiameter': 0.07}),
+                                       ('RIM_INPUT_MISSING', {}, {**self.SETTINGS, 'objectTop': 0})):
+            out = self.run_plan(settings, **kwargs)
+            self.assertEqual(out['refusal']['code'], code)
+            self.assertNotIn('trajectory', out)
+        self.assertTrue(self.run_plan(self.SETTINGS, check=14.4)['rimBlockers'])
+
+    def test_a_hole_too_small_or_out_of_reach_is_passed_over(self):
+        holes = [self.hole(400.0, 230.0), self.hole(420.0, 300.0)]
+        holes[0]['slotRadiusPx'] = 2.0
+        out = self.run_plan({**self.SETTINGS, 'holeMin': 0.015}, holes=holes)
+        self.assertEqual(out['place']['pixel'], [420.0, 300.0])
+        out = self.run_plan(self.SETTINGS, holes=[self.hole(635.0, 5.0), self.hole(400.0, 300.0)])
+        self.assertEqual(out['place']['pixel'], [400.0, 300.0])
+
+
 class ReferencePick(unittest.TestCase):
     """The halogen pick of the reference station: tip TCP, grasp-offsets.json, held roll, vertical descent, its gripper values and sequence; none of the old pick."""
     START = [-4.79, -100.35, 95.65, 80.0, 83.5]
@@ -1049,6 +1172,19 @@ class Execution(unittest.TestCase):
         self.assertEqual(out['state'], 'COMPLETED', out)
         self.assertEqual(driver.disconnects, 1)
         self.assertAlmostEqual(driver.pose['gripper.pos'], 10.0, places=3)
+
+    def test_an_unconfirmed_pre_grasp_never_descends_and_returns_to_the_start_and_a_no_from_the_jaws_is_reported(self):
+        actions = ai_execute.actions_of({'waypoints': motion.pick_place([0.22, 0.04], [0.24, -0.1])})
+        phases = [p['phase'] for p in motion.pick_place([0.22, 0.04], [0.24, -0.1])]
+        at, lower = phases.index('descend'), phases.index('transfer')
+        out, driver = self.run_it(actions, table_z=0.0, recheck=lambda: False, recheck_at=at, phases=phases)
+        self.assertEqual((out['state'], out['code']), ('FAILED', 'TARGET_NOT_CONFIRMED'), out)
+        self.assertNotIn(actions[at + 10], driver.sent)
+        self.assertEqual(driver.disconnects, 1)
+        for joint in ai_execute.ARM:
+            self.assertAlmostEqual(driver.pose[f'{joint}.pos'], 0.0, places=3)
+        out, _ = self.run_it(actions, table_z=0.0, recheck=lambda: True, recheck_at=at, hold_end=lower)
+        self.assertEqual((out['state'], out['code'], out['gripHeld']), ('COMPLETED', 'GRASP_NOT_CONFIRMED', False), out)      # this driver's jaws reach every command: empty
 
     def test_the_gripper_waits_for_the_arm_to_arrive_before_closing_or_opening(self):
         class Lagging(FakeDriver):
