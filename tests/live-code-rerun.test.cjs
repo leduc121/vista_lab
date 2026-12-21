@@ -226,7 +226,7 @@ test('the torque check asks the station python, takes the motor lease and report
   const programs = new ProgramExecution({ python: 'py', agentDir: '.', identity: 'i', commissioning: '/c.json', spawn, arbiter: { acquire: () => held.push('acquire'), release: () => held.push('release') } });
   answer = '{"ok": true, "on": []}\n';
   assert.deepEqual(await programs.torqueState(), { ok: true, on: [] });
-  assert.equal(argv[0], 'py'); assert.match(argv[1], /edge\/torque_state\.py$/); assert.equal(argv[2], '/c.json');
+  assert.equal(argv[0], 'py'); assert.match(argv[1], /edge[\\/]torque_state\.py$/); assert.equal(argv[2], '/c.json');
   answer = '{"ok": true, "on": ["gripper"]}\n';
   assert.deepEqual(await programs.torqueState(), { ok: true, on: ['gripper'] });
   answer = 'Traceback\n';
