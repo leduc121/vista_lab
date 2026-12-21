@@ -24,6 +24,6 @@ test('Start is blocked for an invalid, unexplained, expired, busy or uncommissio
   assert.equal(startBlocker(program, {}), '');
   for (const [item, options] of [[{ ...program, valid: false }, {}], [{ ...program, context: null }, {}], [program, { running: 'x' }],
     [{ ...program, startBefore: new Date(Date.now() - 1000).toISOString() }, {}], [{ ...program, physical: true }, { commissioned: false }]]) assert.notEqual(startBlocker(item, options), '');
-  assert.equal(startBlocker({ ...program, physical: true }, { commissioned: true, posed: true, supported: true }), '');
-  for (const missing of [{ posed: false, supported: true }, { posed: true, supported: false }]) assert.notEqual(startBlocker({ ...program, physical: true }, { commissioned: true, ...missing }), '');
+  assert.equal(startBlocker({ ...program, physical: true }, { commissioned: true, readiness: { state: 'ready' } }), '');
+  for (const missing of [{}, { readiness: { state: 'recheck' } }, { readiness: { state: 'expired' } }]) assert.notEqual(startBlocker({ ...program, physical: true }, { commissioned: true, ...missing }), '');
 });

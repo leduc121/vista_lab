@@ -18,6 +18,7 @@ const RESULT_TEXT = {
   NOT_CLAIMABLE: 'Lệnh này không còn chờ chạy (đã thu hồi, đã chạy hoặc thiết bị khác đã nhận). Bấm Tải lại danh sách.',
   LAB_SESSION_REQUIRED: 'Lab Session của lệnh này đã kết thúc. Nhờ Instructor mở phiên mới và duyệt lại.',
   REVIEW_REVOKED: 'Instructor đã đổi kết quả duyệt chương trình này (yêu cầu sửa hoặc từ chối) nên phê duyệt bị hủy. Robot không chạy.',
+  RERUN_REVOKED: 'Instructor đã thu hồi quyền chạy lại. Robot không chạy.',
   CLAIM_REFUSED: 'Máy chủ từ chối giao chương trình này. Robot không chạy. Bấm Tải lại danh sách để xem trạng thái mới nhất.',
 };
 
@@ -40,11 +41,11 @@ export function sessionRun(execution) {
     at: execution.finishedAt || null, approvedAt: execution.createdAt || null, steps: execution.plan?.steps || null, source: execution.source || null,
     sourceType: sourceOf(execution), programTitle: c.programTitle || null, language: c.language || null,
     studentName: c.studentName || null, studentCode: c.studentCode || null, className: c.classroomName || null, assignmentTitle: c.assignmentTitle || null,
-    robotName: c.robot?.name || null, grade: c.grade || null, ...(execution.started === undefined ? {} : { started: execution.started === true }) };
+    robotName: c.robot?.name || null, grade: c.grade || null, rerunAllowed: execution.rerunAllowed, rerunBlockedReason: execution.rerunBlockedReason, runCount: execution.runCount, lastRunAt: execution.lastRunAt || null, ...(execution.started === undefined ? {} : { started: execution.started === true }) };
 }
 
 /** Codes of an approval that ended before anything ran: expired, withdrawn, or refused when the station asked for it. */
-const NEVER_RAN = new Set(['NOT_STARTED_IN_TIME', 'NOT_APPROVED', 'SUBMISSION_CHANGED', 'SUBMISSION_SUPERSEDED', 'STUDENT_NOT_ACTIVE', 'ROBOT_BUSY', 'NOT_CLAIMABLE', 'LAB_SESSION_REQUIRED', 'REVIEW_REVOKED', 'CLAIM_REFUSED']);
+const NEVER_RAN = new Set(['NOT_STARTED_IN_TIME', 'NOT_APPROVED', 'SUBMISSION_CHANGED', 'SUBMISSION_SUPERSEDED', 'STUDENT_NOT_ACTIVE', 'ROBOT_BUSY', 'NOT_CLAIMABLE', 'LAB_SESSION_REQUIRED', 'REVIEW_REVOKED', 'CLAIM_REFUSED', 'RERUN_REVOKED']);
 /** Which tab a run belongs to. `skipped` = never executed, so it is history but NOT a failed execution. Display only. */
 export function runBucket(run) {
   if (['APPROVED', 'CLAIMED', 'RUNNING'].includes(run.state)) return 'waiting';
@@ -121,16 +122,49 @@ export function programFacts(program) {
 }
 
 /** Why Start is not offered, or '' when it is. */
-export function startBlocker(program, { running, commissioned, posed, supported, now = Date.now() } = {}) {
+export function startBlocker(program, { running, commissioned, readiness, now = Date.now() } = {}) {
   if (program.otherResource) return 'Station đang gắn với Robot Resource khác. Xem Thiết lập robot.';
   if (!program.valid) return 'Kế hoạch không hợp lệ hoặc không khớp dấu vân tay đã duyệt.';
   if (!program.context) return 'Không có thông tin học sinh/bài tập từ server.';
   if (running) return 'Đang có một chương trình chạy.';
   if (program.startBefore && !(Date.parse(program.startBefore) > now)) return 'Phê duyệt đã hết hạn bắt đầu.';
   if (program.physical && !commissioned) return 'Máy này chưa được commissioning cho robot thật.';
-  if (program.physical && !posed) return 'Cần kiểm tra tư thế (torque tắt) đạt trong 60 giây gần nhất.';
-  if (program.physical && !supported) return 'Cần xác nhận tay robot đang được đỡ cơ học.';
+  if (program.physical && readiness?.state !== 'ready') return 'Station chưa sẵn sàng cho Lab Session này. Kiểm tra torque ở khung phía trên.';
   return '';
+}
+
+/** Heading, tone and explanation of the station readiness. */
+export function readinessText(readiness) {
+  if (readiness?.state === 'ready') return ['Đã kiểm tra, sẵn sàng trong session', 'ok', `Kiểm tra lúc ${new Date(readiness.checkedAt).toLocaleTimeString('vi-VN')} · Lab Session hết hạn lúc ${new Date(readiness.expiresAt).toLocaleTimeString('vi-VN')}. Mỗi lần chạy vẫn tự đọc lại tư thế (torque tắt).`];
+  if (readiness?.state === 'expired') return ['Session hết hạn', 'bad', 'Nhờ Instructor mở Lab Session mới, rồi kiểm tra lại.'];
+  if (readiness?.state === 'recheck') return ['Cần kiểm tra lại', 'warn', readiness.text || ''];
+  return ['Station chưa sẵn sàng', 'warn', 'Mở Lab Session, đỡ tay robot, rồi kiểm tra torque một lần cho cả phiên.'];
+}
+
+const RERUN_BLOCKED = {
+  LAB_SESSION_REQUIRED: 'Lab Session của lượt này đã kết thúc.',
+  RERUN_NOT_GRANTED: 'Instructor chưa cho phép chạy lại (bấm “Allow re-runs this Lab Session” trên Web).',
+  ALREADY_APPROVED: 'Đang có một lượt của chương trình này chờ chạy hoặc đang chạy.',
+  NOT_RERUNNABLE: 'Lượt này chưa từng chạy ở station.',
+  RERUN_NOT_AVAILABLE: 'Máy chủ chưa bật chức năng chạy lại.',
+};
+/** Why “run again” is off, or ''. The server's `rerunAllowed` decides; without it (older server) it is never offered. */
+export function rerunBlocker(run, { running, commissioned, readiness } = {}) {
+  if (run.rerunAllowed === undefined) return 'Máy chủ chưa hỗ trợ chạy lại: cần một lượt duyệt mới trên Web.';
+  if (!run.rerunAllowed) return RERUN_BLOCKED[run.rerunBlockedReason] || run.rerunBlockedReason || 'Không được phép chạy lại.';
+  if (running) return 'Đang có một chương trình chạy.';
+  if (run.physical && !commissioned) return 'Máy này chưa được commissioning cho robot thật.';
+  if (run.physical && readiness?.state !== 'ready') return 'Station chưa sẵn sàng. Kiểm tra torque ở khung phía trên.';
+  return '';
+}
+
+/** A failed start or rerun, in words. */
+export function actionError(error) {
+  const code = String(error?.message || error || '').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+  const text = { readiness_required: 'Station chưa sẵn sàng. Kiểm tra torque lại.', readiness_connection_lost: 'Không xác minh được Lab Session (mất kết nối).', readiness_session_required: 'Không có đúng một Lab Session đang mở cho robot này.',
+    readiness_robot_not_found: 'Không thấy follower đã đăng ký trên USB.', preflight_failed: 'Kiểm tra tư thế tự động không đạt. Kiểm tra lại torque để xem khớp nào.', program_already_running: 'Đang có một chương trình chạy.', support_not_confirmed: 'Cần xác nhận tay robot đang được đỡ.',
+    torque_unexpected: 'Không chạy: motor đang giữ torque ngoài lượt chạy. Đỡ tay robot rồi kiểm tra lại station.', torque_unreadable: 'Không chạy: không đọc được trạng thái torque của motor. Kiểm tra cáp, nguồn rồi kiểm tra lại station.' }[code];
+  return text || RERUN_BLOCKED[Object.keys(RERUN_BLOCKED).find((key) => code.includes(key))] || resultText(code) || code;
 }
 
 export function preflightText(report) {

@@ -11,6 +11,8 @@ const { secureStorageAvailable: storageAvailable } = require('./session-security
 const { RememberedSession } = require('./remembered-session');
 const { isTrustedMainFrame, validateTwinWsUrl, validateEvidenceDownloadUrl } = require('./ipc-security');
 const { fromEnvironment: programExecutionFromEnvironment } = require('./program-execution');
+const { StationReadiness, stationFingerprint } = require('./station-readiness');
+const { mapSource } = require('./source-map');
 const { VlaDemo } = require('./vla-demo');
 const { AiTask } = require('./ai-task');
 const { ModelSync } = require('./ai-model-sync');
@@ -637,7 +639,7 @@ app.whenReady().then(() => {
     return timed('restored', { restored: true });
   });
   registerHandle('app:quit', () => app.quit());   // closing is not signing out: a remembered session stays
-  registerHandle('operator:logout', async () => { remembered.clear(); setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
+  registerHandle('operator:logout', async () => { readiness.invalidate('operator_logout'); remembered.clear(); setupApi?.logout(); const st = operatorAuth.logout(); programs?.stop(); try { await robotStation.stop(); } catch { /* best effort */ } detachLeLabView(); return st; });
   registerHandle('operator:status', () => operatorAuth.status());
   registerHandle('operator:models', async () => { await operatorAuth.assertAuthorized(); return operatorAuth.getModelCatalogue(); });
   registerHandle('lelab:start', async (confirmed) => {
@@ -681,7 +683,17 @@ app.whenReady().then(() => {
     commissioningFile: () => { try { const e = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); return e.commissioning || null; } catch { return null; } } });
   const loadPrograms = () => programExecutionFromEnvironment(process.env, { poses, arbiter: robotStation.arbiter, configFile: path.join(app.getPath('userData'), 'execution.json'),
     allows: (robotId) => binding.allows(robotId),
-    log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
+    log: (entry) => { stationLog(entry); if (entry.event === 'program_finished') { if (entry.state !== 'COMPLETED' && entry.program?.physical) readiness.invalidate('run_not_completed'); try { binding.recordRun(programs.status().last); } catch { /* evidence is optional */ } } } });
+  // station readiness: the manual check once per Lab Session; the automatic checks stay per run (station-readiness.js)
+  const readiness = new StationReadiness({ log: stationLog, fingerprint: () => stationFingerprint(path.join(app.getPath('userData'), 'execution.json')) });
+  const operatorId = () => (operatorAuth.isAuthorized() ? operatorAuth.handover()?.email || null : null);
+  const readinessWatch = setInterval(() => {
+    const owner = robotStation.arbiter.owner?.owner ?? robotStation.arbiter.owner;
+    if (owner && owner !== 'NONE' && owner !== 'APPROVED_PROGRAM') readiness.invalidate('motor_owner_changed');
+    if (aiTask?.runStatus().running) readiness.invalidate('motor_owner_changed');
+    readiness.status(operatorId());
+  }, 2000);
+  readinessWatch.unref?.();
   programs = loadPrograms();
   // AI Task: planning in the VLA environment; the robot only through the station agent's safety parts, under the same arbiter (ai-task.js)
   const readExecution = () => { try { return JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'execution.json'), 'utf8')); } catch { return null; } };
@@ -784,7 +796,15 @@ app.whenReady().then(() => {
       return lines.flatMap((line) => { try { const row = JSON.parse(line); if (row.event === 'ai_run_finished') return [{ at: row.at || null, id: null, assignmentTitle: `AI Task (${row.method}): ${row.prompt}`, state: row.state, code: row.code || null, physical: true, durationMs: row.durationMs || null }]; if (row.event !== 'program_finished') return []; const last = row.last || row.result || row; const program = last.program || row.program || {}; return [{ at: row.at || null, id: program.id || last.executionId || null, state: last.state || row.state || 'UNKNOWN', code: last.code || row.code || null, detail: last.detail || row.detail || null, robotId: program.robotId || null, robotName: program.context?.robot?.name || null, steps: Array.isArray(program.steps) ? program.steps : null, submissionId: program.submissionId || null, physical: Boolean(program.physical), stepsDone: last.stepsDone ?? row.stepsDone ?? null, studentCode: program.context?.studentCode || null, className: program.context?.className || program.context?.classroomName || null, versionNumber: program.context?.versionNumber ?? null, grade: program.context?.grade || null, assignmentTitle: program.context?.assignmentTitle || null, sourceType: program.sourceType === 'CODING_STUDIO' ? 'CODING_STUDIO' : 'ASSIGNMENT', programTitle: program.context?.programTitle || null, studentName: program.context?.studentName || null, durationMs: last.durationMs || row.durationMs || null }]; } catch { return []; } }).slice(-100);
     } catch { return []; }
   });
-  registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return binding.labSession(operatorAuth.handover()?.token); });
+  // the last server answer is kept only to find the source of an execution; readiness re-reads it before every run
+  let labCache = null;
+  const readLabSession = async () => {
+    const data = await binding.labSession(operatorAuth.handover()?.token);
+    if (data.available) labCache = data;
+    readiness.observeSessions(data);
+    return data;
+  };
+  registerHandle('program:session', async () => { await operatorAuth.assertAuthorized(); return readLabSession(); });
   registerHandle('program:telemetry', () => (programs ? programs.telemetry() : { running: null, sample: null, ageMs: null }));
   // SEC-1 (F-A): Operator school == pinned Station school == Edge Identity school (asked of the backend) == bound Robot Resource; else nothing is listed, checked or started
   // (called right AFTER the Operator gate, which has just re-verified the Operator against the Education API)
@@ -800,16 +820,91 @@ app.whenReady().then(() => {
     if (!programs) throw new Error('program_execution_disabled');
     return programs.preflight();
   });
-  registerHandle('program:start', async (id, confirmed, supported) => {
+  const oneSession = (data) => {
+    if (!data.available) throw new Error('readiness_connection_lost');
+    if (data.sessions.length !== 1) throw new Error('readiness_session_required');
+    return data.sessions[0];
+  };
+  registerHandle('program:readiness', () => readiness.status(operatorId()));
+  /** The Operator's manual check: confirms the arm is supported, reads the pose with torque off, and binds the result to the open Lab Session. */
+  registerHandle('program:readiness-check', async (supported) => {
     await operatorAuth.assertAuthorized();
     await requireStationConsistent();
     if (!programs) throw new Error('program_execution_disabled');
-    if (confirmed !== true) throw new Error('Cần người vận hành xác nhận rõ ràng trước khi chạy chương trình.');
-    robotStation.disarmHardware();                  // a teleoperation permission never carries over into a program run
-    programs.start(String(id), { supported: supported === true });
-    return programs.status();
+    if (supported !== true) throw new Error('support_not_confirmed');
+    readiness.invalidate('preflight_failed');
+    const session = oneSession(await readLabSession());
+    const report = await programs.preflight();
+    if (!report.ok) return { readiness: readiness.status(operatorId()), report };
+    return { readiness: readiness.establish({ sessionId: session.id, expiresAt: session.expiresAt, operator: operatorId() }), report };
   });
-  registerHandle('program:stop', () => { const ai = aiTask.stop(); return { stopping: (programs ? programs.stop() : false) || ai }; });
+  /** A physical run: readiness still holds for this session, then the automatic pose check runs now (never a cached pass). */
+  const startApproved = async (id) => {
+    const program = programs.listed.get(id);
+    robotStation.disarmHardware();                  // a teleoperation permission never carries over into a program run
+    if (program?.physical) {
+      const session = oneSession(await readLabSession());
+      const state = readiness.status(operatorId());
+      if (state.state !== 'ready' || state.sessionId !== session.id) throw new Error('readiness_required');
+      // the motors' real torque state, read now and before the preflight (which closes the bus with torque off and would hide it)
+      const torque = await programs.torqueState();
+      if (!torque.ok) { readiness.invalidate('torque_unreadable'); throw new Error('torque_unreadable'); }
+      if (torque.on.length) { readiness.invalidate('torque_unexpected'); throw new Error('torque_unexpected'); }
+      const report = await programs.preflight();
+      if (!report.ok) { readiness.invalidate('preflight_failed'); throw new Error('preflight_failed'); }
+    }
+    programs.start(id, { supported: true });         // `supported` was confirmed by the Operator for this session (readiness); fake follower ignores it
+    return programs.status();
+  };
+  let starting = false;                              // a double click or two windows never start twice
+  const exclusively = async (action) => {
+    if (starting) throw new Error('program_already_running');
+    starting = true;
+    try { return await action(); } finally { starting = false; }
+  };
+  const confirmedRun = async (confirmed) => {
+    if (!programs) throw new Error('program_execution_disabled');
+    if (confirmed !== true) throw new Error('Cần người vận hành xác nhận rõ ràng trước khi chạy chương trình.');
+    if (programs.status().running) throw new Error('program_already_running');
+  };
+  registerHandle('program:start', async (id, confirmed) => {
+    await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
+    return exclusively(async () => { await confirmedRun(confirmed); return startApproved(String(id)); });
+  });
+  /** Run an approved program again: the server creates a NEW execution (only if the Instructor allowed it), then it starts like any other. Never retried. */
+  registerHandle('program:rerun', async (id, confirmed) => {
+    await operatorAuth.assertAuthorized();
+    await requireStationConsistent();
+    return exclusively(async () => {
+    await confirmedRun(confirmed);
+    const session = await readLabSession();
+    const previous = [...(session.executions || []), ...(session.history || [])].find((e) => e.id === id);
+    if (!previous) throw new Error('program_not_listed');
+    if (previous.physical && readiness.status(operatorId()).state !== 'ready') throw new Error('readiness_required');
+    const created = await binding.rerun(operatorAuth.handover()?.token, String(id));
+    await programs.list();
+    return startApproved(created.id);
+    });
+  });
+  const sourceMaps = new Map();
+  /** The submitted source of an execution and the line of each command, when it can be proven (source-map.js). Read only. */
+  registerHandle('program:source', async (id) => {
+    await operatorAuth.assertAuthorized();
+    const find = () => [...(labCache?.executions || []), ...(labCache?.history || [])].find((e) => e.id === id);
+    if (!find()) await readLabSession();
+    const execution = find();
+    if (!execution?.source) return { source: null, lines: null, reason: 'no_source' };
+    if (!programs) return { source: execution.source, lines: null, reason: 'program_execution_disabled' };
+    const key = `${execution.planSha256}:${execution.context?.sourceSha256}`;
+    let mapped = sourceMaps.get(key);
+    if (!mapped) {
+      mapped = await mapSource({ python: programs.python, agentDir: programs.agentDir, source: execution.source, steps: execution.plan?.steps, sha256: execution.context?.sourceSha256 || null });
+      if (mapped.ok) sourceMaps.set(key, mapped);
+    }
+    return { source: execution.source, language: execution.context?.language || null, lines: mapped.ok ? mapped.lines : null, reason: mapped.ok ? null : mapped.reason };
+  });
+  registerHandle('program:stop', () => { readiness.invalidate('stop_pressed'); const ai = aiTask.stop(); return { stopping: (programs ? programs.stop() : false) || ai }; });
   registerHandle('simulation:select-model', async () => {
     requireLocalSession();
     const result = await dialog.showOpenDialog(mainWindow, {

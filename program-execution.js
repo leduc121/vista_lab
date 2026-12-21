@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { OWNERS } = require('./lelab-policy');
 
+const TORQUE_SCRIPT = path.join(__dirname, 'edge', 'torque_state.py').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);   // an external Python cannot read inside app.asar
 const PREFLIGHT_VALID_MS = 60000;
 const LIST_TIMEOUT_MS = 90000;    // generous for a paged queue on a slow network; a hung agent must not leave the screen "loading" forever
 const TELEMETRY_SCHEMA = 'vista.so101.telemetry.v1';
@@ -108,6 +109,23 @@ class ProgramExecution {
         this.poses?.save(report.pose, 'preflight');          // read with torque off: where the arm really is
         return done(resolve, report);
       });
+    });
+  }
+
+  /** Physical runs only: which follower motors hold torque right now (read only; edge/torque_state.py). Never cached. */
+  torqueState({ timeoutMs = 15000 } = {}) {
+    if (!this.commissioning) return Promise.reject(new Error('physical_not_commissioned'));
+    if (this.child) return Promise.reject(new Error('program_already_running'));
+    this.arbiter.acquire(OWNERS.APPROVED_PROGRAM, 'torque check');
+    return new Promise((resolve) => {
+      let out = '', done = false, child = null;
+      const finish = (value) => { if (done) return; done = true; clearTimeout(timer); this.arbiter.release(OWNERS.APPROVED_PROGRAM); this.child = null; resolve(value); };
+      const timer = setTimeout(() => { child?.kill?.('SIGKILL'); finish({ ok: false, code: 'TIMEOUT' }); }, timeoutMs);
+      try { child = this.child = this.spawn(this.python, [TORQUE_SCRIPT, this.commissioning], { cwd: this.agentDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG || 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }); }
+      catch { finish({ ok: false, code: 'SPAWN_FAILED' }); return; }
+      child.stdout.on('data', (chunk) => { out = (out + chunk.toString('utf8')).slice(-4000); });
+      child.once('error', () => finish({ ok: false, code: 'SPAWN_FAILED' }));
+      child.once('close', () => { try { const r = JSON.parse(out.trim().split('\n').pop()); finish(r.ok === true && Array.isArray(r.on) ? { ok: true, on: r.on.map(String) } : { ok: false, code: String(r.code || 'UNKNOWN') }); } catch { finish({ ok: false, code: 'NO_ANSWER' }); } });
     });
   }
 

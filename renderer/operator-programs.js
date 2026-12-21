@@ -2,8 +2,9 @@
 // Display and the existing program:* calls only. Gates, approval, motor lease and Stop live in the main process and the Edge executor, unchanged.
 import { loading as loadingView } from './loader.js';
 import { mountTwinViewer, poseFromReadings } from './twin-viewer.js';
-import { SOURCE_LABELS, listProblem, matchesSource, mergeRuns, preflightText, programFacts, resultText, reviewText, runBadge, runBucket, simulationText, sourceOf, startBlocker, titleOf } from './program-panel-model.mjs';
-import { dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
+import { highlightPython } from './python-highlight.mjs';
+import { SOURCE_LABELS, actionError, readinessText, rerunBlocker, listProblem, matchesSource, mergeRuns, preflightText, programFacts, resultText, reviewText, runBadge, runBucket, simulationText, sourceOf, startBlocker, titleOf } from './program-panel-model.mjs';
+import { SOURCE_REASONS, commandMarks, dataSource, executionState, jointRows, lastPoseLabel, progressText, replaySource, stepText, JOINT_LABELS } from './execution-model.mjs';
 
 const TELEMETRY_POLL_MS = 150;
 const SESSION_POLL_MS = 15000;
@@ -31,6 +32,37 @@ export function stopBar({ h, bridge }) {
   };
 }
 
+/** Station readiness for the open Lab Session, with the one manual check. Used on Robot Programs and on Devices & Station. */
+export function readinessPanel({ h, bridge, onChange = () => {} }) {
+  let readiness = null, report = null, supported = false, busy = false, note = '', key = '';
+  const el = h('section', { class: 'op-readiness', 'data-testid': 'station-readiness' });
+  const check = async () => {
+    busy = true; note = ''; draw();
+    try { const result = await bridge.programReadinessCheck(supported); readiness = result.readiness; report = result.report; }
+    catch (error) { report = null; note = actionError(error); }
+    busy = false; supported = false; draw(); onChange(readiness);
+  };
+  function draw() {
+    const [heading, tone, detail] = readinessText(readiness);
+    el.className = `op-readiness ${tone}`;
+    el.replaceChildren(
+      h('div', {}, h('strong', { role: 'status' }, heading), h('p', { class: 'faint' }, detail),
+        h('p', { class: 'faint', 'data-testid': 'readiness-limit' }, 'Xác nhận này do Desktop giữ; máy chủ không biết trạng thái torque hay USB. Trước mỗi lượt robot thật, Desktop đọc lại torque và tư thế.'), report && !report.ok ? h('p', { class: 'program-error', role: 'alert' }, preflightText(report)) : '', note ? h('p', { class: 'program-error', role: 'alert' }, note) : ''),
+      h('div', { class: 'op-readiness-actions' },
+        h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; draw(); } }), ' Tay robot đang được đỡ cơ học; tôi đã xử lý nguyên nhân nếu lượt trước lỗi'),
+        h('button', { class: readiness?.state === 'ready' ? 'ghost' : 'primary', disabled: busy || !supported, onclick: check }, busy ? 'Đang kiểm tra…' : readiness?.state === 'ready' ? 'Kiểm tra lại torque' : 'Kiểm tra station và torque')));
+  }
+  const refresh = async () => {
+    const next = await bridge.programReadiness?.().catch(() => null);
+    if (!next) return;
+    const nextKey = JSON.stringify(next);
+    if (nextKey === key) return;
+    key = nextKey; readiness = next; draw(); onChange(readiness);
+  };
+  draw();
+  return { el, refresh, get value() { return readiness; } };
+}
+
 export function overviewView({ h, bridge, every, sheet, go }) {
   const grid = h('div', { class: 'op-grid' });
   const card = (label, value, detail, tone = '') => h('article', { class: `op-tile ${tone}` }, h('h3', {}, label), h('strong', {}, value), detail ? h('p', {}, detail) : '');
@@ -53,15 +85,16 @@ export function overviewView({ h, bridge, every, sheet, go }) {
 }
 
 export function programsView({ h, bridge, every, onDispose, sheet }) {
-  let state = { enabled: false }, programs = [], note = '', loading = false, preflight = null, preflightAt = 0, supported = false, execution = null, disposed = false, listKey = '';
+  let state = { enabled: false }, programs = [], note = '', loading = false, execution = null, disposed = false, listKey = '', busy = false;
   let statusKnown = false, loadedAt = 0, problem = null;   // "empty" is only ever said after a successful load
-  const posed = () => preflight?.ok === true && Date.now() - preflightAt <= 60000;
   const page = h('div', { class: 'sheet-container op-page approved-programs' });
   sheet.replaceChildren(page);
 
+  const readiness = readinessPanel({ h, bridge, onChange: () => { if (!disposed && !execution) paintPrograms(); } });
+
   const spinner = h('div', { class: 'op-empty', 'data-testid': 'program-state-loading' }, loadingView('Đang tải danh sách…'));
   const load = async () => {
-    loading = true; problem = null; note = ''; renderList();
+    loading = true; problem = null; renderList();
     try { programs = await bridge.programList(); loadedAt = Date.now(); }
     catch (error) { programs = []; loadedAt = 0; problem = listProblem(error); }
     await loadRuns();
@@ -95,15 +128,28 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const question = program.physical
       ? `CHẠY TRÊN ROBOT THẬT?\n\n${what}\n\nTay robot sẽ chuyển động. Bạn đang đứng tại robot, tay robot được đỡ, đã sẵn sàng cắt nguồn. Khi kết thúc hoặc Stop, torque tắt và tay có thể sụp.`
       : `Chạy trên FOLLOWER GIẢ?\n\n${what}`;
-    if (!window.confirm(question)) return;
-    try { state = await bridge.programStart(program.id, true, supported); note = ''; preflight = null; supported = false; dismissed = null; programs = programs.filter((p) => p.id !== program.id); }
-    catch (error) { note = `Không bắt đầu được: ${error.message}`; }
-    draw();
+    if (busy || !window.confirm(question)) return;
+    busy = true;
+    try { state = await bridge.programStart(program.id, true); note = ''; dismissed = null; programs = programs.filter((p) => p.id !== program.id); }
+    catch (error) { note = `Không bắt đầu được: ${actionError(error)}`; }
+    busy = false; await readiness.refresh(); renderList(); draw();
+  };
+
+  const rerun = async (run) => {
+    const what = `${run.studentName || '?'} · ${titleOf(run)} · ${run.robotName || ''}`;
+    const question = run.physical
+      ? `CHẠY LẠI TRÊN ROBOT THẬT?\n\n${what}\n\nMột lượt chạy mới sẽ được tạo và robot chuyển động ngay. Bạn đang đứng tại robot, tay robot được đỡ, đã sẵn sàng cắt nguồn.`
+      : `Chạy lại trên FOLLOWER GIẢ?\n\n${what}`;
+    if (busy || !window.confirm(question)) return;
+    busy = true; note = 'Đang tạo lượt chạy mới…'; renderList();
+    try { state = await bridge.programRerun(run.id, true); note = ''; dismissed = null; }
+    catch (error) { note = `Không chạy lại được: ${actionError(error)}`; }
+    busy = false; await readiness.refresh(); await load(); if (note) renderList(); draw();
   };
 
   const card = (program) => {
     const c = program.context || {};
-    const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, posed: posed(), supported });
+    const blocker = startBlocker(program, { running: state.running, commissioned: state.commissioned, readiness: readiness.value });
     const fact = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
     const coding = sourceOf(program) === 'CODING_STUDIO';
     const gradeText = c.grade && c.grade.score !== null && c.grade.score !== undefined ? `${c.grade.score}${c.grade.released ? ' (đã công bố)' : ' (chưa công bố)'}` : 'Chưa chấm';
@@ -124,18 +170,10 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         ...fact('Hết hạn bắt đầu', when(program.startBefore))),
       h('details', {}, h('summary', {}, `Chi tiết và kế hoạch (${program.steps.length} bước)`),
         h('dl', { class: 'program-facts' }, ...programFacts(program).flatMap(([label, value]) => fact(label, value))),
-        h('ol', { class: 'op-steps' }, ...program.steps.map((s) => h('li', {}, stepText(s))))),
-      program.physical && state.commissioned ? h('div', { class: 'program-physical' },
-        h('button', { class: 'ghost', disabled: Boolean(state.running), onclick: async () => {
-          try { preflight = await bridge.programPreflight(); preflightAt = Date.now(); } catch (error) { preflight = { ok: false, code: error.message }; }
-          renderList();
-        } }, 'Kiểm tra tư thế (torque tắt, chỉ đọc)'),
-        h('div', { role: 'status' }, preflightText(preflight)),
-        h('label', {}, h('input', { type: 'checkbox', checked: supported, onchange: (event) => { supported = event.target.checked; renderList(); } }),
-          ' Tay robot đang được đỡ cơ học (Stop hoặc kết thúc sẽ tắt torque, tay có thể sụp)')) : ''),
+        h('ol', { class: 'op-steps' }, ...program.steps.map((s) => h('li', {}, stepText(s)))))),
       h('div', { class: 'program-card-foot' },
         blocker ? h('div', { class: 'program-error', role: 'alert' }, blocker) : h('span', {}),
-        h('button', { class: program.physical ? 'danger-action' : 'primary', disabled: Boolean(blocker), onclick: () => start(program) }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution')));
+        h('button', { class: program.physical ? 'danger-action' : 'primary', disabled: Boolean(blocker) || busy, onclick: () => start(program) }, program.physical ? 'Start trên ROBOT THẬT' : 'Start Execution')));
   };
 
   // Search and filter act on the list already fetched (the whole approved queue); they never change what the server holds.
@@ -171,7 +209,14 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         run.steps ? h('ol', { class: 'op-steps' }, ...run.steps.map((s) => h('li', {}, stepText(s)))) : h('p', { class: 'faint' }, 'Lượt chạy bằng phiên bản cũ không lưu kế hoạch.'),
         run.source ? [h('h4', {}, 'Mã Python đã nộp'), h('pre', { class: 'program-source' }, run.source)] : '',
         run.detail ? h('pre', {}, run.detail) : '')),
-      h('div', { class: 'program-card-foot' }, bucket === 'waiting' ? h('span', {}) : h('div', { class: 'faint' }, 'Muốn chạy lại: cần một lượt duyệt mới của Instructor trên Web.')));
+      bucket === 'completed' || bucket === 'failed' ? rerunFoot(run) : h('div', { class: 'program-card-foot' }, h('span', {})));
+  };
+  const rerunFoot = (run) => {
+    const blocker = rerunBlocker(run, { running: state.running, commissioned: state.commissioned, readiness: readiness.value });
+    const count = run.runCount ? `Đã chạy ${run.runCount} lần · gần nhất ${when(run.lastRunAt)}` : '';
+    return h('div', { class: 'program-card-foot rerun-foot' },
+      h('div', { class: 'faint' }, count, blocker ? h('div', { 'data-testid': 'rerun-reason' }, blocker) : ''),
+      bridge.programRerun ? h('button', { class: run.physical ? 'danger-action' : 'primary', 'data-testid': 'rerun', disabled: Boolean(blocker) || busy, onclick: () => rerun(run) }, run.physical ? 'Chạy lại trên robot thật' : 'Chạy lại (follower giả)') : '');
   };
   const SERVER_PROBLEM = { server_not_updated: 'Máy chủ chưa có dữ liệu Lab Session (chưa cập nhật)', not_authorized: 'Máy chủ không cho phép đọc Lab Session', edge_identity_rejected: 'Máy chủ không chấp nhận Edge Device', edge_identity_missing: 'Trạm chưa có Edge Device', server_unreachable: 'Không liên lạc được máy chủ' };
   /** Everything that is not waiting to be started here: from the server, or else from this computer's log. */
@@ -199,7 +244,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       if (matches({ sourceType: run.sourceType, context: { ...run, classroomName: run.className } })) inBucket[bucket].push(run);
     }
     // repaint only when something on screen changes, and keep what the Operator had opened
-    const key = JSON.stringify([tab, query, classroomFilter, sourceFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), inBucket, supported, preflight, posed()]);
+    const key = JSON.stringify([tab, query, classroomFilter, sourceFilter, classrooms, loading, problem?.code, statusKnown, state.enabled, state.commissioned, state.running, loadedAt, sessionText(), shown.map((p) => p.id), inBucket, readiness.value, busy]);
     if (key === paintedKey && programHost.childElementCount) return;
     paintedKey = key;
     classroomSelect.replaceChildren(h('option', { value: '' }, 'Tất cả lớp'), ...classrooms.map((c) => h('option', { value: c, selected: c === classroomFilter }, c)));
@@ -255,7 +300,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       title(h, 'Robot Programs', state.enabled ? (state.commissioned ? 'Máy có file commissioning robot thật.' : 'Máy này chỉ chạy follower giả.') : statusKnown ? 'Chạy chương trình đã duyệt chưa được cấu hình trên máy này.' : 'Đang đọc trạng thái trạm…',
         h('button', { class: 'ghost', disabled: loading || !state.enabled, onclick: load }, loading ? 'Đang tải…' : 'Tải lại danh sách')),
       h('div', { class: 'faint', 'aria-live': 'polite' }, note),
-      tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect, sourceSelect), runNote, countLine, programHost);
+      state.commissioned && bridge.programReadiness ? readiness.el : '', tabs, h('div', { class: 'op-toolbar', style: 'display:flex;gap:8px;margin:8px 0;flex-wrap:wrap' }, searchBox, classroomSelect, sourceSelect), runNote, countLine, programHost);
     paintPrograms();
   }
 
@@ -264,7 +309,27 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const badge = h('span', { class: 'op-badge', role: 'status' }), source = h('div', { class: 'twin-source' }), progress = h('div', { class: 'twin-progress', 'aria-live': 'polite' });
     const outside = h('div', { class: 'twin-outside' }), result = h('div', {}), log = h('pre', {}), joints = h('tbody', {});
     const holder = h('div', { class: 'execution-twin', 'aria-label': 'SO-101 Digital Twin' }, 'Đang nạp mô hình SO-101…');
-    const steps = h('ol', { class: 'op-steps' }, ...(program.steps || []).map((s) => h('li', {}, stepText(s))));
+    const code = h('div', { class: 'code-view', 'data-testid': 'student-code', tabindex: '0', 'aria-label': 'Python Code' }), codeNote = h('div', { class: 'faint', 'data-testid': 'code-note' }, 'Đang đọc mã nguồn đã nộp…');
+    let codeLines = [], sourceLines = null, scrolled = -1;
+    /** The running and the failed line of the program, only when each command's line is proven. */
+    const mark = (marks) => {
+      view.marks = marks;
+      const lineOf = (i) => (sourceLines && i !== null ? sourceLines[i] - 1 : -1);
+      const current = lineOf(marks.current), failed = lineOf(marks.failed);
+      codeLines.forEach((row, i) => { row.classList.toggle('current', i === current); row.classList.toggle('failed', i === failed); });
+      const focus = current >= 0 ? current : failed;
+      if (focus >= 0 && focus !== scrolled && codeLines[focus]) { scrolled = focus; code.scrollTop = Math.max(0, codeLines[focus].offsetTop - code.offsetTop - code.clientHeight / 2); }
+    };
+    const loadSource = async () => {
+      const found = await bridge.programSource?.(id).catch(() => null);
+      if (view.closed) return;
+      if (!found?.source) { codeNote.textContent = SOURCE_REASONS[found?.reason] || 'Chưa đọc được mã nguồn đã nộp.'; return; }
+      sourceLines = found.lines;
+      codeLines = found.source.replace(/\n$/, '').split('\n').map((text, i) => { const body = h('code', {}); body.innerHTML = highlightPython(text).slice(0, -1); return h('div', { class: 'code-line', 'data-line': String(i + 1) }, h('span', { class: 'code-number' }, String(i + 1)), body); });
+      code.replaceChildren(...codeLines);
+      codeNote.textContent = `${found.language === 'blockly' ? 'Python sinh từ Blockly đã nộp' : 'Python đã nộp'} · chỉ đọc${found.lines ? '' : ` · KHÔNG đánh dấu dòng: ${SOURCE_REASONS[found.reason] || 'không có ánh xạ dòng đáng tin cậy'}`}`;
+      if (view.marks) mark(view.marks);
+    };
     const stop = h('button', { class: 'danger-action execution-stop', onclick: async () => { await bridge.programStop(); } }, 'STOP');
     const back = h('button', { class: 'ghost', hidden: true, onclick: () => { dismissed = id; closeExecution(); draw(); load(); } }, 'Về danh sách');
     const camera = h('button', { class: 'ghost', onclick: () => view.viewer?.resetCamera() }, 'Đặt lại camera');
@@ -277,7 +342,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         h('section', { class: 'execution-stage' }, h('div', { class: 'execution-stage-bar' }, source, camera), holder, outside),
         h('section', { class: 'execution-side' },
           h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
-          h('h3', {}, 'Chương trình đã duyệt'), steps)),
+          h('h3', { class: 'code-title' }, 'Python Code'), codeNote, code)),
       h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, replayButton, back, stop))));
     mountTwinViewer(holder, undefined, { hideUntilPose: true }).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
       .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
@@ -296,8 +361,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       joints.replaceChildren(...jointRows(t.sample).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
       const running = state.running === id;
       progress.textContent = running ? progressText(t.sample, program.steps) : '';
-      const step = t.sample?.phase === 'program' ? t.sample.step : null;
-      [...steps.children].forEach((li, i) => li.classList.toggle('current', running && i === step));
+      mark(commandMarks({ running, sample: t.sample, last: running ? null : state.last, count: (program.steps || []).length }));
       const shown = t.sample || known;
       if (shown && view.viewer) {
         // The last reading is drawn once more after the run ends; nothing moves the model after that.
@@ -322,7 +386,8 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       joints.replaceChildren(...jointRows({ commanded: frame.commanded, measured: frame.measured }).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
       source.textContent = `${src.label} · ${t.toFixed(1)} / ${src.duration.toFixed(1)} s`; source.className = 'twin-source';
       progress.textContent = progressText({ phase: frame.phase, step: frame.step }, program.steps);
-      [...steps.children].forEach((li, i) => li.classList.toggle('current', frame.phase === 'program' && i === frame.step));
+      // the code marks show live execution, never a replay
+      codeLines.forEach((row) => row.classList.remove('current', 'failed'));
       if (view.viewer) {
         const pose = poseFromReadings(frame.measured || frame.commanded);
         view.viewer.setPose(pose.radians);
@@ -357,6 +422,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     if (bridge.programTelemetry) bridge.programTelemetry().then((last) => { if (last?.sample && state.running !== id || last?.lastPose && !view.telemetry.sample) { view.telemetry = last; view.update(); } }).catch(() => {});
     execution = view;
     view.update();
+    void loadSource();
   }
 
   function closeExecution() {
@@ -380,6 +446,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
 
   const refresh = async () => {
     const next = await bridge.programStatus().catch(() => null);
+    if (!disposed) await readiness.refresh();
     if (disposed) return;
     if (!next) return;       // the station did not answer: keep what is on screen, never invent a state
     const first = !state.enabled && next.enabled;

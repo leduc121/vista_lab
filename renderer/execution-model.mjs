@@ -113,3 +113,22 @@ export function replaySource({ recording, steps, state } = {}) {
   return { kind: 'planned', duration: timeline.duration, at: (t) => plannedAt(timeline, t),
     label: `REPLAY KẾ HOẠCH đã duyệt · không phải dữ liệu đo từ robot (runtime không gửi telemetry)${note}` };
 }
+
+/**
+ * Which command is executing, which are done and which one failed, from what the Edge reported. Never from a clock.
+ * `sample` is the last telemetry of this execution; `last` its result once it ended. Preparation (approach) and the return mark nothing as running.
+ */
+export function commandMarks({ running, sample, last, count }) {
+  const inProgram = sample?.phase === 'program' && Number.isInteger(sample.step) && sample.step >= 0 && sample.step < count;
+  if (running) return { current: inProgram ? sample.step : null, done: inProgram ? sample.step : sample?.phase === 'return' ? count : 0, failed: null };
+  if (last?.state === 'COMPLETED') return { current: null, done: count, failed: null };
+  const done = Number.isInteger(last?.stepsDone) ? Math.min(last.stepsDone, count) : inProgram ? sample.step : 0;
+  return { current: null, done, failed: last && last.state !== 'STOPPED' && inProgram ? sample.step : null };
+}
+
+export const SOURCE_REASONS = {
+  no_source: 'Máy chủ không gửi mã nguồn của lượt này.',
+  source_mismatch: 'Mã nguồn nhận được không khớp SHA-256 của bản đã duyệt.',
+  steps_differ: 'Chạy lại mã nguồn cho ra lệnh khác kế hoạch đã duyệt (ví dụ có yếu tố ngẫu nhiên).',
+  sandbox_unavailable: 'Máy này không chạy được sandbox để đọc dòng lệnh.',
+};

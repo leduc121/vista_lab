@@ -91,7 +91,11 @@ contextBridge.exposeInMainWorld('vista', Object.freeze({
   programHistory: () => ipcRenderer.invoke('program:history'),
   programSession: () => ipcRenderer.invoke('program:session'),
   programList: () => ipcRenderer.invoke('program:list'),
-  programStart: (id, confirmed, supported) => ipcRenderer.invoke('program:start', id, confirmed, supported),
+  programStart: (id, confirmed) => ipcRenderer.invoke('program:start', id, confirmed),
+  programRerun: (id, confirmed) => ipcRenderer.invoke('program:rerun', id, confirmed),
+  programSource: (id) => ipcRenderer.invoke('program:source', id),
+  programReadiness: () => ipcRenderer.invoke('program:readiness'),
+  programReadinessCheck: (supported) => ipcRenderer.invoke('program:readiness-check', supported),
   programPreflight: () => ipcRenderer.invoke('program:preflight'),
   programStop: () => ipcRenderer.invoke('program:stop'),
   // Robot Setup: configuration of this station's Robot Resource binding. No channel moves or opens the robot.

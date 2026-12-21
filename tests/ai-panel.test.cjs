@@ -14,7 +14,7 @@ async function load() {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {}, media = null, models = [], schoolModels = [], samples = [] } = {}) {
+async function mount({ calibration = null, commissioned = true, plan = { planId: 'plan-1', trajectory: [{ t: 0, joints: [0, 0, 0, 0, 0], gripper: 10, phase: 'start' }], physicalBlockers: [], detections: [] }, pointDelay = 30, pointFails = false, storage = {}, media = null, models = [], schoolModels = [], samples = [], bridgeOverrides = {} } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="host"></div></body>', { pretendToBeVisual: true, url: 'http://localhost/' });
   const { window } = dom;
   for (const [k, v] of Object.entries(storage)) window.localStorage.setItem(k, v);
@@ -35,6 +35,7 @@ async function mount({ calibration = null, commissioned = true, plan = { planId:
     aiOffsetsGet: async () => ({ offsets: structuredClone(stored), reference: { gap: { cao_tcp_so_voi_ban_mm: 50 } } }),
     aiOffsetsSave: async (data) => { (calls.offsets ||= []).push(structuredClone(data)); stored = structuredClone(data); return { offsets: stored }; },
     aiPlan: async () => { calls.plan += 1; await wait(20); return plan; }, aiStart: async (id, s) => { calls.start.push([id, s]); return {}; }, aiStop: async () => ({}), aiCancel: async () => ({}),
+    ...bridgeOverrides,
   };
   const { h } = (() => { const document = window.document, Node = window.Node;
     return { h(tag, attrs = {}, ...kids) { const el = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (k.startsWith('on')) el.addEventListener(k.slice(2), v); else if (v === true) el.setAttribute(k, ''); else if (v !== false && v != null) el.setAttribute(k, v); }
@@ -432,5 +433,60 @@ test('ACT / SmolVLA have a time budget (not shown for the hybrid pipeline), the 
   assert.equal(ui.calls.frames.length, 1);
   assert.equal(ui.calls.frames[0][0], 7);                                       // the answer carries the request's own number
   assert.ok(Object.keys(ui.calls.frames[0][1]).length >= 1);
+  ui.dispose();
+});
+
+// ---- cameras that give no picture, a reused device id, and what loads first --------------------------------------------------------------------------------------------
+const saved = (deviceId, name, vidpid) => ({ 'vista.camera.v2': JSON.stringify({ head: { deviceId, name, vidpid }, wrist: null, exposure: {} }) });
+const badge = (ui) => ui.host.querySelector('.ai-pane .ai-chip').textContent;
+
+test('cameras: a device id now held by another camera (a /dev/video node reused after replug) is not opened; the chosen camera is found by name and USB id', async () => {
+  const media = fakeMedia([{ deviceId: 'node0', label: 'HD User Facing (04f2:b72b)' }, { deviceId: 'node2', label: 'USB Composite Device (5258:4a55)' }]);
+  const ui = await mount({ media, storage: saved('node0', 'USB Composite Device', '5258:4a55') });
+  assert.deepEqual(media.opened, ['node2']);
+  assert.equal(badge(ui), 'LIVE');
+  ui.dispose();
+  const gone = fakeMedia([{ deviceId: 'node0', label: 'HD User Facing (04f2:b72b)' }]);
+  const without = await mount({ media: gone, storage: saved('node0', 'USB Composite Device', '5258:4a55') });
+  assert.deepEqual(gone.opened, [], 'the laptop webcam is never used instead');
+  assert.equal(badge(without), 'MẤT HÌNH');
+  without.dispose();
+});
+
+test('cameras: a camera whose track stops delivering is not LIVE, its picture and plan are dropped, and the SAME camera is reopened', async () => {
+  const media = fakeMedia(CAMS), tracks = [];
+  const open = media.getUserMedia;
+  media.getUserMedia = async (c) => { const stream = await open(c); if (c.video !== true) tracks.push(stream.getVideoTracks()[0]); return stream; };
+  const ui = await mount({ media, storage: saved('b2', 'Beta Cam', '3333:4444') });
+  assert.equal(badge(ui), 'LIVE');
+  tracks[0].readyState = 'ended';                       // the device died without a devicechange
+  await wait(700);
+  assert.match(ui.$('ai-camera-status').textContent, /không còn nhận được hình/);
+  assert.notEqual(badge(ui), 'LIVE');
+  await wait(1500);
+  assert.equal(badge(ui), 'LIVE');
+  assert.deepEqual(media.opened, ['b2', 'b2']);
+  ui.dispose();
+});
+
+test('cameras: Reconnect closes and reopens the chosen camera only; Refresh reopens nothing that is fine', async () => {
+  const media = fakeMedia(CAMS);
+  const ui = await mount({ media, storage: saved('b2', 'Beta Cam', '3333:4444') });
+  click(ui.window, ui.$('ai-camera-refresh')); await wait(300);
+  assert.deepEqual(media.opened, ['b2']);
+  click(ui.window, ui.$('ai-camera-reconnect')); await wait(300);
+  assert.deepEqual(media.opened, ['b2', 'b2']);
+  assert.equal(badge(ui), 'LIVE');
+  ui.dispose();
+});
+
+test('loading: the camera picture does not wait for the AI environment or the school model list', async () => {
+  const media = fakeMedia(CAMS);
+  const never = new Promise((_, reject) => setTimeout(() => reject(new Error('slow')), 2000));   // far longer than the camera takes
+  const ui = await mount({ media, storage: saved('a1', 'Alpha Cam', '1111:2222'), bridgeOverrides: { aiStatus: () => never, aiModels: () => never } });
+  assert.deepEqual(media.opened, ['a1']);
+  assert.equal(badge(ui), 'LIVE');
+  assert.equal(ui.$('ai-run-button').disabled, true, 'nothing runs before the AI environment has answered');
+  await wait(2000);
   ui.dispose();
 });

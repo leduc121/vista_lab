@@ -126,6 +126,15 @@ class StationBinding {
     }
   }
 
+  /** Ask the server to queue one more run of an approved program. The server decides; its refusal code is passed on. Starts nothing. */
+  async rerun(operatorToken, executionId) {
+    const now = this._configuration(this.configDir);
+    if (!now.identity || !operatorToken) throw new Error('edge_identity_missing');
+    const session = await this.api.deviceSession(now.identity);
+    if (session.state !== 'active') throw new Error(session.state === 'unreachable' ? 'server_unreachable' : 'edge_identity_rejected');
+    return session.rerun(operatorToken, executionId);
+  }
+
   // ---- read only ----------------------------------------------------------------------------------------------------------------------------
   current() {
     const now = this._configuration(this.configDir);
