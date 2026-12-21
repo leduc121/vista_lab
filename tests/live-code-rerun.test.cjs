@@ -177,7 +177,7 @@ test('run again makes a new execution and starts that one; a double click makes 
   assert.deepEqual(s.calls, []);
 });
 
-test('the execution view follows telemetry on the right source line, keeps STOP, and switching tabs calls nothing', async () => {
+test('the execution view follows telemetry on the right source line, keeps STOP, with one Python Code panel', async () => {
   const { JSDOM } = require('jsdom'), esbuild = require('esbuild');
   const { window } = new JSDOM('<!doctype html><body><div id="host"></div></body>', { pretendToBeVisual: true, url: 'http://localhost/' });
   for (const [k, v] of Object.entries({ window, document: window.document, Node: window.Node })) Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
@@ -202,10 +202,10 @@ test('the execution view follows telemetry on the right source line, keeps STOP,
   sample = { phase: 'program', step: 1, measured: {}, commanded: {} };
   await settle();
   assert.deepEqual(current(), ['3']);
-  assert.equal([...sheet.querySelectorAll('.op-steps li')].findIndex((li) => li.classList.contains('current')), 1);
-  sheet.querySelector('[data-tab=code]').click();
-  assert.equal(sheet.querySelector('[data-pane=code]').hidden, false);
-  assert.equal(sheet.querySelector('[data-pane=plan]').hidden, true);
+  assert.equal(sheet.querySelector('.execution-view [role=tab]'), null, 'no second tab');
+  assert.equal(sheet.querySelector('.execution-view .op-steps'), null, 'the plan is not shown; it is still what drives the marks');
+  assert.equal(sheet.querySelector('.execution-side .code-title').textContent, 'Python Code');
+  assert.equal(sheet.querySelector('[data-testid=student-code]').closest('[hidden]'), null);
   assert.equal(stops.length, 0);
   sheet.querySelector('.execution-stop').click();
   assert.equal(stops.length, 1);

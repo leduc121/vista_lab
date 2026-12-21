@@ -1853,7 +1853,6 @@ button.btn-row-action:disabled {
 .program-physical { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; font-size: 12px; align-items: flex-start; }
 .program-card-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .op-steps { margin: 6px 0; padding-left: 22px; font-size: 12px; line-height: 1.7; }
-.op-steps li.current { color: var(--pill-accent-ink); font-weight: 700; }
 .execution-view { display: flex; flex-direction: column; gap: 12px; }
 .execution-main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); gap: 12px; align-items: start; }
 .execution-stage { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -2260,13 +2259,7 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-actionbar .err:not(:empty), .ai-actionbar .ai-start-hint { margin: 0; }
 
 /* 1.6.0: approved commands / submitted code beside the twin, station readiness */
-.side-tabs { margin-top: 10px; }
-.side-pane[hidden] { display: none; }
-.side-pane[data-pane="plan"] { max-height: 340px; overflow: auto; }
-.op-steps li.done { opacity: .6; }
-.op-steps li.done::marker { content: '✓ '; }
-.op-steps li.failed { color: #ff8a80; font-weight: 700; }
-.op-steps li.failed::marker { content: '✕ '; }
+.code-title { margin-top: 10px; }
 .code-view { max-height: 340px; overflow: auto; background: #14181a; color: #e6eaec; border-radius: 6px; padding: 6px 0; margin-top: 6px; font: 12px/1.6 ui-monospace, "DejaVu Sans Mono", monospace; }
 .code-line { display: flex; white-space: pre; border-left: 3px solid transparent; min-width: max-content; }
 .code-number { flex: 0 0 3.2em; text-align: right; padding-right: 10px; color: #6b777c; user-select: none; }

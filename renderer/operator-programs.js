@@ -309,21 +309,16 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
     const badge = h('span', { class: 'op-badge', role: 'status' }), source = h('div', { class: 'twin-source' }), progress = h('div', { class: 'twin-progress', 'aria-live': 'polite' });
     const outside = h('div', { class: 'twin-outside' }), result = h('div', {}), log = h('pre', {}), joints = h('tbody', {});
     const holder = h('div', { class: 'execution-twin', 'aria-label': 'SO-101 Digital Twin' }, 'Đang nạp mô hình SO-101…');
-    const steps = h('ol', { class: 'op-steps' }, ...(program.steps || []).map((s) => h('li', {}, stepText(s))));
-    const code = h('div', { class: 'code-view', 'data-testid': 'student-code', tabindex: '0' }), codeNote = h('div', { class: 'faint', 'data-testid': 'code-note' }, 'Đang đọc mã nguồn đã nộp…');
-    const panes = { plan: h('div', { class: 'side-pane', role: 'tabpanel', 'data-pane': 'plan' }, steps), code: h('div', { class: 'side-pane', role: 'tabpanel', 'data-pane': 'code', hidden: true }, codeNote, code) };
-    const showPane = (name) => { for (const [key, pane] of Object.entries(panes)) pane.hidden = key !== name; for (const b of sideTabs.children) b.setAttribute('aria-selected', String(b.dataset.tab === name)); scrolled = -1; mark(view.marks || { current: null, done: 0, failed: null }); };
-    const sideTabs = h('div', { class: 'op-tabs side-tabs', role: 'tablist' }, ...[['plan', 'Chương trình đã duyệt'], ['code', 'Code học sinh đã nộp']].map(([key, label]) => h('button', { type: 'button', role: 'tab', 'data-tab': key, 'aria-selected': String(key === 'plan'), onclick: () => showPane(key) }, label)));
+    const code = h('div', { class: 'code-view', 'data-testid': 'student-code', tabindex: '0', 'aria-label': 'Python Code' }), codeNote = h('div', { class: 'faint', 'data-testid': 'code-note' }, 'Đang đọc mã nguồn đã nộp…');
     let codeLines = [], sourceLines = null, scrolled = -1;
-    /** Command marks on both tabs; the code tab only when each command's line is proven. */
+    /** The running and the failed line of the program, only when each command's line is proven. */
     const mark = (marks) => {
       view.marks = marks;
-      [...steps.children].forEach((li, i) => { li.classList.toggle('current', i === marks.current); li.classList.toggle('done', i < marks.done); li.classList.toggle('failed', i === marks.failed); });
       const lineOf = (i) => (sourceLines && i !== null ? sourceLines[i] - 1 : -1);
       const current = lineOf(marks.current), failed = lineOf(marks.failed);
       codeLines.forEach((row, i) => { row.classList.toggle('current', i === current); row.classList.toggle('failed', i === failed); });
       const focus = current >= 0 ? current : failed;
-      if (focus >= 0 && focus !== scrolled && !panes.code.hidden && codeLines[focus]) { scrolled = focus; code.scrollTop = Math.max(0, codeLines[focus].offsetTop - code.offsetTop - code.clientHeight / 2); }
+      if (focus >= 0 && focus !== scrolled && codeLines[focus]) { scrolled = focus; code.scrollTop = Math.max(0, codeLines[focus].offsetTop - code.offsetTop - code.clientHeight / 2); }
     };
     const loadSource = async () => {
       const found = await bridge.programSource?.(id).catch(() => null);
@@ -347,7 +342,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
         h('section', { class: 'execution-stage' }, h('div', { class: 'execution-stage-bar' }, source, camera), holder, outside),
         h('section', { class: 'execution-side' },
           h('h3', {}, 'Khớp'), h('table', { class: 'joint-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Khớp'), h('th', {}, 'Lệnh đích'), h('th', {}, 'Đo được'))), joints),
-          sideTabs, panes.plan, panes.code)),
+          h('h3', { class: 'code-title' }, 'Python Code'), codeNote, code)),
       h('footer', { class: 'execution-foot' }, progress, result, h('details', {}, h('summary', {}, 'Nhật ký lần chạy'), log), h('div', { class: 'execution-actions' }, replayButton, back, stop))));
     mountTwinViewer(holder, undefined, { hideUntilPose: true }).then((viewer) => { if (view.closed) viewer.dispose(); else { view.viewer = viewer; view.update(); } })
       .catch((error) => { holder.textContent = `Không hiển thị được mô hình 3D: ${error.message}. Stop và nhật ký vẫn hoạt động.`; });
@@ -391,8 +386,7 @@ export function programsView({ h, bridge, every, onDispose, sheet }) {
       joints.replaceChildren(...jointRows({ commanded: frame.commanded, measured: frame.measured }).map((row) => h('tr', {}, h('th', {}, row.label), h('td', {}, row.commanded), h('td', {}, row.measured))));
       source.textContent = `${src.label} · ${t.toFixed(1)} / ${src.duration.toFixed(1)} s`; source.className = 'twin-source';
       progress.textContent = progressText({ phase: frame.phase, step: frame.step }, program.steps);
-      // a playback marks the command list only: the code tab shows live execution, never a replay
-      [...steps.children].forEach((li, i) => { li.classList.remove('done', 'failed'); li.classList.toggle('current', frame.phase === 'program' && i === frame.step); });
+      // the code marks show live execution, never a replay
       codeLines.forEach((row) => row.classList.remove('current', 'failed'));
       if (view.viewer) {
         const pose = poseFromReadings(frame.measured || frame.commanded);
