@@ -98,8 +98,8 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
   const cameraStatus = h('p', { class: 'faint ai-camera-note', role: 'status', 'data-testid': 'ai-camera-status' });
   const exposureRow = (role, select) => {
     const name = role === 'head' ? 'Head' : 'Wrist';
-    const mode = h('select', { 'aria-label': `Exposure mode ${name}`, 'data-testid': `ai-exposure-mode-${role}`, onchange: () => { ui.edited = true; drawExposure(role); } },
-      h('option', { value: 'auto' }, 'Auto Exposure'), h('option', { value: 'manual' }, 'Manual Exposure'));
+    const mode = h('select', { 'aria-label': `Exposure mode ${name}`, 'data-testid': `ai-exposure-mode-${role}`, onchange: () => { if (mode.value === 'auto') { void resetExposure(role); return; } ui.edited = true; drawExposure(role); } },
+      h('option', { value: 'auto' }, 'Auto'), h('option', { value: 'manual' }, 'Manual'));
     const value = h('input', { type: 'number', min: '1', step: '1', 'aria-label': `Exposure ${name}`, 'data-testid': `ai-exposure-${role}`, placeholder: 'giá trị', oninput: () => { ui.edited = true; } });
     const apply = h('button', { type: 'button', class: 'ghost', 'data-testid': `ai-exposure-apply-${role}`, onclick: () => void applyFromControls(role) }, 'Apply');
     const reset = h('button', { type: 'button', class: 'ghost', 'data-testid': `ai-exposure-auto-${role}`, onclick: () => void resetExposure(role) }, 'Reset Auto');
@@ -117,7 +117,7 @@ export function mountAiTask({ h, bridge, host, onDispose }) {
     const manual = Boolean(caps.exposureMode?.includes('manual') && caps.exposureTime), auto = Boolean(caps.exposureMode?.includes('continuous'));
     if (!ui.edited) {
       const saved = selectionFor(role) ? cameraConfig.exposureFor(camConfig, selectionFor(role)) : null;
-      ui.mode.value = saved ? 'manual' : 'auto';
+      ui.mode.value = saved || now.exposureMode === 'manual' ? 'manual' : 'auto';     // what the camera is really in
       ui.value.value = saved ?? (now.exposureTime ? Math.round(now.exposureTime) : '');
     }
     if (manual) { ui.value.setAttribute('min', String(caps.exposureTime.min)); ui.value.setAttribute('max', String(caps.exposureTime.max)); ui.value.setAttribute('step', String(caps.exposureTime.step || 1)); }

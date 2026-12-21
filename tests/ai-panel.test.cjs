@@ -225,7 +225,7 @@ function fakeMedia(initial) {
       const track = Object.assign(new EventTarget(), { label: wanted.label, readyState: 'live', stop() { this.readyState = 'ended'; }, getSettings: () => ({ deviceId: wanted.deviceId }),
         getCapabilities: () => (media.noExposure ? {} : { exposureMode: ['continuous', 'manual'], exposureTime: { min: 10, max: 5000, step: 1 } }),
         applyConstraints: async (c) => { const want = c.advanced[0]; state.exposureMode = want.exposureMode; if (want.exposureMode === 'manual') state.exposureTime = want.exposureTime; media.applied.push([wanted.deviceId, want.exposureMode === 'manual' ? want.exposureTime : 'auto']); } });
-      const state = { exposureMode: 'continuous', exposureTime: 157 };
+      const state = { exposureMode: media.startMode || 'continuous', exposureTime: 157 };
       track.getSettings = () => ({ deviceId: wanted.deviceId, ...state });
       const stream = { getTracks: () => [track], getVideoTracks: () => [track], clone: () => stream };
       if (video !== true) opened.push(wanted.deviceId);
@@ -344,6 +344,19 @@ test('cameras: exposure is applied on Apply to that camera only, read back, rest
   assert.match(second.$('ai-exposure-now-head').textContent, /tự động/);
   assert.deepEqual(JSON.parse(second.window.localStorage.getItem('vista.camera.v2')).exposure, {});
   second.dispose();
+});
+
+test('cameras: a camera already in manual exposure is shown as manual, and choosing Auto really switches it', async () => {
+  const media = fakeMedia(CAMS); media.startMode = 'manual';
+  const ui = await mount({ media });
+  await pick(ui, 'ai-camera-head', 'a1');
+  const mode = ui.$('ai-exposure-mode-head');
+  assert.equal(mode.value, 'manual');
+  assert.equal(ui.$('ai-exposure-head').value, '157');
+  mode.value = 'auto'; mode.dispatchEvent(new ui.window.Event('change', { bubbles: true })); await wait(100);
+  assert.deepEqual(media.applied, [['a1', 'auto']]);
+  assert.equal(ui.$('ai-exposure-mode-head').value, 'auto');
+  ui.dispose();
 });
 
 test('cameras: a driver without exposure control says so and offers no control', async () => {
