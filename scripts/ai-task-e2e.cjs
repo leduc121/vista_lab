@@ -156,19 +156,16 @@ async function main() {
 
     await page.click(q('ai-method-hybrid'));
     await page.select(q('ai-source'), '');
-    // Nothing is chosen for the Operator: pick the Head camera from the list, then the Wrist camera (view-only in this method).
+    // Nothing is chosen for the Operator: pick the Head camera from the list. Vision + FK/IK works from that camera alone.
     await page.waitForFunction((sel) => [...(document.querySelector(sel)?.options || [])].some((o) => o.value && o.value !== '__missing'), { timeout: 20000 }, q('ai-camera-head'));
     const firstCamera = (id) => page.$eval(q(id), (select) => [...select.options].find((o) => o.value && o.value !== '__missing')?.value);
     await page.select(q('ai-camera-head'), await firstCamera('ai-camera-head'));
-    await sleep(1500);
-    await page.select(q('ai-camera-wrist'), await firstCamera('ai-camera-wrist'));
     await sleep(2500);
     const lit = await page.$eval(q('ai-canvas-top'), (c) => c.getContext('2d').getImageData(320, 240, 1, 1).data.reduce((a, b) => a + b, 0));
     assert.ok(lit > 0, 'no live camera preview');
-    // The Wrist camera is shown beside the Head camera for the Operator to watch the jaws; it is view-only (never part of the plan request).
-    const wristShown = await page.$(q('ai-canvas-wrist'));
-    assert.ok(wristShown, `no Wrist camera view in the hybrid panel: ${await page.$eval(q('ai-cameras'), (c) => c.innerText)}`);
-    console.log('PASS Wrist camera view beside the Head camera (view-only)');
+    assert.equal(await page.$(q('ai-canvas-wrist')), null, 'Vision + FK/IK must not show a Wrist camera');
+    assert.equal(await page.$eval(q('ai-camera-row-wrist'), (row) => row.hidden), true);
+    console.log('PASS Head camera only in Vision + FK/IK');
     // Live detection: starts with the camera, stays at 3-5 FPS or less, stops when the method changes (the detector child must be gone).
     const detectors = () => { try { return Number(require('node:child_process').execSync(`pgrep -fc '[${path.join(ROOT, 'vla')[0]}]${path.join(ROOT, 'vla').slice(1)}/ai_worker.py detect-stream' || true`, { encoding: 'utf8' })   /* only this test's own workers: an installed Desktop running elsewhere is not counted */.trim() || 0); } catch { return 0; } };
     await page.waitForFunction(() => /FPS/.test(document.querySelector('[data-testid="ai-live"]')?.textContent || ''), { timeout: 60000 });

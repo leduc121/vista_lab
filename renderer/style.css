@@ -2095,6 +2095,14 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .ai-cameras canvas { width: 100%; aspect-ratio: 4 / 3; display: block; background: var(--ground); cursor: crosshair; }
 .ai-cameras figcaption { color: var(--faint); font-size: 12px; padding: 0 2px; }
 .ai-cameras select { min-height: 28px; font-size: 12px; }
+.ai-camera-bar { display: grid; gap: 6px; }
+.ai-camera-row { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; font-size: 12px; }
+.ai-camera-row[hidden] { display: none; }
+.ai-camera-row label { display: grid; gap: 2px; }
+.ai-camera-row select, .ai-camera-row input, .ai-camera-row button { min-height: 28px; font-size: 12px; }
+.ai-camera-row input { width: 6.5em; }
+.ai-exposure-now { flex-basis: 100%; }
+.ai-camera-note:empty { display: none; }
 .ai-twin { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; border: 0; border-radius: 0; display: block; }
 .ai-veil { position: absolute; inset: 0; display: grid; place-items: center; background: var(--ground); color: var(--accent); opacity: 1; transition: opacity .25s ease-out; z-index: 2; }
 .ai-veil.gone { opacity: 0; pointer-events: none; }

@@ -11,12 +11,18 @@ import numpy as np
 import vision
 
 HOLE_CONF = 0.5
+# Shipped with a station build when the owner puts it there before packaging (never committed to git: the licence is the owner's to grant).
+BUNDLED_HOLES = Path(__file__).with_name('weights') / 'emptyholes.pt'
 ROBOT_BASE_RADIUS_M = 0.10   # inside this radius of the robot's base lies the robot itself (base and shoulder), not the table
 
 
 def hole_weights_path() -> str:
     explicit = os.environ.get('VISTA_YOLO_HOLE_WEIGHTS', '')
-    return explicit or str(Path(os.environ.get('VISTA_VLA_HOME') or Path.home() / '.local/share/vista-vla') / 'yolo' / 'emptyholes.pt')
+    if explicit:
+        return explicit
+    if BUNDLED_HOLES.is_file():     # the model of this build; the older file under VLA home stays untouched, so installing the previous package restores it
+        return str(BUNDLED_HOLES)
+    return str(Path(os.environ.get('VISTA_VLA_HOME') or Path.home() / '.local/share/vista-vla') / 'yolo' / 'emptyholes.pt')
 
 
 def holes_available() -> bool:

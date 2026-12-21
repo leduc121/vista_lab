@@ -318,6 +318,25 @@ class TwoModelScene(unittest.TestCase):
         finally:
             scene.vision.detect, scene.detect_holes, scene.holes_available = saved
 
+    def test_the_bundled_hole_model_is_used_before_the_old_one_under_vla_home_and_an_explicit_path_wins(self):
+        import os, tempfile
+        from pathlib import Path
+        saved = (scene.BUNDLED_HOLES, dict(os.environ))
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                os.environ.pop('VISTA_YOLO_HOLE_WEIGHTS', None)
+                os.environ['VISTA_VLA_HOME'] = folder
+                scene.BUNDLED_HOLES = Path(folder) / 'bundled.pt'
+                self.assertEqual(scene.hole_weights_path(), str(Path(folder) / 'yolo' / 'emptyholes.pt'))    # a build without the model: as before
+                scene.BUNDLED_HOLES.write_bytes(b'x')
+                self.assertEqual(scene.hole_weights_path(), str(scene.BUNDLED_HOLES))
+                self.assertTrue(scene.vision.yolo_weights_path().endswith('halogen.pt'))                     # the bulb detector is not touched
+                os.environ['VISTA_YOLO_HOLE_WEIGHTS'] = '/x/other.pt'
+                self.assertEqual(scene.hole_weights_path(), '/x/other.pt')
+        finally:
+            scene.BUNDLED_HOLES = saved[0]
+            os.environ.clear(); os.environ.update(saved[1])
+
     def test_the_first_bulb_and_the_first_free_hole_in_reading_order_are_chosen_not_the_most_confident(self):
         seen = self.analyse([self.bulb(300, 300, 0.95), self.bulb(200, 150, 0.6)], [self.hole(480, 330), self.hole(470, 250)])
         pick = [d for d in seen if d.get('role') == 'pick'][0]; place = [d for d in seen if d.get('role') == 'place'][0]

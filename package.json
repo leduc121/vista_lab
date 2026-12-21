@@ -1,6 +1,6 @@
 {
   "name": "vista-lab-station",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "VISTA Lab Station - desktop app to run teacher-assigned physical robot labs",
   "author": "VISTA Education",
   "homepage": "https://github.com/SKYNET-Thesis/se",
@@ -114,6 +114,7 @@
       "vla-demo.js",
       "vla/vla_demo.py",
       "vla/*.py",
+      "vla/weights/*",
       "vla/samples_ai/*",
       "edge/checkik_kinematics/*",
       "vla/setup-vla.sh",

@@ -223,7 +223,10 @@ function fakeMedia(initial) {
       const wanted = video === true ? media.devices[0] : media.devices.find((d) => d.deviceId === video.deviceId.exact);
       if (!wanted) throw new Error('NotFoundError');
       const track = Object.assign(new EventTarget(), { label: wanted.label, readyState: 'live', stop() { this.readyState = 'ended'; }, getSettings: () => ({ deviceId: wanted.deviceId }),
-        getCapabilities: () => ({ exposureMode: ['manual'], exposureTime: { min: 10, max: 5000 } }), applyConstraints: async (c) => { media.applied.push([wanted.deviceId, c.advanced[0].exposureTime]); } });
+        getCapabilities: () => (media.noExposure ? {} : { exposureMode: ['continuous', 'manual'], exposureTime: { min: 10, max: 5000, step: 1 } }),
+        applyConstraints: async (c) => { const want = c.advanced[0]; state.exposureMode = want.exposureMode; if (want.exposureMode === 'manual') state.exposureTime = want.exposureTime; media.applied.push([wanted.deviceId, want.exposureMode === 'manual' ? want.exposureTime : 'auto']); } });
+      const state = { exposureMode: 'continuous', exposureTime: 157 };
+      track.getSettings = () => ({ deviceId: wanted.deviceId, ...state });
       const stream = { getTracks: () => [track], getVideoTracks: () => [track], clone: () => stream };
       if (video !== true) opened.push(wanted.deviceId);
       return stream;
@@ -261,14 +264,29 @@ test('cameras: the chosen Head camera is opened (and only it), previewed, saved,
   second.dispose();
 });
 
-test('cameras: Wrist is optional, can be any camera, and is only for watching in Vision + FK/IK', async () => {
+test('cameras: Vision + FK/IK shows the Head camera only; a saved Wrist camera is neither shown nor opened, and ACT has both', async () => {
   const media = fakeMedia(CAMS);
-  const ui = await mount({ media });
-  await pick(ui, 'ai-camera-head', 'a1'); await pick(ui, 'ai-camera-wrist', 'c3');
-  assert.deepEqual([...new Set(media.opened)].sort(), ['a1', 'c3']);
-  assert.ok(ui.$('ai-canvas-wrist'));
-  await pick(ui, 'ai-camera-wrist', '');
+  const act = { repo: 'o/act', type: 'act', state: 'ready', cameras: ['observation.images.top', 'observation.images.wrist'] };
+  const storage = { 'vista.camera.v2': JSON.stringify({ head: { deviceId: 'a1', name: 'Alpha Cam', vidpid: '1111:2222' }, wrist: { deviceId: 'c3', name: 'Gamma Cam', vidpid: '5555:6666' }, exposure: {} }) };
+  const ui = await mount({ media, storage, models: [act], schoolModels: [act] });
+  assert.deepEqual(media.opened, ['a1']);
   assert.equal(ui.$('ai-canvas-wrist'), null);
+  assert.equal(ui.$('ai-camera-row-wrist').hidden, true);
+  click(ui.window, ui.$('ai-method-act')); await wait(400);
+  assert.equal(ui.$('ai-camera-row-wrist').hidden, false);
+  assert.ok(ui.$('ai-canvas-wrist'));
+  assert.ok(media.opened.includes('c3'));
+  ui.dispose();
+});
+
+test('cameras: the Head camera is never shown a second time as the Wrist camera', async () => {
+  const media = fakeMedia(CAMS);
+  const act = { repo: 'o/act', type: 'act', state: 'ready', cameras: ['observation.images.top', 'observation.images.wrist'] };
+  const head = { deviceId: 'a1', name: 'Alpha Cam', vidpid: '1111:2222' };
+  const ui = await mount({ media, storage: { 'vista.camera.v2': JSON.stringify({ head, wrist: head, exposure: {} }) }, models: [act], schoolModels: [act] });
+  click(ui.window, ui.$('ai-method-act')); await wait(400);
+  assert.match(ui.$('ai-camera-status').textContent, /trùng camera với Head/);
+  assert.deepEqual(media.opened, ['a1']);
   ui.dispose();
 });
 
@@ -300,21 +318,41 @@ test('cameras: another Head camera needs its own calibration, and unplugging an 
   ui.dispose();
 });
 
-test('cameras: exposure is set per camera, applied to that camera only, and restored with it', async () => {
+const setExposure = async (ui, role, value) => {
+  const mode = ui.$(`ai-exposure-mode-${role}`); mode.value = 'manual'; mode.dispatchEvent(new ui.window.Event('change', { bubbles: true }));
+  const input = ui.$(`ai-exposure-${role}`); input.value = value; input.dispatchEvent(new ui.window.Event('input', { bubbles: true }));
+  click(ui.window, ui.$(`ai-exposure-apply-${role}`)); await wait(100);
+};
+
+test('cameras: exposure is applied on Apply to that camera only, read back, restored with it, and Reset Auto forgets it', async () => {
   const media = fakeMedia(CAMS);
   const ui = await mount({ media });
-  await pick(ui, 'ai-camera-head', 'a1'); await pick(ui, 'ai-camera-wrist', 'b2');
-  const head = ui.$('ai-exposure-head'); head.value = '120'; head.dispatchEvent(new ui.window.Event('change', { bubbles: true })); await wait(100);
-  assert.deepEqual(media.applied, [['a1', 120]]);                                                                 // not the Wrist camera
-  const saved = JSON.parse(ui.window.localStorage.getItem('vista.camera.v2'));
-  assert.deepEqual(saved.exposure, { 'Alpha Cam|1111:2222': 120 });
+  await pick(ui, 'ai-camera-head', 'a1');
+  assert.equal(ui.$('ai-exposure-head').disabled, true);                                                          // automatic: nothing to type
+  await setExposure(ui, 'head', '120');
+  assert.deepEqual(media.applied, [['a1', 120]]);
+  assert.match(ui.$('ai-exposure-now-head').textContent, /thủ công · 120/);
+  assert.deepEqual(JSON.parse(ui.window.localStorage.getItem('vista.camera.v2')).exposure, { 'Alpha Cam|1111:2222': 120 });
   const kept = Object.fromEntries(Object.keys(ui.window.localStorage).map((k) => [k, ui.window.localStorage.getItem(k)]));
   ui.dispose();
   const again = fakeMedia(CAMS);
   const second = await mount({ media: again, storage: kept });
-  assert.deepEqual(again.applied, [['a1', 120]]);                                                                 // re-applied on open, only for the camera that has a value
-  assert.equal(second.$('ai-exposure-head').value, '120'); assert.equal(second.$('ai-exposure-wrist').value, '');
+  assert.deepEqual(again.applied, [['a1', 120]]);                                                                 // re-applied on open
+  assert.equal(second.$('ai-exposure-head').value, '120');
+  click(second.window, second.$('ai-exposure-auto-head')); await wait(100);
+  assert.deepEqual(again.applied.at(-1), ['a1', 'auto']);
+  assert.match(second.$('ai-exposure-now-head').textContent, /tự động/);
+  assert.deepEqual(JSON.parse(second.window.localStorage.getItem('vista.camera.v2')).exposure, {});
   second.dispose();
+});
+
+test('cameras: a driver without exposure control says so and offers no control', async () => {
+  const media = fakeMedia(CAMS); media.noExposure = true;
+  const ui = await mount({ media });
+  await pick(ui, 'ai-camera-head', 'a1');
+  for (const id of ['ai-exposure-mode-head', 'ai-exposure-head', 'ai-exposure-apply-head', 'ai-exposure-auto-head']) assert.equal(ui.$(id).disabled, true, id);
+  assert.match(ui.$('ai-exposure-now-head').textContent, /không hỗ trợ/);
+  ui.dispose();
 });
 
 test('the grasp offsets and the five heights are edited in the setup, saved once, and the reference values are only shown', async () => {
