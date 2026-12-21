@@ -5,7 +5,7 @@ import { mountAiTask } from './ai-panel.js';
 import * as cameraConfig from './camera-config.mjs';
 import { RecordingPlayback } from './recording-playback.js';
 import { stationView } from './station-state.mjs';
-import { overviewView, programsView, stopBar } from './operator-programs.js';
+import { overviewView, programsView, readinessPanel, stopBar } from './operator-programs.js';
 import { robotSetupView } from './robot-setup-wizard.js';
 import { loading as loadingView } from './loader.js';
 
@@ -577,7 +577,9 @@ function operatorHistoryView() {
 function operatorDevicesView() {
   const page = h('div', { class: 'sheet-container op-page' }); sheetEl.replaceChildren(page);
   const grid = h('div', { class: 'op-grid' }), notice = h('div', { class: 'faint', role: 'status' });
+  const readiness = readinessPanel({ h, bridge });
   const refresh = async () => {
+    void readiness.refresh();
     notice.textContent = 'Checking station and Edge diagnostics…';
     const [setup, edge, lab, program, acceptance] = await Promise.all([bridge.setup.status().catch((e) => ({ error: e.message })), bridge.edgeDiagnostics().catch((e) => ({ error: e.message })), bridge.lelabStatus().catch((e) => ({ error: e.message })), bridge.programStatus().catch((e) => ({ error: e.message })), bridge.setup.acceptance().catch((e) => ({ error: e.message }))]);
     const binding = setup?.binding || setup || {};
@@ -586,7 +588,7 @@ function operatorDevicesView() {
     grid.replaceChildren(tile('Station identity', binding.deviceId || 'Not enrolled', `Robot: ${binding.robotId || 'not bound'} · School: ${binding.organizationId || 'not pinned'}`, binding.deviceId ? 'ok' : 'warn'), tile('Desktop Edge Runtime', edge?.health?.version || edge?.state || 'Unknown', edge?.error || `${edge?.runtimeProfile || 'profile unknown'} · MuJoCo ${edge?.simulationReady ? 'ready' : 'not ready'} · LeRobot drivers ${edge?.driversReady ? 'ready' : 'not ready'}`, edge?.state === 'READY' ? 'ok' : 'warn'), tile('SO-101 USB visibility', binding.follower?.present ? 'Follower detected' : 'Not detected', binding.follower?.serial || binding.followerSerial || 'No configured follower serial', binding.follower?.present ? 'ok' : 'warn'), tile('Robot binding', binding.robotName || binding.robotId || 'Not bound', binding.robotId ? `Robot ${binding.robotId}` : 'Use Robot Setup to assign a station Resource.', binding.robotId ? 'ok' : 'warn'), tile('Robot Control Station', lab?.service?.state || 'Unknown', `Owner: ${lab?.hardware?.owner || 'NONE'} · Program: ${program?.running ? 'running' : program?.last?.state || 'idle'}`), tile('Installed Edge Agent', 'Not monitored by Desktop', 'External service/API polling and heartbeat are not exposed in this Desktop contract. Process presence does not prove registration or connectivity.', 'warn'));
     notice.textContent = acceptance?.overall ? `Station readiness: ${acceptance.overall}. ${checks.map((c) => `${c.label || c.name}: ${c.state}`).join(' · ')}` : acceptance?.error || 'Readiness checks are unavailable.';
   };
-  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Devices & Station'), h('p', { class: 'view-subline' }, 'Station identity, robot binding, Edge health, USB visibility, and readiness.')), h('div', {}, h('button', { class: 'ghost', onclick: refresh }, 'Refresh'), h('button', { class: 'primary', onclick: () => { void bridge.programStatus().then((p) => p?.running ? alert('A program is running. Setup is unavailable until it stops.') : openRobotSetup(() => operatorLoginView())); } }, 'Thiết lập robot (đổi trường hoặc Resource)'))), notice, grid, h('button', { class: 'ghost', onclick: () => robotControlStationView() }, 'Open Robot Control Station'), h('details', { class: 'op-tile' }, h('summary', {}, 'Readiness limits'), h('p', {}, 'USB presence and a simulation engine do not prove API authentication, device registration, or a real SO-101 connection. No physical test was run.'))); void refresh();
+  page.append(h('header', { class: 'op-head' }, h('div', {}, h('h1', {}, 'Devices & Station'), h('p', { class: 'view-subline' }, 'Station identity, robot binding, Edge health, USB visibility, and readiness.')), h('div', {}, h('button', { class: 'ghost', onclick: refresh }, 'Refresh'), h('button', { class: 'primary', onclick: () => { void bridge.programStatus().then((p) => p?.running ? alert('A program is running. Setup is unavailable until it stops.') : openRobotSetup(() => operatorLoginView())); } }, 'Thiết lập robot (đổi trường hoặc Resource)'))), notice, readiness.el, grid, h('button', { class: 'ghost', onclick: () => robotControlStationView() }, 'Open Robot Control Station'), h('details', { class: 'op-tile' }, h('summary', {}, 'Readiness limits'), h('p', {}, 'USB presence and a simulation engine do not prove API authentication, device registration, or a real SO-101 connection. No physical test was run.'))); void refresh();
 }
 
 function openRobotSetup(back) {

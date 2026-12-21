@@ -38,10 +38,11 @@ test('the source filter splits the queue and the history', async () => {
 
 test('a Coding Studio program is started under the same gates as any other', async () => {
   const { startBlocker } = await import('../renderer/program-panel-model.mjs');
-  assert.notEqual(startBlocker(coding, { commissioned: true, posed: false, supported: true }), '');
-  assert.notEqual(startBlocker(coding, { commissioned: false, posed: true, supported: true }), '');
-  assert.equal(startBlocker(coding, { commissioned: true, posed: true, supported: true }), '');
-  assert.notEqual(startBlocker({ ...coding, context: null }, { commissioned: true, posed: true, supported: true }), '');
+  const ready = { commissioned: true, readiness: { state: 'ready' } };
+  assert.notEqual(startBlocker(coding, { commissioned: true, readiness: { state: 'recheck' } }), '');
+  assert.notEqual(startBlocker(coding, { ...ready, commissioned: false }), '');
+  assert.equal(startBlocker(coding, ready), '');
+  assert.notEqual(startBlocker({ ...coding, context: null }, ready), '');
 });
 
 test('the Edge listing process is told which kinds this Desktop can show; an Edge that ignores it keeps listing assignments only', () => {

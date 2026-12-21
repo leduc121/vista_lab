@@ -2258,3 +2258,26 @@ button.execution-stop { min-width: 140px; min-height: 44px; font-size: 16px; fon
 .program-skipped > summary { cursor: pointer; margin-bottom: 10px; color: var(--muted); font-size: 13px; }
 .ai-actionbar > :empty { display: none; }
 .ai-actionbar .err:not(:empty), .ai-actionbar .ai-start-hint { margin: 0; }
+
+/* 1.6.0: approved commands / submitted code beside the twin, station readiness */
+.side-tabs { margin-top: 10px; }
+.side-pane[hidden] { display: none; }
+.side-pane[data-pane="plan"] { max-height: 340px; overflow: auto; }
+.op-steps li.done { opacity: .6; }
+.op-steps li.done::marker { content: '✓ '; }
+.op-steps li.failed { color: #ff8a80; font-weight: 700; }
+.op-steps li.failed::marker { content: '✕ '; }
+.code-view { max-height: 340px; overflow: auto; background: #14181a; color: #e6eaec; border-radius: 6px; padding: 6px 0; margin-top: 6px; font: 12px/1.6 ui-monospace, "DejaVu Sans Mono", monospace; }
+.code-line { display: flex; white-space: pre; border-left: 3px solid transparent; min-width: max-content; }
+.code-number { flex: 0 0 3.2em; text-align: right; padding-right: 10px; color: #6b777c; user-select: none; }
+.code-line code { font: inherit; padding-right: 10px; }
+.code-line.current { background: #1f3f55; border-left-color: #6fd3ff; }
+.code-line.failed { background: #4a1f1f; border-left-color: #ff6b6b; }
+.op-readiness { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; border: 1px solid #8884; border-left: 4px solid #e0a100; border-radius: 8px; padding: 10px 14px; margin: 8px 0; }
+.op-readiness.ok { border-left-color: #2e9e5b; }
+.op-readiness.bad { border-left-color: #d9534f; }
+.op-readiness p { margin: 4px 0 0; }
+.op-readiness-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; font-size: 12px; }
+.program-list .program-card-foot.rerun-foot { grid-template-columns: minmax(0, 1fr); }
+.program-list .program-card-foot.rerun-foot > :first-child { max-height: 6.4em; }
+.program-list .program-card-foot.rerun-foot > button { grid-column: 1; justify-self: end; }

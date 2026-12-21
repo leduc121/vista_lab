@@ -422,12 +422,15 @@ test('F-A: nothing is cached between calls (a device revoked after one good chec
 });
 
 test('F-A: the Operator-facing program channels reconcile AFTER the Operator gate; there is no other way to list, check or start a program', () => {
-  for (const ch of ['program:list', 'program:preflight', 'program:start']) {
+  for (const ch of ['program:list', 'program:preflight', 'program:start', 'program:rerun', 'program:readiness-check']) {
     const i = mainSource.indexOf(`registerHandle('${ch}'`); assert.ok(i > 0, ch);
     const body = mainSource.slice(i, mainSource.indexOf('\n  registerHandle(', i + 10));
     assert.ok(body.indexOf('operatorAuth.assertAuthorized()') > -1 && body.indexOf('requireStationConsistent()') > body.indexOf('operatorAuth.assertAuthorized()'), `${ch}: Operator gate, then reconcile`);
-    if (ch === 'program:start') assert.ok(body.indexOf('requireStationConsistent()') < body.indexOf('programs.start('), 'reconcile before start');
+    if (ch === 'program:start' || ch === 'program:rerun') assert.ok(body.indexOf('requireStationConsistent()') < body.indexOf('startApproved('), `${ch}: reconcile before start`);
   }
+  // one place starts a program, and only those two channels reach it
+  assert.equal(mainSource.split('programs.start(').length - 1, 1);
+  assert.equal(mainSource.split('startApproved(').length - 1, 2);
   // switching the Station's school drops the Operator, so no old school carries over
   assert.match(mainSource, /afterSwitch:[^\n]*\n?[^\n]*operatorAuth\.logout\(\)/);
 });
