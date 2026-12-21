@@ -1,3 +1,9 @@
+# VISTA Lab Station 1.4.0
+
+- AI Task, Vision + FK/IK: only the Head camera is shown, using the whole Camera Live View (the view-only Wrist picture is gone). ACT keeps Head and Wrist; SmolVLA shows what its model takes. The Head camera is never shown a second time as the Wrist camera.
+- Exposure controls sit with the camera selectors: Auto / Manual, the value the camera reads back, Apply and Reset Auto, saved per camera. A camera whose driver has no exposure control says so.
+- A build may carry the empty-hole segmentation model (`vla/weights/emptyholes.pt`, not in git). It is used instead of `<VISTA_VLA_HOME>/yolo/emptyholes.pt`, which is left untouched, so installing the previous package restores the old detector. The halogen detector, ACT/SmolVLA models, calibration and safety checks are unchanged.
+
 # VISTA Lab Station 1.3.0
 
 - Robot Programs: three tabs, **Chờ chạy / Hoàn thành / Thất bại**, whose counts follow the class, source and search filters. An approval that expired or was withdrawn before anything ran is listed apart and is not counted as a failure. Completed and failed runs stay readable after the Lab Session ends (needs the matching Web/API release; an older server still shows the open sessions). Cards are a responsive grid; colour shows the execution state, the badge shows real or fake robot.

@@ -38,6 +38,9 @@ coverage/
 release/
 releases/
 
+# Detector weights bundled into a local build only (licence is the owner's to grant)
+vla/weights/
+
 # Runtime state, logs, and user-specific calibration/device data
 *.log
 logs/
